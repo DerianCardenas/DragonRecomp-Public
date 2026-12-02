@@ -26,11 +26,13 @@ std::filesystem::path default_save_path(const std::filesystem::path& rom_path) {
     return p;
 }
 
+#if defined(DRAGON_HAVE_SDL3) && DRAGON_HAVE_SDL3
 std::filesystem::path slot_state_path(const std::filesystem::path& rom_path, int slot) {
     auto p = rom_path;
     p.replace_extension(".state" + std::to_string(slot));
     return p;
 }
+#endif
 
 struct HeadlessFrameCtx {
     const RunnerOptions* opts = nullptr;

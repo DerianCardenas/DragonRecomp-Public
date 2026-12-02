@@ -1326,9 +1326,11 @@ bool Pipeline::compile_c_to_binary(const RomInfo& rom, const std::filesystem::pa
     }
     link_argv.push_back(common_archive.string());
     link_argv.push_back("-lSDL3");
+#if defined(DRAGON_HAVE_ZLIB)
     if (rom.platform == RomPlatform::PSP) {
         link_argv.push_back("-lz");
     }
+#endif
     link_argv.push_back("-o");
     link_argv.push_back(out_bin.string());
 #else
@@ -1357,9 +1359,11 @@ bool Pipeline::compile_c_to_binary(const RomInfo& rom, const std::filesystem::pa
     link_argv.push_back("-Wl,--end-group");
     link_argv.push_back("-Wl,-rpath,$ORIGIN/lib:$ORIGIN");
     link_argv.push_back("-lSDL3");
+#if defined(DRAGON_HAVE_ZLIB)
     if (rom.platform == RomPlatform::PSP) {
         link_argv.push_back("-lz");
     }
+#endif
     link_argv.push_back("-lm");
     link_argv.push_back("-lpthread");
     link_argv.push_back("-o");

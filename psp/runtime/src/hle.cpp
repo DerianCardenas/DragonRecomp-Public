@@ -1193,7 +1193,11 @@ bool PspHle::dispatch_nid(PspRuntime& rt, PspCpuState& cpu, uint32_t nid) {
             if (a0) {
                 const std::time_t now = std::time(nullptr);
                 std::tm tm_val{};
+#if defined(_WIN32)
+                localtime_s(&tm_val, &now);
+#else
                 localtime_r(&now, &tm_val);
+#endif
                 bus.write16(a0 + 0U, static_cast<uint16_t>(tm_val.tm_year + 1900));
                 bus.write16(a0 + 2U, static_cast<uint16_t>(tm_val.tm_mon + 1));
                 bus.write16(a0 + 4U, static_cast<uint16_t>(tm_val.tm_mday));
