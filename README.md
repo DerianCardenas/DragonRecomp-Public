@@ -191,6 +191,7 @@ ctest --test-dir build --output-on-failure
 * [docs/PCE_SPEC.md](docs/PCE_SPEC.md) — Especificación técnica de PC Engine y TurboGrafx-16 (Hudson HuC6280, HuC6270 VDC, HuC6260 VCE, PSG de 6 canales).
 * [docs/GENESIS_SPEC.md](docs/GENESIS_SPEC.md) — Especificación técnica de Sega Genesis y Mega Drive (Motorola 68000, Z80, VDP Modo 5, YM2612 FM + SN76489 PSG).
 * [docs/NDS_SPEC.md](docs/NDS_SPEC.md) — Especificación técnica de Nintendo DS (ARM946E-S + ARM7TDMI, Dual 2D A/B, 3D GX + `common/gpu3d`, SPU 16 canales, Táctil TSC2046).
+* [docs/N64_GENERIC_RECOMP_SPEC.md](docs/N64_GENERIC_RECOMP_SPEC.md) — Investigación arquitectónica (R&D) para recompilación estática genérica de Nintendo 64 sin ELF (VR4300i, overlays DMA, RSP/RDP Dual-Tier).
 * [docs/AUTO_PIPELINE_SPEC.md](docs/AUTO_PIPELINE_SPEC.md) — Detección automática, pipeline de aprendizaje y diagnóstico.
 * [docs/ROADMAP.md](docs/ROADMAP.md) — Plan de expansión multi-consola y flujo de ingeniería por plataforma.
 * [docs/MILESTONES.md](docs/MILESTONES.md) — Hoja de ruta y estado de desarrollo del proyecto.
