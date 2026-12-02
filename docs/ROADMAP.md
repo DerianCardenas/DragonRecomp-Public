@@ -1,6 +1,8 @@
 # DragonRecomp — Roadmap Multi-Consola
 
-Hoja de ruta oficial de expansión de **DragonRecomp** sobre la base actual ya consolidada (**NES 6502**, **SNES 65816**, **GB/GBC SM83**, **GBA ARM7TDMI** y **DragonRecomp Studio**).
+Hoja de ruta oficial de expansión de **DragonRecomp** sobre la plataforma consolidada de **10 consolas en `main`** (**NES**, **SNES**, **GB/GBC**, **GBA**, **SMS/GG**, **PCE/TG-16**, **Genesis/MD**, **NDS**, **PSP**, **PS1** + **DragonRecomp Studio**) y el R&D v2.0 para **Nintendo 64 Genérico**.
+
+> **Estado actual (2026-12-02, commit `796a489`):** Fases **1**, **2** y **3.1 (PS1)** están **100% completadas y mergeadas en `main`** con CI verde en Linux (Clang/GCC) y Windows (MinGW-w64) y 60/60 pruebas de CTest pasando. Solo resta la implementación de **Fase 3.2 (`n64recomp` — Nintendo 64 Genérico)**.
 
 ---
 
@@ -21,16 +23,16 @@ Cada consola nueva se desarrolla siguiendo estrictamente este ciclo para mantene
 
 ## Matriz de Factibilidad y Reutilización
 
-| Fase | Consola / Objetivo | Rama | Factibilidad | Dificultad | Pieza clave reutilizada / creada | Esfuerzo Est. |
-| :--- | :--- | :--- | :---: | :---: | :--- | :---: |
-| **1** | **Sega Master System** *(+ Game Gear)* | `feat/sms` | **95% Muy Alta** | Baja | Reutiliza `gb/` (SM83) → **Crea Core Z80** | 2–3 semanas |
-| **1** | **PC Engine / TurboGrafx-16** | `feat/pce` | **95% Muy Alta** | Baja | Reutiliza `nes/` (6502) → **Crea Core HuC6280** | 2–3 semanas |
-| **1** | **R&D: Arquitectura N64 Genérico** | `docs/n64-rd` | **100% (Estudio)** | Media | Diseño de overlays DMA, RSP HLE y fallback MIPS64 | 1–2 semanas |
-| **2** | **Sega Genesis / Mega Drive** | `feat/genesis` | **90% Muy Alta** | Media | Reutiliza **Core Z80** (F1) → **Crea Core 68000** | 4–6 semanas |
-| **2** | **Nintendo DS** | `feat/nds` | **80% Alta** | Alta | Reutiliza **ARM7TDMI** (`gba/`) → **Crea Backend GPU 3D** | 8–12 semanas |
-| **2** | **PSP (PlayStation Portable)** | `feat/psp` | **80% Alta** | Alta | Reutiliza **GPU 3D** (NDS) → **Crea Lifter MIPS + HLE NIDs** | 10–14 semanas |
-| **3** | **PlayStation 1 (PSX)** | `feat/ps1` | **90% Muy Alta** | Media | Reutiliza **Lifter MIPS** (PSP) + **GPU 3D** + OpenBIOS (MIT) | 5–8 semanas |
-| **3** | **Nintendo 64 (Recomp Genérico)** | `feat/n64` | **70% Media-Alta** | Muy Alta | Reutiliza **Lifter MIPS** (→ 64-bit) + **GPU 3D** + R&D F1 | 10–14 semanas |
+| Fase | Consola / Objetivo | Rama | Estado | Factibilidad | Dificultad | Pieza clave reutilizada / creada | Esfuerzo Est. |
+| :--- | :--- | :--- | :---: | :---: | :---: | :--- | :---: |
+| **1** | **Sega Master System** *(+ Game Gear)* | `feat/sms` *(mergeada)* | ✅ **Done** | **95% Muy Alta** | Baja | Reutiliza `gb/` (SM83) → **Crea Core Z80** | 2–3 semanas |
+| **1** | **PC Engine / TurboGrafx-16** | `feat/pce` *(mergeada)* | ✅ **Done** | **95% Muy Alta** | Baja | Reutiliza `nes/` (6502) → **Crea Core HuC6280** | 2–3 semanas |
+| **1** | **R&D: Arquitectura N64 Genérico** | `docs/n64-rd` *(mergeada)* | ✅ **Done** | **100% (Estudio)** | Media | Diseño v2.0 validado en 296 ROMs (overlays DMA, RSP/RDP, MIPS64) | 1–2 semanas |
+| **2** | **Sega Genesis / Mega Drive** | `feat/genesis` *(mergeada)* | ✅ **Done** | **90% Muy Alta** | Media | Reutiliza **Core Z80** (F1) → **Crea Core 68000** | 4–6 semanas |
+| **2** | **Nintendo DS** | `feat/nds` *(mergeada)* | ✅ **Done** | **80% Alta** | Alta | Reutiliza **ARM7TDMI** (`gba/`) → **Crea `common/gpu3d`** | 8–12 semanas |
+| **2** | **PSP (PlayStation Portable)** | `feat/psp` *(mergeada)* | ✅ **Done** | **80% Alta** | Alta | Reutiliza **`common/gpu3d`** → **Crea `common/mips` + HLE NIDs** | 10–14 semanas |
+| **3** | **PlayStation 1 (PSX)** | `feat/ps1` *(mergeada)* | ✅ **Done** | **90% Muy Alta** | Media | Reutiliza **`common/mips`** + GTE COP2 + GPU VRAM + BIOS HLE | 5–8 semanas |
+| **3** | **Nintendo 64 (Recomp Genérico)** | `feat/n64` *(siguiente)* | ⏳ **Pendiente** | **70% Media-Alta** | Muy Alta | Reutiliza **`common/mips`** (→ VR4300i 64-bit) + **`common/gpu3d`** + R&D v2.0 | 10–14 semanas |
 
 ---
 

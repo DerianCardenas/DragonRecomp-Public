@@ -14,7 +14,7 @@ DragonRecomp es una herramienta que toma tus juegos favoritos de **NES (Nintendo
 >
 > **DragonRecomp NO incluye, NO aloja ni distribuye ninguna ROM ni archivos de juegos con derechos de autor.**
 >
-> Para utilizar esta herramienta y generar ejecutables de tus juegos, **es obligatorio que cuentes con una copia digital legal y de respaldo obtenida de tu propio cartucho físico original** de NES, Super Nintendo, Game Boy / Game Boy Color, Game Boy Advance, Sega Master System / Game Gear, PC Engine / TurboGrafx-16, Sega Genesis / Mega Drive o Nintendo DS:
+> Para utilizar esta herramienta y generar ejecutables de tus juegos, **es obligatorio que cuentes con una copia digital legal y de respaldo obtenida de tu propio cartucho o disco físico original** de NES, Super Nintendo, Game Boy / Game Boy Color, Game Boy Advance, Sega Master System / Game Gear, PC Engine / TurboGrafx-16, Sega Genesis / Mega Drive, Nintendo DS, PlayStation Portable o PlayStation 1:
 >
 > - **Formatos admitidos**: Archivos `.nes` (para NES), `.sfc` o `.smc` (para Super Nintendo), `.gb` o `.gbc` (para Game Boy y Game Boy Color), `.gba` (para Game Boy Advance), `.sms` o `.gg` (para Sega Master System y Game Gear), `.pce` o `.sgx` (para PC Engine / TurboGrafx-16), `.md`, `.gen`, `.smd` o `.bin` (para Sega Genesis / Mega Drive), `.nds` (para Nintendo DS), `.iso`, `.cso`, `.pbp`, `.elf` o `.prx` (para PlayStation Portable) y `.cue`, `.bin`, `.iso` o `.psexe` (para PlayStation 1).
 > - DragonRecomp actúa únicamente como un compilador y reproductor de hardware fiel; no provee material protegido por copyright.
@@ -69,11 +69,11 @@ También puedes iniciar el binario directamente en Linux:
 
 ### Paso 2: Selecciona tu juego
 Tienes dos formas muy sencillas de cargar tu juego:
-* Haz clic en el botón **`📁 SELECCIONAR ARCHIVO ROM`** y elige tu archivo (`.nes`, `.sfc`, `.smc`, `.gb`, `.gbc`, `.gba`, `.sms`, `.gg`, `.pce`, `.sgx`, `.md`, `.gen`, `.smd`, `.bin`) desde el explorador de carpetas.
+* Haz clic en el botón **`📁 SELECCIONAR ARCHIVO ROM`** y elige tu archivo (`.nes`, `.sfc`, `.smc`, `.gb`, `.gbc`, `.gba`, `.sms`, `.gg`, `.pce`, `.sgx`, `.md`, `.gen`, `.smd`, `.bin`, `.nds`, `.iso`, `.cso`, `.pbp`, `.elf`, `.prx`, `.cue`, `.psexe`) desde el explorador de carpetas.
 * O simplemente **arrastra el archivo de tu juego** desde tu carpeta y suéltalo dentro de la ventana del programa.
 
 ### Paso 3: Análisis y Recompilación automática
-El programa detectará al instante si se trata de un juego de NES, SNES, Game Boy / Game Boy Color, Game Boy Advance, Sega Master System / Game Gear, PC Engine / TurboGrafx-16 o Sega Genesis / Mega Drive, identificará el título, la memoria del cartucho, comprobará su compatibilidad y preparará la recompilación en segundos sin que tengas que configurar parámetros complicados.
+El programa detectará al instante si se trata de un juego de NES, SNES, Game Boy / Game Boy Color, Game Boy Advance, Sega Master System / Game Gear, PC Engine / TurboGrafx-16, Sega Genesis / Mega Drive, Nintendo DS, PlayStation Portable o PlayStation 1, identificará el título, la memoria del cartucho o disco, comprobará su compatibilidad y preparará la recompilación en segundos sin que tengas que configurar parámetros complicados.
 
 ### Paso 4: Jugar o Exportar
 * **▶ Probar juego**: Pulsa este botón para abrir y disfrutar tu juego inmediatamente en tu pantalla.
@@ -191,6 +191,8 @@ ctest --test-dir build --output-on-failure
 * [docs/PCE_SPEC.md](docs/PCE_SPEC.md) — Especificación técnica de PC Engine y TurboGrafx-16 (Hudson HuC6280, HuC6270 VDC, HuC6260 VCE, PSG de 6 canales).
 * [docs/GENESIS_SPEC.md](docs/GENESIS_SPEC.md) — Especificación técnica de Sega Genesis y Mega Drive (Motorola 68000, Z80, VDP Modo 5, YM2612 FM + SN76489 PSG).
 * [docs/NDS_SPEC.md](docs/NDS_SPEC.md) — Especificación técnica de Nintendo DS (ARM946E-S + ARM7TDMI, Dual 2D A/B, 3D GX + `common/gpu3d`, SPU 16 canales, Táctil TSC2046).
+* [docs/PSP_SPEC.md](docs/PSP_SPEC.md) — Especificación técnica de PlayStation Portable (MIPS32 Allegrex + FPU/VFPU, `common/mips`, Graphics Engine 3D + `common/gpu3d`, HLE Kernel NIDs, `sceAudio`).
+* [docs/PS1_SPEC.md](docs/PS1_SPEC.md) — Especificación técnica de PlayStation 1 (MIPS R3000A + GTE COP2, GPU `GP0`/`GP1` VRAM 1024×512, SPU ADPCM 24 canales, CD-ROM, BIOS HLE).
 * [docs/N64_GENERIC_RECOMP_SPEC.md](docs/N64_GENERIC_RECOMP_SPEC.md) — Investigación arquitectónica (R&D) para recompilación estática genérica de Nintendo 64 sin ELF (VR4300i, overlays DMA, RSP/RDP Dual-Tier).
 * [docs/AUTO_PIPELINE_SPEC.md](docs/AUTO_PIPELINE_SPEC.md) — Detección automática, pipeline de aprendizaje y diagnóstico.
 * [docs/ROADMAP.md](docs/ROADMAP.md) — Plan de expansión multi-consola y flujo de ingeniería por plataforma.
@@ -201,4 +203,4 @@ ctest --test-dir build --output-on-failure
 ## 📜 Licencia
 
 Este proyecto está distribuido bajo la **Licencia MIT**. Consulta el archivo `LICENSE` o los términos de licencia abierta para más detalles.
-Nintendo, NES, Super Nintendo, Game Boy y Game Boy Advance son marcas registradas de Nintendo Co., Ltd.; Sega, Master System, Game Gear, Genesis y Mega Drive son marcas registradas de SEGA Corporation; PC Engine y TurboGrafx-16 son marcas registradas de NEC Corporation / Konami Digital Entertainment (anteriormente Hudson Soft). Este proyecto es un desarrollo independiente de código abierto con fines de preservación e investigación y no está afiliado ni respaldado por Nintendo, SEGA ni NEC/Konami.
+Nintendo, NES, Super Nintendo, Game Boy, Game Boy Advance, Nintendo DS y Nintendo 64 son marcas registradas de Nintendo Co., Ltd.; Sega, Master System, Game Gear, Genesis y Mega Drive son marcas registradas de SEGA Corporation; PC Engine y TurboGrafx-16 son marcas registradas de NEC Corporation / Konami Digital Entertainment (anteriormente Hudson Soft); PlayStation y PlayStation Portable (PSP) son marcas registradas de Sony Interactive Entertainment Inc. Este proyecto es un desarrollo independiente de código abierto con fines de preservación e investigación y no está afiliado ni respaldado por Nintendo, SEGA, NEC/Konami ni Sony.

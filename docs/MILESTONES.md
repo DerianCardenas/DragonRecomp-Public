@@ -2,7 +2,21 @@
 
 Status values: `todo` · `in-progress` · `done` · `blocked`.
 Details and acceptance criteria: [NES_SPEC.md](NES_SPEC.md) §5,
-[SNES_SPEC.md](SNES_SPEC.md) §6, [GB_SPEC.md](GB_SPEC.md) §10, [GBA_SPEC.md](GBA_SPEC.md) §6.
+[SNES_SPEC.md](SNES_SPEC.md) §6, [GB_SPEC.md](GB_SPEC.md) §10, [GBA_SPEC.md](GBA_SPEC.md) §6,
+[SMS_SPEC.md](SMS_SPEC.md), [PCE_SPEC.md](PCE_SPEC.md), [GENESIS_SPEC.md](GENESIS_SPEC.md),
+[NDS_SPEC.md](NDS_SPEC.md), [PSP_SPEC.md](PSP_SPEC.md), [PS1_SPEC.md](PS1_SPEC.md),
+[N64_GENERIC_RECOMP_SPEC.md](N64_GENERIC_RECOMP_SPEC.md).
+
+**Estado consolidado en `main` (2026-12-02, commit `796a489`):** Las **10 consolas**
+(NES, SNES, GB/GBC, GBA, SMS/GG, PCE/TG-16, Genesis/MD, NDS, PSP, PS1), las librerías
+compartidas (`common/gpu3d`, `common/mips`), **DragonRecomp Studio** y el estudio **RD1**
+(`docs/N64_GENERIC_RECOMP_SPEC.md` v2.0) están integrados en `main`. Todas las ramas de
+características previas fueron mergeadas y depuradas (`main` es la única rama en `origin`).
+Compilación limpia (0 warnings, 294/294 targets con SDL3) y **60/60 pruebas de CTest** en
+verde en Windows MinGW-w64 (55 passed + 5 ROM-gated skipped con código 77); CI verde en
+`linux-clang`, `linux-gcc` y `windows-mingw` tanto en el repo privado como en
+`DerianCardenas/DragonRecomp-Public` (+ `release` Linux x64 verde). Siguiente frente:
+implementación de **Nintendo 64 Genérico (`n64recomp`)**.
 
 **Entornos NES, SNES y Game Boy: cerrados y verificados (2026-11-13).** Todos sus
 milestones (N1–N5, S1–S4, G1–G5) están `done`; build limpio sin warnings
