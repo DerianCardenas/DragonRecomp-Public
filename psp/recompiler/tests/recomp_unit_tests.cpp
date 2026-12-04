@@ -146,12 +146,13 @@ void test_elf_disasm_and_c99_emit() {
     CHECK(std::filesystem::exists(out_dir / "psp_funcs_00.c"));
     CHECK(std::filesystem::exists(out_dir / "psp_dispatch.c"));
 
-    // Verify generated C99 contains both function definitions
+    // Verify generated C99 contains both function definitions and preserves inner yield PC
     std::ifstream f(out_dir / "psp_funcs_00.c");
     std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     CHECK(text.find("void func_08804000(PspCpuState* cpu)") != std::string::npos);
     CHECK(text.find("void func_08804020(PspCpuState* cpu)") != std::string::npos);
     CHECK(text.find("func_08804020(cpu);") != std::string::npos);
+    CHECK(text.find("if (cpu->halted || cpu->vblank_yield) return;") != std::string::npos);
 
     std::filesystem::remove_all(out_dir, ec);
 }

@@ -374,13 +374,13 @@ void emit_function(std::ostringstream& os, const PspFunction& fn, const PspCfg& 
             os << "    cpu->gpr[31] = " << hex32(pc + 8U) << ";\n";
             if (has_ds)
                 emit_non_branch_stmt(os, ds_it->second, "    ");
+            os << "    cpu->pc = " << hex32(pc + 8U) << "; cpu->npc = " << hex32(pc + 12U) << ";\n";
             if (cfg.functions.count(d.target) != 0U) {
                 os << "    " << func_symbol(d.target) << "(cpu);\n";
             } else {
                 os << "    psp_runtime_dispatch(cpu, " << hex32(d.target) << ");\n";
             }
-            os << "    if (cpu->halted || cpu->vblank_yield) { cpu->pc = " << hex32(pc + 8U)
-               << "; cpu->npc = " << hex32(pc + 12U) << "; return; }\n";
+            os << "    if (cpu->halted || cpu->vblank_yield) return;\n";
         } else if (d.op == MipsOp::Jalr) {
             os << "    { uint32_t _t = cpu->gpr[" << static_cast<unsigned>(d.rs) << "]; ";
             if (d.rd != 0)
@@ -390,9 +390,10 @@ void emit_function(std::ostringstream& os, const PspFunction& fn, const PspCfg& 
                 os << "\n";
             if (has_ds)
                 emit_non_branch_stmt(os, ds_it->second, "      ");
+            os << "      cpu->pc = " << hex32(pc + 8U) << "; cpu->npc = " << hex32(pc + 12U)
+               << ";\n";
             os << "      psp_runtime_dispatch(cpu, _t); }\n";
-            os << "    if (cpu->halted || cpu->vblank_yield) { cpu->pc = " << hex32(pc + 8U)
-               << "; cpu->npc = " << hex32(pc + 12U) << "; return; }\n";
+            os << "    if (cpu->halted || cpu->vblank_yield) return;\n";
         } else if (d.op == MipsOp::Jr) {
             os << "    { uint32_t _t = cpu->gpr[" << static_cast<unsigned>(d.rs) << "];\n";
             if (has_ds)
@@ -400,6 +401,7 @@ void emit_function(std::ostringstream& os, const PspFunction& fn, const PspCfg& 
             if (d.is_return) {
                 os << "      cpu->pc = _t; cpu->npc = _t + 4U; return; }\n";
             } else {
+                os << "      cpu->pc = cpu->gpr[31]; cpu->npc = cpu->pc + 4U;\n";
                 os << "      psp_runtime_dispatch(cpu, _t); return; }\n";
             }
         } else if (d.op == MipsOp::J) {
@@ -412,6 +414,7 @@ void emit_function(std::ostringstream& os, const PspFunction& fn, const PspCfg& 
             } else if (cfg.functions.count(d.target) != 0U) {
                 os << "    " << func_symbol(d.target) << "(cpu); return;\n";
             } else {
+                os << "    cpu->pc = cpu->gpr[31]; cpu->npc = cpu->pc + 4U;\n";
                 os << "    psp_runtime_dispatch(cpu, " << hex32(d.target) << "); return;\n";
             }
         } else if (d.is_branch) {

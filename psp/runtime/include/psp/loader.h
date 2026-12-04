@@ -41,7 +41,13 @@ struct LoadedPspImage {
     std::string title;
     std::string disc_id;
     std::string sha1_hex;
+    // Execution entry. For PRX images this is resolved from the module export
+    // (NID 0xD632ACDB, module_start); elf_entry_point keeps the raw ELF e_entry.
     uint32_t entry_point = 0;
+    uint32_t elf_entry_point = 0;
+    uint32_t module_start = 0;
+    uint32_t module_stop = 0;
+    uint32_t module_info_addr = 0;
     uint32_t gp_value = 0;
     uint32_t base_addr = 0x08804000U;
     uint32_t image_end = 0x08804000U;

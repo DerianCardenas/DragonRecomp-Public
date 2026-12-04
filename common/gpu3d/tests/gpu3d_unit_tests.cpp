@@ -74,11 +74,42 @@ void test_textured_quad_and_alpha_blend() {
     std::printf("  passed!\n");
 }
 
+void test_reversed_depth_and_selective_clear() {
+    std::printf("Running test_reversed_depth_and_selective_clear...\n");
+    SoftGpu3d gpu(32, 32);
+    gpu.clear_color(0xFF112233U);
+    gpu.clear_depth(0.0f);  // Reversed-Z far plane
+
+    // Depth-only clear must preserve color buffer
+    assert(gpu.color_buffer()[16 * 32 + 16] == 0xFF112233U);
+    assert(gpu.depth_buffer()[16 * 32 + 16] == 0.0f);
+
+    DrawState st{};
+    st.depth_func = DepthFunc::GreaterEqual;
+    st.depth_write = true;
+
+    // z = 0.0 in NDC maps to 0.5 in depth buffer (>= 0.0 -> passes)
+    Vertex3D a{-0.8f, -0.8f, 0.0f, 1.0f, 0, 0, 1, 0, 0, 1};
+    Vertex3D b{0.8f, -0.8f, 0.0f, 1.0f, 0, 0, 1, 0, 0, 1};
+    Vertex3D c{0.0f, 0.8f, 0.0f, 1.0f, 0, 0, 1, 0, 0, 1};
+    gpu.draw_triangle(a, b, c, st);
+    assert((gpu.color_buffer()[16 * 32 + 16] & 0x00FFFFFFU) == 0x000000FFU);
+
+    // Further triangle (z = -0.5 -> depth 0.25 < 0.5) must NOT overwrite red
+    Vertex3D d{-0.8f, -0.8f, -0.5f, 1.0f, 0, 0, 0, 1, 0, 1};
+    Vertex3D e{0.8f, -0.8f, -0.5f, 1.0f, 0, 0, 0, 1, 0, 1};
+    Vertex3D f{0.0f, 0.8f, -0.5f, 1.0f, 0, 0, 0, 1, 0, 1};
+    gpu.draw_triangle(d, e, f, st);
+    assert((gpu.color_buffer()[16 * 32 + 16] & 0x00FFFFFFU) == 0x000000FFU);
+    std::printf("  passed!\n");
+}
+
 }  // namespace
 
 int main() {
     test_basic_triangle_and_zbuffer();
     test_textured_quad_and_alpha_blend();
+    test_reversed_depth_and_selective_clear();
     std::printf("All dragon_gpu3d unit tests passed!\n");
     return 0;
 }

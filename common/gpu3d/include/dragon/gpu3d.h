@@ -39,6 +39,10 @@ enum class DepthFunc : uint8_t {
     LessEqual = 1,
     Equal = 2,
     Always = 3,
+    Never = 4,
+    NotEqual = 5,
+    Greater = 6,
+    GreaterEqual = 7,
 };
 
 enum class BlendMode : uint8_t {
@@ -76,6 +80,8 @@ public:
 
     void resize(uint32_t width, uint32_t height);
     void clear(uint32_t clear_rgba = 0x00000000U, float clear_depth = 1.0f) noexcept;
+    void clear_color(uint32_t clear_rgba) noexcept;
+    void clear_depth(float clear_depth) noexcept;
     void set_viewport(const Viewport& vp) noexcept { viewport_ = vp; }
 
     void draw_triangle(const Vertex3D& v0, const Vertex3D& v1, const Vertex3D& v2,

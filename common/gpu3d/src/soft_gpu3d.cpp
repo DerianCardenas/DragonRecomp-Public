@@ -52,12 +52,20 @@ inline int32_t wrap_coord(int32_t coord, int32_t size, bool repeat, bool flip) n
 
 inline bool pass_depth(DepthFunc fn, float z, float old_z) noexcept {
     switch (fn) {
+        case DepthFunc::Never:
+            return false;
         case DepthFunc::Less:
             return z < old_z;
         case DepthFunc::LessEqual:
             return z <= old_z;
         case DepthFunc::Equal:
             return std::fabs(z - old_z) <= 1e-5f;
+        case DepthFunc::NotEqual:
+            return std::fabs(z - old_z) > 1e-5f;
+        case DepthFunc::Greater:
+            return z > old_z;
+        case DepthFunc::GreaterEqual:
+            return z >= old_z;
         case DepthFunc::Always:
             return true;
     }
@@ -80,6 +88,14 @@ void SoftGpu3d::resize(uint32_t width, uint32_t height) {
 
 void SoftGpu3d::clear(uint32_t clear_rgba, float clear_depth) noexcept {
     std::fill(color_.begin(), color_.end(), clear_rgba);
+    std::fill(depth_.begin(), depth_.end(), clear_depth);
+}
+
+void SoftGpu3d::clear_color(uint32_t clear_rgba) noexcept {
+    std::fill(color_.begin(), color_.end(), clear_rgba);
+}
+
+void SoftGpu3d::clear_depth(float clear_depth) noexcept {
     std::fill(depth_.begin(), depth_.end(), clear_depth);
 }
 

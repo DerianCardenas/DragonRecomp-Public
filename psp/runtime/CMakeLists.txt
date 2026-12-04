@@ -46,6 +46,10 @@ if(DRAGON_BUILD_TESTS)
   target_link_libraries(psp_hle_unit_tests PRIVATE psp_runtime dragon_warnings)
   add_test(NAME psp_hle_unit_tests COMMAND psp_hle_unit_tests)
 
+  add_executable(psp_loader_unit_tests tests/loader_unit_tests.cpp)
+  target_link_libraries(psp_loader_unit_tests PRIVATE psp_runtime dragon_warnings)
+  add_test(NAME psp_loader_unit_tests COMMAND psp_loader_unit_tests)
+
   add_executable(psp_ge_unit_tests tests/ge_unit_tests.cpp)
   target_link_libraries(psp_ge_unit_tests PRIVATE psp_runtime dragon_warnings)
   add_test(NAME psp_ge_unit_tests COMMAND psp_ge_unit_tests)

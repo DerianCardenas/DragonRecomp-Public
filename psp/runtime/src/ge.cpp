@@ -500,7 +500,7 @@ void PspGe::execute_command(PspBus& bus, GeListState& list, uint8_t cmd, uint32_
 void PspGe::decode_texture(const PspBus& bus, dragon::gpu3d::Texture2D& out_tex) {
     const uint32_t w = std::clamp(tex_width_, 1U, 512U);
     const uint32_t h = std::clamp(tex_height_, 1U, 512U);
-    const uint32_t stride = std::max(tex_buf_width_, w);
+    const uint32_t stride = (tex_buf_width_ != 0U) ? tex_buf_width_ : w;
     decoded_tex_.resize(static_cast<size_t>(w) * h);
 
     auto read_tex_byte = [&](uint32_t byte_x, uint32_t y, uint32_t row_bytes) -> uint8_t {
@@ -696,10 +696,10 @@ void PspGe::draw_primitive(PspBus& bus, uint32_t prim_type, uint32_t vertex_coun
         }
 
         if (through) {
-            // Convert screen-space (0..480, 0..272) directly to NDC (-1..1, 1..-1)
+            // Convert screen-space (0..480, 0..272, 0..65535) directly to NDC (-1..1)
             v.x = (px / (static_cast<float>(kScreenWidth) * 0.5f)) - 1.0f;
             v.y = 1.0f - (py / (static_cast<float>(kScreenHeight) * 0.5f));
-            v.z = pz / 65535.0f;
+            v.z = (std::clamp(pz, 0.0f, 65535.0f) / 65535.0f) * 2.0f - 1.0f;
             v.w = 1.0f;
         } else {
             float p0[4] = {px, py, pz, 1.0f};
@@ -730,17 +730,23 @@ void PspGe::draw_primitive(PspBus& bus, uint32_t prim_type, uint32_t vertex_coun
     else
         iaddr_ += vertex_count * ((idx_fmt == 1U) ? 1U : 2U);
 
-    // Clear mode fast-path (GU_CLEAR_COLOR_BUFFER_BIT / GU_CLEAR_DEPTH_BUFFER_BIT)
+    // Clear mode fast-path (GU_CLEAR_COLOR_BUFFER_BIT=1, STENCIL=2, DEPTH=4)
     if (clear_mode_) {
         if (!verts.empty()) {
             const auto& c = verts.back();
-            const uint32_t r = static_cast<uint32_t>(std::clamp(c.r, 0.0f, 1.0f) * 255.0f);
-            const uint32_t g = static_cast<uint32_t>(std::clamp(c.g, 0.0f, 1.0f) * 255.0f);
-            const uint32_t b = static_cast<uint32_t>(std::clamp(c.b, 0.0f, 1.0f) * 255.0f);
-            const uint32_t a = static_cast<uint32_t>(std::clamp(c.a, 0.0f, 1.0f) * 255.0f);
-            const uint32_t abgr = (a << 24U) | (b << 16U) | (g << 8U) | r;
-            gpu3d_.clear(abgr, 1.0f);
-            has_ge_drawn_ = true;
+            if ((clear_flags_ & 1U) != 0U) {
+                const uint32_t r = static_cast<uint32_t>(std::clamp(c.r, 0.0f, 1.0f) * 255.0f);
+                const uint32_t g = static_cast<uint32_t>(std::clamp(c.g, 0.0f, 1.0f) * 255.0f);
+                const uint32_t b = static_cast<uint32_t>(std::clamp(c.b, 0.0f, 1.0f) * 255.0f);
+                const uint32_t a = static_cast<uint32_t>(std::clamp(c.a, 0.0f, 1.0f) * 255.0f);
+                const uint32_t abgr = (a << 24U) | (b << 16U) | (g << 8U) | r;
+                gpu3d_.clear_color(abgr);
+                has_ge_drawn_ = true;
+            }
+            if ((clear_flags_ & 4U) != 0U) {
+                const float clear_z = std::clamp((c.z + 1.0f) * 0.5f, 0.0f, 1.0f);
+                gpu3d_.clear_depth(clear_z);
+            }
         }
         return;
     }
@@ -753,12 +759,36 @@ void PspGe::draw_primitive(PspBus& bus, uint32_t prim_type, uint32_t vertex_coun
     state.depth_write = !depth_write_disable_;
     if (!depth_test_enable_) {
         state.depth_func = dragon::gpu3d::DepthFunc::Always;
-    } else if (depth_func_ == 2U) {
-        state.depth_func = dragon::gpu3d::DepthFunc::Equal;
-    } else if (depth_func_ == 5U) {
-        state.depth_func = dragon::gpu3d::DepthFunc::LessEqual;
     } else {
-        state.depth_func = dragon::gpu3d::DepthFunc::Less;
+        switch (depth_func_) {
+            case 0U:
+                state.depth_func = dragon::gpu3d::DepthFunc::Never;
+                break;
+            case 1U:
+                state.depth_func = dragon::gpu3d::DepthFunc::Always;
+                break;
+            case 2U:
+                state.depth_func = dragon::gpu3d::DepthFunc::Equal;
+                break;
+            case 3U:
+                state.depth_func = dragon::gpu3d::DepthFunc::NotEqual;
+                break;
+            case 4U:
+                state.depth_func = dragon::gpu3d::DepthFunc::Less;
+                break;
+            case 5U:
+                state.depth_func = dragon::gpu3d::DepthFunc::LessEqual;
+                break;
+            case 6U:
+                state.depth_func = dragon::gpu3d::DepthFunc::Greater;
+                break;
+            case 7U:
+                state.depth_func = dragon::gpu3d::DepthFunc::GreaterEqual;
+                break;
+            default:
+                state.depth_func = dragon::gpu3d::DepthFunc::Less;
+                break;
+        }
     }
     if (alpha_blend_enable_) {
         state.blend = dragon::gpu3d::BlendMode::AlphaBlend;
@@ -803,17 +833,24 @@ void PspGe::draw_primitive(PspBus& bus, uint32_t prim_type, uint32_t vertex_coun
             }
             break;
         case 6:  // GU_SPRITES (axis-aligned rectangles defined by pairs of diagonal corners)
+            // PSP GE uses the second vertex's color and Z for the entire sprite.
             for (size_t i = 0; i + 1U < verts.size(); i += 2U) {
                 const auto& a = verts[i];
                 const auto& b = verts[i + 1U];
+                dragon::gpu3d::Vertex3D tl = a;
+                tl.r = b.r;
+                tl.g = b.g;
+                tl.b = b.b;
+                tl.a = b.a;
+                tl.z = b.z;
                 dragon::gpu3d::Vertex3D tr = b;
                 tr.y = a.y;
                 tr.v = a.v;
-                dragon::gpu3d::Vertex3D bl = a;
+                dragon::gpu3d::Vertex3D bl = tl;
                 bl.y = b.y;
                 bl.v = b.v;
-                submit_tri(a, tr, b);
-                submit_tri(a, b, bl);
+                submit_tri(tl, tr, b);
+                submit_tri(tl, b, bl);
             }
             break;
         default:

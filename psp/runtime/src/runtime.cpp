@@ -41,6 +41,13 @@ void PspRuntime::init_loaded_image() {
     hle_.reset();
     hle_.register_imports(image_);
 
+    // Guest return stub: `syscall kModuleReturnSyscall` in unused RAM below the
+    // PRX load base. Threads set $ra here so returning hands control back to HLE.
+    const uint32_t return_syscall =
+        0x0000000CU | ((PspHle::kModuleReturnSyscall & 0xFFFFFU) << 6U);
+    bus_.write32(PspHle::kModuleReturnStub, return_syscall);
+    bus_.write32(PspHle::kModuleReturnStub + 4U, 0U);
+
     // Allocate 256 KB stack near top of user RAM
     const uint32_t stack_top = 0x09FFF000U;
     hle_.init_main_thread(cpu_, image_.entry_point, stack_top, image_.gp_value);
@@ -80,13 +87,43 @@ PspRecompFn PspRuntime::lookup_recomp(uint32_t addr) const noexcept {
 
 void PspRuntime::run_frame() {
     cpu_.vblank_yield = 0U;
+    const uint64_t frame_start = cpu_.cycles;
+    uint32_t dispatches = 0;
 
-    if (!cpu_.halted) {
+    // Keep executing until the frame budget is spent or the guest waits for
+    // vblank. Recompiled functions hand control back on every return, so a
+    // mid-function PC is resumed by the interpreter instead of being treated
+    // as a fatal sentinel. This is the interpreter-continuation boundary.
+    while (!cpu_.halted) {
+        if (cpu_.pc == PspHle::kModuleReturnStub) {
+            hle_.on_module_return(*this, cpu_);
+            continue;
+        }
+        if (hle_.module_return_pending()) {
+            hle_.on_module_return(*this, cpu_);
+            cpu_.vblank_yield = 0U;
+            continue;
+        }
+        if (cpu_.vblank_yield == 2U) {
+            // Thread switch requested inside a syscall: resume the switched thread immediately.
+            cpu_.vblank_yield = 0U;
+            continue;
+        }
+        if (cpu_.vblank_yield)
+            break;
+        if (!hle_.has_runnable_thread())
+            break;
+        if (cpu_.cycles - frame_start >= kCyclesPerFrame)
+            break;
+        if (++dispatches > 1000000U)
+            break;
+
         if (recomp_mode_ && !recomp_map_.empty()) {
             if (auto fn = lookup_recomp(cpu_.pc)) {
                 ++recomp_calls_;
                 fn(&cpu_);
             } else {
+                ++interp_fallbacks_;
                 PspInterpreter::run_slice(*this, cpu_, 250000ULL);
             }
         } else {

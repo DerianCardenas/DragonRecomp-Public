@@ -25,10 +25,12 @@ public:
     // Submit stereo/mono PCM16 samples from guest memory; mixes into output ring buffer.
     int output_samples(int ch, int vol_left, int vol_right, const int16_t* pcm, int sample_count);
 
-    // SRC channel (variable frequency)
+    // SRC / AudioOutput2 channel (variable frequency)
     int reserve_src(int sample_count, int freq, int channels);
+    int set_src_sample_count(int sample_count);
     int release_src();
     int output_src(int vol, const int16_t* pcm);
+    int src_sample_count() const noexcept { return src_sample_count_; }
 
     // Pull mixed stereo PCM16 frames for SDL3 audio stream (fills with silence on underrun).
     void pop_stereo(int16_t* dst, size_t stereo_frames);

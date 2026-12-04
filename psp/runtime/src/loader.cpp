@@ -96,8 +96,13 @@ void apply_prx_relocations(const uint8_t* elf, size_t elf_size,
     if (sh_type == 0x700000A0U) {
         // Standard PRX Elf32_Rel entries: r_offset (4B), r_info (4B)
         // r_info: bits 0..7 = type, bits 8..15 = ofs_base_seg, bits 16..23 = addr_base_seg
-        uint32_t hi16_addr = 0;
-        bool has_hi16 = false;
+        // Per MIPS ELF / PSP PRX relocation rules, multiple consecutive R_MIPS_HI16
+        // entries can precede a single R_MIPS_LO16 and all pair with that LO16's addend.
+        struct PendingHi16 {
+            uint32_t patch_va = 0;
+            uint32_t base = 0;
+        };
+        std::vector<PendingHi16> pending_hi16;
         for (uint32_t off = 0; off + 8U <= reloc_size; off += 8U) {
             if (reloc_off + off + 8U > elf_size)
                 break;
@@ -117,7 +122,13 @@ void apply_prx_relocations(const uint8_t* elf, size_t elf_size,
             switch (type) {
                 case 0:
                     break;  // R_MIPS_NONE
-                case 2:     // R_MIPS_32
+                case 1: {   // R_MIPS_16
+                    const int32_t imm = static_cast<int16_t>(op & 0xFFFFU);
+                    const uint32_t relocated = static_cast<uint32_t>(imm) + base;
+                    wr32(dst, (op & 0xFFFF0000U) | (relocated & 0xFFFFU));
+                    break;
+                }
+                case 2:  // R_MIPS_32
                     op += base;
                     wr32(dst, op);
                     break;
@@ -127,37 +138,52 @@ void apply_prx_relocations(const uint8_t* elf, size_t elf_size,
                     wr32(dst, op);
                     break;
                 }
-                case 5:  // R_MIPS_HI16 (defer until LO16)
-                    hi16_addr = patch_va;
-                    has_hi16 = true;
+                case 5:  // R_MIPS_HI16 (queue until matching R_MIPS_LO16)
+                    pending_hi16.push_back({patch_va, base});
                     break;
                 case 6: {  // R_MIPS_LO16
-                    const int16_t lo = static_cast<int16_t>(op & 0xFFFFU);
-                    if (has_hi16) {
-                        uint8_t* hi_dst = find_in_segments(segs, hi16_addr, 4);
-                        if (hi_dst) {
-                            const uint32_t hi_op = rd32(hi_dst);
-                            const uint32_t full = ((hi_op & 0xFFFFU) << 16U) +
-                                                  static_cast<uint32_t>(static_cast<int32_t>(lo)) +
-                                                  base;
-                            const uint32_t new_lo = full & 0xFFFFU;
-                            const uint32_t new_hi = ((full + 0x8000U) >> 16U) & 0xFFFFU;
-                            wr32(hi_dst, (hi_op & 0xFFFF0000U) | new_hi);
-                            wr32(dst, (op & 0xFFFF0000U) | new_lo);
-                        }
-                        has_hi16 = false;
-                    } else {
+                    const int32_t lo = static_cast<int16_t>(op & 0xFFFFU);
+                    for (const auto& hi : pending_hi16) {
+                        uint8_t* hi_dst = find_in_segments(segs, hi.patch_va, 4);
+                        if (!hi_dst)
+                            continue;
+                        const uint32_t hi_op = rd32(hi_dst);
                         const uint32_t full =
-                            static_cast<uint32_t>(static_cast<int32_t>(lo)) + base;
-                        wr32(dst, (op & 0xFFFF0000U) | (full & 0xFFFFU));
+                            ((hi_op & 0xFFFFU) << 16U) + static_cast<uint32_t>(lo) + hi.base;
+                        const uint32_t new_hi = ((full + 0x8000U) >> 16U) & 0xFFFFU;
+                        wr32(hi_dst, (hi_op & 0xFFFF0000U) | new_hi);
                     }
+                    pending_hi16.clear();
+                    const uint32_t full_lo = static_cast<uint32_t>(lo) + base;
+                    wr32(dst, (op & 0xFFFF0000U) | (full_lo & 0xFFFFU));
                     break;
                 }
+                case 7:  // R_MIPS_GPREL16 (GP-relative, invariant under segment relocation)
+                    break;
                 default:
                     break;
             }
         }
+        // Flush any trailing unpaired R_MIPS_HI16 with implicit lo=0.
+        for (const auto& hi : pending_hi16) {
+            uint8_t* hi_dst = find_in_segments(segs, hi.patch_va, 4);
+            if (!hi_dst)
+                continue;
+            const uint32_t hi_op = rd32(hi_dst);
+            const uint32_t full = ((hi_op & 0xFFFFU) << 16U) + hi.base;
+            const uint32_t new_hi = ((full + 0x8000U) >> 16U) & 0xFFFFU;
+            wr32(hi_dst, (hi_op & 0xFFFF0000U) | new_hi);
+        }
     }
+}
+
+uint32_t prx_va(const LoadedPspImage& out, uint32_t value) {
+    // PRX relocations normally turn module-info pointers into absolute addresses.
+    // Be defensive for unrelocated images: values below the load base are offsets.
+    if (out.is_prx && value != 0U && value < out.base_addr) {
+        return value + out.base_addr;
+    }
+    return value;
 }
 
 void scan_module_imports(LoadedPspImage& out, uint32_t modinfo_va) {
@@ -175,12 +201,10 @@ void scan_module_imports(LoadedPspImage& out, uint32_t modinfo_va) {
     if (gp != 0U)
         out.gp_value = gp;
 
-    uint32_t stub_top = rd32(mi + 0x2CU);
-    uint32_t stub_end = rd32(mi + 0x30U);
-    if (out.is_prx && stub_top < out.base_addr && stub_end > stub_top) {
-        stub_top += out.base_addr;
-        stub_end += out.base_addr;
-    }
+    uint32_t stub_top = prx_va(out, rd32(mi + 0x2CU));
+    uint32_t stub_end = prx_va(out, rd32(mi + 0x30U));
+    if (stub_end <= stub_top)
+        return;
 
     uint32_t next_syscall = PspHle::kSyscallBase;
     uint32_t cur = stub_top;
@@ -188,11 +212,11 @@ void scan_module_imports(LoadedPspImage& out, uint32_t modinfo_va) {
         const uint8_t* hdr = find_in_segments_const(out.segments, cur, 20);
         if (!hdr)
             break;
-        const uint32_t name_va = rd32(hdr + 0x00U);
+        const uint32_t name_va = prx_va(out, rd32(hdr + 0x00U));
         const uint8_t len_words = hdr[0x09U];  // struct size in 32-bit words (usually 5 or 6)
         const uint16_t func_count = rd16(hdr + 0x0AU);
-        const uint32_t nid_table_va = rd32(hdr + 0x0CU);
-        const uint32_t stub_table_va = rd32(hdr + 0x10U);
+        const uint32_t nid_table_va = prx_va(out, rd32(hdr + 0x0CU));
+        const uint32_t stub_table_va = prx_va(out, rd32(hdr + 0x10U));
         const std::string mod_name = read_cstr_from_segs(out.segments, name_va);
 
         for (uint16_t i = 0; i < func_count; ++i) {
@@ -209,6 +233,58 @@ void scan_module_imports(LoadedPspImage& out, uint32_t modinfo_va) {
 
         const uint32_t step = (len_words >= 5U) ? static_cast<uint32_t>(len_words) * 4U : 20U;
         cur += step;
+    }
+}
+
+void scan_module_exports(LoadedPspImage& out, uint32_t modinfo_va) {
+    // .lib.ent entries are 16 bytes:
+    // +0x00 name pointer (0 for the module's own export)
+    // +0x04 flags (0x80000000 = module export, 0x40010011 = library export)
+    // +0x08 version[2], +0x0A uint16 num_functions
+    // +0x0C pointer to { u32 nid[num_func+num_vars]; u32 addr[num_func+num_vars]; }
+    const uint8_t* mi = find_in_segments_const(out.segments, modinfo_va, 52);
+    if (!mi)
+        return;
+    out.module_info_addr = modinfo_va;
+
+    uint32_t ent_top = prx_va(out, rd32(mi + 0x24U));
+    uint32_t ent_end = prx_va(out, rd32(mi + 0x28U));
+    if (ent_end <= ent_top)
+        return;
+
+    for (uint32_t cur = ent_top; cur + 16U <= ent_end; cur += 16U) {
+        const uint8_t* ent = find_in_segments_const(out.segments, cur, 16U);
+        if (!ent)
+            break;
+        const uint32_t name_va = rd32(ent + 0x00U);
+        const uint32_t flags = rd32(ent + 0x04U);
+        const uint8_t num_vars = ent[0x09U];
+        const uint16_t num_funcs = rd16(ent + 0x0AU);
+        const uint32_t table_va = prx_va(out, rd32(ent + 0x0CU));
+        const bool is_module_export = (flags & 0x80000000U) != 0U && name_va == 0U;
+        if (!is_module_export)
+            continue;
+
+        const uint32_t count = static_cast<uint32_t>(num_funcs) + num_vars;
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint8_t* nid_ptr =
+                find_in_segments_const(out.segments, table_va + i * 4U, 4U);
+            const uint8_t* addr_ptr =
+                find_in_segments_const(out.segments, table_va + (count + i) * 4U, 4U);
+            if (!nid_ptr || !addr_ptr)
+                break;
+            const uint32_t nid = rd32(nid_ptr);
+            const uint32_t addr = prx_va(out, rd32(addr_ptr));
+            if (nid == 0xD632ACDBU && out.module_start == 0U) {
+                out.module_start = addr;
+            } else if (nid == 0xCEE8593CU && out.module_stop == 0U) {
+                out.module_stop = addr;
+            }
+        }
+    }
+
+    if (out.module_start != 0U) {
+        out.entry_point = out.module_start;
     }
 }
 
@@ -284,8 +360,12 @@ bool parse_iso_filesystem(LoadedPspImage& img, std::string& error) {
         }
     }
 
-    // Prefer decrypted BOOT.BIN over encrypted ~PSP EBOOT.BIN when available
+    // Prefer decrypted BOOT.BIN over encrypted ~PSP EBOOT.BIN when available.
+    // For Prometheus CFW-patched ISOs (PROMETHEUS.PRX + EBOOT.OLD), EBOOT.BIN is
+    // a kernel-mode chain-loader stub while EBOOT.OLD holds the original game ELF.
     const IsoEntry* boot = img.find_iso_entry("PSP_GAME/SYSDIR/BOOT.BIN");
+    const IsoEntry* eboot_old = img.find_iso_entry("PSP_GAME/SYSDIR/EBOOT.OLD");
+    const IsoEntry* prometheus = img.find_iso_entry("PSP_GAME/SYSDIR/PROMETHEUS.PRX");
     const IsoEntry* eboot = img.find_iso_entry("PSP_GAME/SYSDIR/EBOOT.BIN");
     const IsoEntry* chosen = nullptr;
     std::vector<uint8_t> exe_buf;
@@ -309,7 +389,9 @@ bool parse_iso_filesystem(LoadedPspImage& img, std::string& error) {
         return false;
     };
 
-    if (!try_entry(boot) && !try_entry(eboot)) {
+    const IsoEntry* prometheus_target = prometheus ? eboot_old : nullptr;
+    if (!try_entry(boot) && !try_entry(prometheus_target) && !try_entry(eboot) &&
+        !try_entry(eboot_old)) {
         // Check if EBOOT.BIN is encrypted ~PSP
         if (eboot && eboot->size >= 4) {
             std::array<uint8_t, 4> magic{};
@@ -489,14 +571,27 @@ bool load_psp_elf_buffer(const uint8_t* data, size_t size, LoadedPspImage& out,
     const uint16_t e_shstrndx = rd16(data + 50U);
 
     out.base_addr = is_prx ? 0x08804000U : 0U;
-    out.entry_point = is_prx ? (out.base_addr + e_entry) : e_entry;
+    out.elf_entry_point = is_prx ? (out.base_addr + e_entry) : e_entry;
+    out.entry_point = out.elf_entry_point;
+    out.module_start = 0U;
+    out.module_stop = 0U;
+    out.module_info_addr = 0U;
+    out.gp_value = 0U;
     out.segments.clear();
     out.imports.clear();
 
     std::vector<uint32_t> seg_bases;
+    struct PendingRelocTable {
+        uint32_t offset = 0;
+        uint32_t size = 0;
+        uint32_t type = 0;
+    };
+    std::vector<PendingRelocTable> ph_relocs;
     uint32_t max_end = 0x08804000U;
     uint32_t modinfo_paddr = 0;
 
+    // Pass 1: load all PT_LOAD segments before applying any PRX relocations so
+    // seg_bases contains every segment even if PT_PRXRELOC appears out of order.
     for (uint16_t i = 0; i < e_phnum; ++i) {
         const size_t poff = e_phoff + static_cast<size_t>(i) * e_phentsize;
         if (poff + 32U > size)
@@ -527,7 +622,7 @@ bool load_psp_elf_buffer(const uint8_t* data, size_t size, LoadedPspImage& out,
             }
             out.segments.push_back(std::move(seg));
         } else if (p_type == 0x700000A0U && is_prx) {
-            apply_prx_relocations(data, size, seg_bases, out.segments, p_offset, p_filesz, p_type);
+            ph_relocs.push_back({p_offset, p_filesz, p_type});
         }
     }
 
@@ -537,7 +632,15 @@ bool load_psp_elf_buffer(const uint8_t* data, size_t size, LoadedPspImage& out,
         return false;
     }
 
-    // Scan section headers for PRX relocations and .rodata.sceModuleInfo
+    // Pass 2: apply PRX relocations once. When PT_PRXRELOC program headers exist,
+    // they span the concatenated SHT_PRXRELOC sections, so never apply both.
+    const bool applied_ph_relocs = !ph_relocs.empty();
+    for (const auto& rel : ph_relocs) {
+        apply_prx_relocations(data, size, seg_bases, out.segments, rel.offset, rel.size, rel.type);
+    }
+
+    // Scan section headers for PRX relocations (fallback when no PT_PRXRELOC) and
+    // .rodata.sceModuleInfo.
     uint32_t modinfo_va = 0;
     uint32_t shstr_off = 0;
     uint32_t shstr_size = 0;
@@ -558,7 +661,7 @@ bool load_psp_elf_buffer(const uint8_t* data, size_t size, LoadedPspImage& out,
         const uint32_t sh_offset = rd32(data + soff + 16U);
         const uint32_t sh_size = rd32(data + soff + 20U);
 
-        if (is_prx && sh_type == 0x700000A0U) {
+        if (is_prx && !applied_ph_relocs && sh_type == 0x700000A0U) {
             apply_prx_relocations(data, size, seg_bases, out.segments, sh_offset, sh_size, sh_type);
         }
 
@@ -590,6 +693,7 @@ bool load_psp_elf_buffer(const uint8_t* data, size_t size, LoadedPspImage& out,
     }
 
     if (modinfo_va != 0) {
+        scan_module_exports(out, modinfo_va);
         scan_module_imports(out, modinfo_va);
     }
 

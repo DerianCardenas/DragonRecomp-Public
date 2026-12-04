@@ -106,14 +106,22 @@ int PspAudio::reserve_src(int sample_count, int freq, int channels) {
     return 0;
 }
 
+int PspAudio::set_src_sample_count(int sample_count) {
+    if (sample_count > 0)
+        src_sample_count_ = sample_count;
+    return 0;
+}
+
 int PspAudio::release_src() {
     src_reserved_ = false;
     return 0;
 }
 
 int PspAudio::output_src(int vol, const int16_t* pcm) {
-    if (!src_reserved_ || !pcm)
+    if (!pcm)
         return -1;
+    if (!src_reserved_)
+        src_reserved_ = true;
     push_mixed_stereo(pcm, src_sample_count_, src_channels_ == 1, vol, vol);
     return src_sample_count_;
 }

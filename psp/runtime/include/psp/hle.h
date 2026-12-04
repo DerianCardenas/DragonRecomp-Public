@@ -42,6 +42,11 @@ class PspHle {
 public:
     static constexpr uint32_t kSyscallBase = 0x2000U;
 
+    // Reserved guest stub executed when a thread returns: `syscall kModuleReturnSyscall`.
+    // It lives just below the normal PRX load base (0x08804000) in unused user RAM.
+    static constexpr uint32_t kModuleReturnStub = 0x088000F0U;
+    static constexpr uint32_t kModuleReturnSyscall = 0x000FFFFFU;
+
     PspHle();
     void reset();
     void register_imports(const LoadedPspImage& img);
@@ -60,7 +65,15 @@ public:
     // Cooperative thread scheduler hooks
     void init_main_thread(PspCpuState& cpu, uint32_t entry_pc, uint32_t sp, uint32_t gp);
     bool schedule_next_thread(PspCpuState& cpu);
+    bool has_runnable_thread() const noexcept;
     void on_vblank(PspCpuState& cpu);
+
+    // Called when the module_start thread (or any thread) returns to its stub.
+    // Marks the module started, retires the thread and switches to the next one.
+    void on_module_return(PspRuntime& rt, PspCpuState& cpu);
+    bool module_return_pending() const noexcept { return module_return_pending_; }
+    bool module_started() const noexcept { return module_started_; }
+    uint32_t module_status() const noexcept { return module_status_; }
 
     uint32_t vblank_count() const noexcept { return vblank_count_; }
     uint64_t syscalls_handled() const noexcept { return syscalls_handled_; }
@@ -82,17 +95,30 @@ private:
         int id = 0;
         std::string name;
         ThreadState state = ThreadState::Dormant;
+        int init_priority = 32;
         int priority = 32;
+        uint32_t attr = 0;
         uint32_t entry_pc = 0;
+        uint32_t stack_base = 0;
         uint32_t stack_addr = 0;
         uint32_t stack_size = 0;
         uint64_t wake_time_us = 0;
         int wait_sema = 0;
+        int wait_sema_need = 0;
         int wait_evflag = 0;
         uint32_t wait_evflag_bits = 0;
         uint32_t wait_evflag_mode = 0;
         uint32_t wait_evflag_out_addr = 0;
         PspCpuState saved_ctx{};
+    };
+
+    struct HleVTimer {
+        int uid = 0;
+        std::string name;
+        bool active = false;
+        bool running = false;
+        uint64_t start_us = 0;
+        uint64_t elapsed_us = 0;
     };
 
     struct HleMemBlock {
@@ -133,6 +159,8 @@ private:
         uint64_t disc_offset = 0;
         uint64_t disc_size = 0;
         uint64_t cursor = 0;
+        int64_t async_result = 0;
+        bool has_async_result = false;
         std::filesystem::path host_path;
         std::fstream host_stream;
     };
@@ -147,6 +175,9 @@ private:
     void save_active_thread(const PspCpuState& cpu);
     void restore_active_thread(PspCpuState& cpu);
     void wake_waiting_threads(PspRuntime& rt);
+    bool yield_current_thread_for(PspCpuState& cpu, uint32_t delay_us);
+    void sleep_current_thread_until_vblank(PspCpuState& cpu, uint32_t delay_us);
+    bool has_timer_waiting_thread(int exclude_idx) const noexcept;
     uint64_t current_time_us(const PspCpuState& cpu) const noexcept;
     std::filesystem::path resolve_ms0_path(const std::string& guest_path) const;
 
@@ -161,6 +192,7 @@ private:
     std::vector<HleSema> semas_;
     std::vector<HleEventFlag> evflags_;
     std::vector<HleMutex> mutexes_;
+    std::vector<HleVTimer> vtimers_;
     std::vector<std::unique_ptr<HleFile>> files_;
     std::vector<HleDir> dirs_;
     int next_fd_ = 3;  // 0=stdin, 1=stdout, 2=stderr
@@ -175,6 +207,12 @@ private:
     uint32_t cpu_freq_mhz_ = 222U;
     uint32_t bus_freq_mhz_ = 111U;
     bool exit_requested_ = false;
+    bool module_return_pending_ = false;
+    bool module_started_ = false;
+    uint32_t module_status_ = 0U;
+    int module_thread_id_ = 0;
+    uint32_t savedata_status_ = 0U;
+    uint32_t msgdialog_status_ = 0U;
     std::string cwd_ = "ms0:/";
     std::filesystem::path save_dir_;
 };

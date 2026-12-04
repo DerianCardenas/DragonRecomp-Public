@@ -716,9 +716,17 @@ void PspInterpreter::step(PspRuntime& rt, PspCpuState& cpu) noexcept {
     uint32_t next_npc = cur_npc + 4U;
 
     if (!d.has_delay_slot) {
-        exec_non_branch(rt, cpu, d);
-        cpu.pc = next_pc;
-        cpu.npc = next_npc;
+        if (d.op == MipsOp::Syscall) {
+            // Advance PC/NPC before HLE syscall so any context switch saves the
+            // caller's return address and preserves the newly scheduled thread's PC.
+            cpu.pc = next_pc;
+            cpu.npc = next_npc;
+            exec_non_branch(rt, cpu, d);
+        } else {
+            exec_non_branch(rt, cpu, d);
+            cpu.pc = next_pc;
+            cpu.npc = next_npc;
+        }
         cpu.gpr[0] = 0U;
         ++cpu.cycles;
         return;
