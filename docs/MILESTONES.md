@@ -7,16 +7,25 @@ Details and acceptance criteria: [NES_SPEC.md](NES_SPEC.md) §5,
 [NDS_SPEC.md](NDS_SPEC.md), [PSP_SPEC.md](PSP_SPEC.md), [PS1_SPEC.md](PS1_SPEC.md),
 [N64_GENERIC_RECOMP_SPEC.md](N64_GENERIC_RECOMP_SPEC.md).
 
-**Estado consolidado en `main` (2026-12-02, commit `796a489`):** Las **10 consolas**
+**Estado consolidado en `main` (2026-12-04, commit `33818a8`, PR #2):** Las **10 consolas**
 (NES, SNES, GB/GBC, GBA, SMS/GG, PCE/TG-16, Genesis/MD, NDS, PSP, PS1), las librerías
-compartidas (`common/gpu3d`, `common/mips`), **DragonRecomp Studio** y el estudio **RD1**
-(`docs/N64_GENERIC_RECOMP_SPEC.md` v2.0) están integrados en `main`. Todas las ramas de
-características previas fueron mergeadas y depuradas (`main` es la única rama en `origin`).
-Compilación limpia (0 warnings, 294/294 targets con SDL3) y **60/60 pruebas de CTest** en
-verde en Windows MinGW-w64 (55 passed + 5 ROM-gated skipped con código 77); CI verde en
-`linux-clang`, `linux-gcc` y `windows-mingw` tanto en el repo privado como en
-`DerianCardenas/DragonRecomp-Public` (+ `release` Linux x64 verde). Siguiente frente:
-implementación de **Nintendo 64 Genérico (`n64recomp`)**.
+compartidas (`common/gpu3d`, `common/mips`), **DragonRecomp Studio**, el estudio **RD1**
+(`docs/N64_GENERIC_RECOMP_SPEC.md` v2.0) y los reportes de investigación en
+`.orchestrator/research/` están integrados en `main`. Tras el merge del **PR #2**
+(`33818a8`), el arranque y renderizado comercial de **PSP** (loader PRX multi-`HI16` /
+deduplicación `PT_PRXRELOC`/`SHT_PRXRELOC` / Prometheus `EBOOT.OLD`, `module_start` +
+`kModuleReturnStub`, scheduling cooperativo con preservación de PC, HLE async I/O /
+`ReferThreadStatus` / `AudioOutput2` / `VTimer` / `sceUtilitySavedata`+`MsgDialog`, y GE
+reversed-Z / clear-mask / sprites / swizzle-stride) fue verificado en modo solo lectura con
+salida **bit-exacta** (SHA-256 idéntico entre intérprete y nativo) en *Capcom Classics
+Collection Reloaded* y *Corpse Party*. Pruebas en verde: **8/8 CTests** locales de
+PSP/`common`, **59/59 CTests** headless en CI (54 passed + 5 ROM-gated skipped con código
+77) y **3/3 checks de CI** (`linux-clang`, `linux-gcc`, `windows-mingw`) en verde en `main`
+(+ `sync-public`). La validación independiente de **N64 Stage 1** sobre 296 ROMs reales
+(`.orchestrator/research/n64-stage1-validation.md`) confirmó que la propagación CRT0 mejora
+192/296 ROMs (mediana 15 → 839.5 instrucciones, máx. 14,885), sin reproducir aún el rango
+22,664–135,289 en un primer pase simplificado; siguiente frente: calibrar Stage 1 e iniciar
+**Nintendo 64 (`n64recomp`)** por el hito incremental **N64-A** (intérprete + Tier-1 HLE).
 
 **Entornos NES, SNES y Game Boy: cerrados y verificados (2026-11-13).** Todos sus
 milestones (N1–N5, S1–S4, G1–G5) están `done`; build limpio sin warnings
@@ -48,6 +57,8 @@ en vez de un `done` plano:
 | SMB2(J) hack hM04 | NES | **intérprete** (`interpreter_only`, truco de pila/MMC3; ver [[recomp-interrupt-timing-limit]]) | memoria del proyecto |
 | Pokémon Esmeralda | GBA | **intérprete** (`interpreter_only`, la cadena de llamadas del mixer m4a nunca retorna) | `studio/src/pipeline.cpp` `requires_interpreter_only()` |
 | Pokémon Mundo Misterioso: Equipo de Rescate Rojo | GBA | **intérprete** (`interpreter_only`, bucles continuos de audio/eventos) | `studio/src/pipeline.cpp` `requires_interpreter_only()` |
+| Capcom Classics Collection Reloaded (`ULUS10134`) | PSP | **nativo + fallback intérprete (bit-exacto)** — 120 frames, pantalla Autosave (50 colores, 128,835 px no negros, 1,291 funcs, SHA-256 idéntico intérprete/nativo) | PR #2 (`33818a8`), verificación ISO solo lectura |
+| Corpse Party (`NPUH10117`, Prometheus `EBOOT.OLD`) | PSP | **nativo + fallback intérprete (bit-exacto)** — 400 frames, storage check y splash *XSEED GAMES* (136 colores, 16,431 px no negros, 2,543 funcs, SHA-256 idéntico intérprete/nativo) | PR #2 (`33818a8`), verificación ISO solo lectura |
 
 Regla de oro (spec 003 §3.5): un juego solo cuenta como "recompilado" si
 `report.toml` trae `interpreter_only = false` y 0 fallbacks observados. GB y
@@ -102,13 +113,14 @@ de `specs/003-ci-e2e-verificacion/tasks.md` (Tarea 5, Tarea 6.3/6.4).
 | NDS4 | Static recompiler `ndsrecomp` | Desensamblador recursivo ARMv5TE/Thumb desde Main RAM + emisor C99 (`func_02XXXXXX_arm`/`_thumb`) + fallback dinámico + tests | done |
 | NDS5 | DragonRecomp Studio integration for Nintendo DS | Detección `.nds`, carátulas `Nintendo - Nintendo DS`, auto-pipeline (`ndsrecomp` + `libnds_runtime.a` + `libdragon_gpu3d.a`), controles + táctil, empaquetador y tests | done |
 | PSP1 | PlayStation Portable spec, knowledge base & shared `common/mips` | `docs/PSP_SPEC.md`, `knowledge/psp.toml`, decodificador compartido `common/mips` (R3000A + Allegrex + R4300i) + `dragon_mips_tests` | done |
-| PSP2 | PSP runtime (`psp/runtime`: ELF/PRX/PBP/ISO/CSO loader + Allegrex/FPU/VFPU interpreter + HLE kernel) | `psp_cpu_unit_tests` y `psp_hle_unit_tests` pass; bus 64 MB RAM/2 MB VRAM/16 KB Scratchpad, relocaciones PRX, descompresión CSO zlib, NID stubs y kernel HLE (`ThreadMan`, `SysMem`, `sceDisplay`, `sceCtrl`, `sceGe`, `sceAudio`, `IoFileMgr`) | done |
-| PSP3 | PSP Graphics Engine (GE) 3D + `sceAudio` + SDL3 480×272 Frontend | `psp_ge_unit_tests` pass; display lists GE conectadas a `common/gpu3d` (480×272 16:9), texturas + CLUT + swizzle 16×8, mixer estéreo 44.1 kHz y save states `DRST` | done |
-| PSP4 | Static recompiler `psprecomp` | `psp_recomp_unit_tests` pass; CFG recursivo Allegrex + emisor C99 (`func_08XXXXXX`, delay slots, branch-likely, syscalls HLE, despacho indirecto con fallback) | done |
+| PSP2 | PSP runtime (`psp/runtime`: ELF/PRX/PBP/ISO/CSO loader + Allegrex/FPU/VFPU interpreter + HLE kernel) | `psp_cpu_unit_tests`, `psp_hle_unit_tests` y `psp_loader_unit_tests` pass; bus 64 MB RAM/2 MB VRAM/16 KB Scratchpad, relocaciones PRX multi-`HI16` deduplicadas (`PT_PRXRELOC`/`SHT_PRXRELOC`), `EBOOT.OLD` (Prometheus), `module_start` + `kModuleReturnStub`, scheduling cooperativo con preservación de PC, I/O asíncrono, `ReferThreadStatus`, `AudioOutput2`, `VTimer`, `sceUtilitySavedata`/`MsgDialog` y bloqueo vblank-aware | done |
+| PSP3 | PSP Graphics Engine (GE) 3D + `sceAudio` + SDL3 480×272 Frontend | `psp_ge_unit_tests` y `dragon_gpu3d_tests` pass; display lists GE sobre `common/gpu3d` (480×272 16:9), reversed-Z (`ZTEST` 8 modos), `CLEARMODE` selectivo, `GU_SPRITES` (color/Z 2.º vértice), texturas + CLUT + swizzle-stride (`tex_buf_width`), mixer estéreo 44.1 kHz y save states `DRST` | done |
+| PSP4 | Static recompiler `psprecomp` | `psp_recomp_unit_tests` pass; CFG recursivo Allegrex + emisor C99 (`func_08XXXXXX`, delay slots, branch-likely, syscalls HLE, unwind con preservación de PC en yield/cambio de hilo, despacho indirecto con fallback) | done |
 | PSP5 | DragonRecomp Studio integration for PlayStation Portable | Detección streaming `.iso`/`.cso`/`.pbp`/`.elf`/`.prx`, carátulas `Sony - PlayStation Portable`, auto-pipeline (`psprecomp` + `libpsp_runtime.a` + `libdragon_mips.a` + `libdragon_gpu3d.a`), tarjeta de controles PSP, empaquetador y `studio_unit_tests` | done |
+| PSP6 | Estabilización de arranque comercial PSP (PR #2, `33818a8`) | Verificación read-only en ISOs reales con salida bit-exacta intérprete == nativo: *Capcom Classics Collection Reloaded* (120 frames, 50 colores, 128,835 px no negros) y *Corpse Party* (400 frames, storage check + splash *XSEED GAMES*, 136 colores, 16,431 px no negros); 8/8 CTests PSP/`common` y 3/3 CI checks verdes | done |
 | PS1-1 | PlayStation 1 spec & knowledge base | `docs/PS1_SPEC.md`, `knowledge/ps1.toml`, soporte `platform = "ps1"` en `common/config` | done |
 | PS1-2 | PS1 runtime (`ps1/runtime`: `PS-X EXE` + `.cue`/`.bin`/`.iso` loader, R3000A + COP0 + GTE COP2, DMA Ch0–6, Timers, IRQ, CD-ROM, SIO0, BIOS HLE) | `ps1_cpu_gte_unit_tests` y `ps1_spu_bios_unit_tests` pass; GTE completo (`RTPS`/`RTPT`/`NCLIP`/`MVMVA`/`AVSZ3/4`/UNR), DMA OTC/GPU linked-list, BIOS HLE `A(xx)`/`B(xx)`/`C(xx)` y save states `DRST` `"PS1 "` | done |
 | PS1-3 | PS1 GPU (`GP0`/`GP1`, VRAM 1024×512 BGR555) + 24-ch SPU ADPCM + SDL3 4:3 Frontend | `ps1_gpu_unit_tests` pass; polígonos flat/Gouraud/texturizados (4/8/15-bit + CLUT), semi-transparencia, sprites/líneas, blits VRAM, SPU ADPCM 44.1 kHz y frontend SDL3 | done |
 | PS1-4 | Static recompiler `psxrecomp` | `ps1_recomp_unit_tests` pass; CFG recursivo R3000A + emisor C99 (`func_80XXXXXX`, delay slots, COP0/GTE, BIOS HLE y despacho dinámico con fallback) | done |
 | PS1-5 | DragonRecomp Studio integration for PlayStation 1 | Detección streaming `.cue`/`.bin`/`.iso`/`.psexe` (sin conflicto con PSP ni Genesis), carátulas `Sony - PlayStation`, auto-pipeline (`psxrecomp` + `libps1_runtime.a` + `libdragon_mips.a`), controles PS1, empaquetador y `studio_unit_tests` | done |
-| RD1 | R&D: Arquitectura N64 Genérico (`docs/N64_GENERIC_RECOMP_SPEC.md` v2.0) | Validada empíricamente en 296 ROMs reales: magic/CIC 100%, CRT0 ConstProp, puerta de legalidad VR4300i, JTs IDO/GCC `-O2`, I-Cache 32B + `body_hash` + `reloc_norm_hash` (`OVLC` v1), SP Yield `SIG0..2`, CIC-6105, `DRST` LZ4 y contratos `common/mips` + `common/gpu3d` | done |
+| RD1 | R&D: Arquitectura N64 Genérico (`docs/N64_GENERIC_RECOMP_SPEC.md` v2.0 + `.orchestrator/research/`) | Diseño v2.0 + auditoría independiente de Stage 1 en 296 ROMs reales (`n64-stage1-validation.md`): magic/CIC 100%, propagación CRT0 mejora 192/296 ROMs (mediana 15 → 839.5 insns, máx. 14,885; no reproduce 22,664–135,289 en primer pase simplificado), `n64recomp-internals.md` propone hito inicial **N64-A** sobre `common/mips` + `common/gpu3d` | done |

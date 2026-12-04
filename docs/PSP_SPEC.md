@@ -34,8 +34,9 @@ Todas las direcciones virtuales MIPS (`KUSEG` `0x00000000`, `KSEG0` `0x80000000`
 
 1. **Contenedor:**
    - **PBP (`\0PBP`):** extrae `PARAM.SFO` (título/DISC_ID) y el segmento `DATA.PSP` (offset tabla `[6]`).
-   - **ISO / CSO:** monta el sistema de archivos ISO9660 (descomprimiendo bloques de 2 KiB vía `zlib` en `.cso`), lee `PSP_GAME/PARAM.SFO` y carga `PSP_GAME/SYSDIR/BOOT.BIN` o `EBOOT.BIN` (ELF/PRX).
-   - **ELF / PRX:** carga segmentos `PT_LOAD`, aplica relocaciones PRX (`SHT_PRXRELOC` tipo `0x700000A0` cuando `e_type == 0xFFA0`, base por defecto `0x08804000`), localiza `.rodata.sceModuleInfo` (`SceModuleInfo`) y recorre `.lib.stub` (`stub_top..stub_end`).
+   - **ISO / CSO:** monta el sistema de archivos ISO9660 (descomprimiendo bloques de 2 KiB vía `zlib` en `.cso`), lee `PSP_GAME/PARAM.SFO` y carga `PSP_GAME/SYSDIR/BOOT.BIN` o `EBOOT.BIN` (ELF/PRX). Para ISOs parcheadas con Prometheus CFW (`PSP_GAME/SYSDIR/PROMETHEUS.PRX` + `EBOOT.OLD`), detecta y carga directamente el `EBOOT.OLD` ELF sin cifrar en lugar del stub de 26 KiB.
+   - **ELF / PRX:** carga en dos pasadas todos los segmentos `PT_LOAD`, aplica relocaciones PRX deduplicadas (`PT_PRXRELOC` cuando existe; fallback a `SHT_PRXRELOC` `0x700000A0` solo si no hay `PT_PRXRELOC`, con cola multi-`R_MIPS_HI16` para pares consecutivos `HI16`/`LO16`, `R_MIPS_16`/`R_MIPS_GPREL16`, base por defecto `0x08804000`), localiza `.rodata.sceModuleInfo` (`SceModuleInfo`), resuelve exports (`module_start` NID `0xD632ACDB`, `module_stop` con fallback a `e_entry`) y recorre `.lib.stub` (`stub_top..stub_end`).
+   - **Ciclo de vida de arranque:** el hilo principal y `sceKernelCreateThread` inicializan `$ra = kModuleReturnStub` (`0x088000F0`, `syscall 0x000FFFFF`) para gestionar retornos de `module_start` y planificar hilos en bucle presupuestado `run_frame()` con preservación de PC ante `vblank_yield`/cambios de hilo tanto en el intérprete como en el código C99 emitido.
 2. **Parcheo de Stubs a Syscalls HLE:**
    - Cada entrada de `PspModuleImport` vincula un `library_name` y un arreglo de hashes **NID** de 32 bits con los stubs de 8 bytes en `.text`.
    - El cargador registra cada par `(library_name, nid)` en la tabla de despacho HLE y reemplaza el stub por:
@@ -45,14 +46,16 @@ Todas las direcciones virtuales MIPS (`KUSEG` `0x00000000`, `KSEG0` `0x80000000`
      ```
    - Tanto el intérprete como el código C99 recompilado ejecutan `psp_hle_syscall(cpu, code20)` en el delay slot / stub, logrando 100 % paridad entre intérprete y recompilación estática.
 3. **Módulos HLE principales:**
-   - `ThreadManForUser`: `sceKernelCreateThread`, `sceKernelStartThread`, `sceKernelExitThread`, `sceKernelExitDeleteThread`, `sceKernelSleepThread`, `sceKernelSleepThreadCB`, `sceKernelDelayThread`, `sceKernelDelayThreadCB`, `sceKernelCreateCallback`, `sceKernelCreateSema`, `sceKernelSignalSema`, `sceKernelWaitSema`, `sceKernelDeleteSema`, `sceKernelGetSystemTimeLow`, `sceKernelGetSystemTimeWide`.
+   - `ThreadManForUser`: `sceKernelCreateThread`, `sceKernelStartThread`, `sceKernelExitThread`, `sceKernelExitDeleteThread`, `sceKernelReferThreadStatus` (`SceKernelThreadInfo`), `sceKernelChangeThreadPriority`, `sceKernelSleepThread`/`CB`, `sceKernelDelayThread`/`CB`, `sceKernelCreateCallback`, `sceKernelCreateSema`, `sceKernelSignalSema`, `sceKernelWaitSema`/`CB` (con bloqueo cooperativo consciente de vblank), `sceKernelDeleteSema`, `VTimer` (`Create`/`Start`/`Stop`/`Delete`/`GetVTimerTime*`/`GetVTimerBase*`), `sceKernelGetSystemTimeLow`/`Wide`.
+   - `Kernel_Library`: `sceKernelMemset`, `sceKernelLockLwMutexCB`, `sceKernelCpuSuspendIntr`/`ResumeIntr`.
    - `LoadExecForUser`: `sceKernelRegisterExitCallback`, `sceKernelExitGame`.
    - `SysMemUserForUser`: `sceKernelAllocPartitionMemory`, `sceKernelGetBlockHeadAddr`, `sceKernelFreePartitionMemory`, `sceKernelMaxFreeMemSize`, `sceKernelTotalFreeMemSize`.
    - `sceDisplay`: `sceDisplaySetMode`, `sceDisplaySetFrameBuf`, `sceDisplayGetFrameBuf`, `sceDisplayWaitVblank`, `sceDisplayWaitVblankStart`, `sceDisplayWaitVblankCB`, `sceDisplayWaitVblankStartCB`, `sceDisplayGetVcount`.
    - `sceCtrl`: `sceCtrlSetSamplingCycle`, `sceCtrlSetSamplingMode`, `sceCtrlReadBufferPositive`, `sceCtrlPeekBufferPositive`, `sceCtrlReadLatch`, `sceCtrlPeekLatch`.
-   - `sceGe_user`: `sceGeEdramGetAddr`, `sceGeEdramGetSize`, `sceGeListEnQueue`, `sceGeListEnQueueHead`, `sceGeListUpdateStallAddr`, `sceGeListSync`, `sceGeDrawSync`, `sceGeSetCallback`, `sceGeUnsetCallback`.
-   - `sceAudio`: `sceAudioChReserve`, `sceAudioChRelease`, `sceAudioOutput`, `sceAudioOutputBlocking`, `sceAudioOutputPanned`, `sceAudioOutputPannedBlocking`, `sceAudioChangeChannelVolume`, `sceAudioSetChannelDataLen`.
-   - `IoFileMgrForUser`: `sceIoOpen`, `sceIoClose`, `sceIoRead`, `sceIoWrite`, `sceIoLseek`, `sceIoLseek32`, `sceIoGetstat` (sobre ISO/UMD `disc0:/` y directorio `ms0:/`).
+   - `sceGe_user`: `sceGeEdramGetAddr`, `sceGeEdramGetSize`, `sceGeListEnQueue`, `sceGeListEnQueueHead`, `sceGeListUpdateStallAddr`, `sceGeListSync`, `sceGeDrawSync`, `sceGeSetCallback`, `sceGeUnsetCallback` (con soporte GE de 8 modos `ZTEST` / reversed-Z, máscaras selectivas `CLEARMODE`, color/Z de 2.º vértice en `GU_SPRITES` y stride exacto `tex_buf_width` en texturas swizzled).
+   - `sceAudio`: `sceAudioChReserve`, `sceAudioChRelease`, `sceAudioOutput`, `sceAudioOutputBlocking`, `sceAudioOutputPanned`, `sceAudioOutputPannedBlocking`, `sceAudioChangeChannelVolume`, `sceAudioSetChannelDataLen`, `sceAudioGetChannelRestLength` y API `sceAudioOutput2*` (`Reserve`/`OutputBlocking`/`ChangeLength`/`Release`/`GetRestSample`) con bloqueo cooperativo vblank-aware.
+   - `IoFileMgrForUser`: `sceIoOpen`/`Async`, `sceIoClose`/`Async`, `sceIoRead`/`Async`, `sceIoWrite`, `sceIoLseek`/`32`/`Async`, `sceIoWaitAsync`/`CB`, `sceIoPollAsync`, `sceIoGetstat` (sobre ISO/UMD `disc0:/` y directorio `ms0:/`).
+   - `sceUtility`: máquinas de estado `sceUtilitySavedata*` (`InitStart`/`Update`/`ShutdownStart`/`GetStatus`) y `sceUtilityMsgDialog*`.
    - `UtilsForUser`: `sceKernelDcacheWritebackAll`, `sceKernelDcacheWritebackRange`, `sceKernelDcacheWritebackInvalidateAll`, `sceKernelDcacheWritebackInvalidateRange`, `sceKernelIcacheInvalidateAll`, `sceKernelLibcTime`, `sceKernelLibcClock`, `sceKernelLibcGettimeofday`.
    - `sceRtc`: `sceRtcGetCurrentClockLocalTime`, `sceRtcGetCurrentTick`, `sceRtcGetTickResolution`.
 
