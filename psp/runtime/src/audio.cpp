@@ -169,4 +169,45 @@ size_t PspAudio::queued_frames() const {
     return count_ / 2U;
 }
 
+void PspAudio::save_state(dragon::StateWriter& w) const {
+    w.write_u32(static_cast<uint32_t>(channels_.size()));
+    for (const auto& ch : channels_) {
+        w.write_bool(ch.reserved);
+        w.write_i32(ch.sample_count);
+        w.write_i32(ch.format);
+        w.write_i32(ch.vol_left);
+        w.write_i32(ch.vol_right);
+        w.write_i32(ch.pending_samples);
+    }
+    w.write_bool(src_reserved_);
+    w.write_i32(src_sample_count_);
+    w.write_i32(src_freq_);
+    w.write_i32(src_channels_);
+}
+
+bool PspAudio::load_state(dragon::StateReader& r) {
+    uint32_t channel_count = 0;
+    if (!r.read_u32(channel_count) || channel_count != channels_.size())
+        return false;
+    std::array<Channel, kMaxChannels> channels{};
+    for (auto& ch : channels) {
+        if (!r.read_bool(ch.reserved) || !r.read_i32(ch.sample_count) ||
+            !r.read_i32(ch.format) || !r.read_i32(ch.vol_left) || !r.read_i32(ch.vol_right) ||
+            !r.read_i32(ch.pending_samples))
+            return false;
+    }
+    bool src_reserved = false;
+    int32_t src_sample_count = 0, src_freq = 0, src_channels = 0;
+    if (!r.read_bool(src_reserved) || !r.read_i32(src_sample_count) || !r.read_i32(src_freq) ||
+        !r.read_i32(src_channels))
+        return false;
+
+    channels_ = channels;
+    src_reserved_ = src_reserved;
+    src_sample_count_ = src_sample_count;
+    src_freq_ = src_freq;
+    src_channels_ = src_channels;
+    return true;
+}
+
 }  // namespace dragon::psp

@@ -5,6 +5,8 @@
 #include <mutex>
 #include <vector>
 
+#include "dragon/state_io.h"
+
 namespace dragon::psp {
 
 class PspAudio {
@@ -35,6 +37,14 @@ public:
     // Pull mixed stereo PCM16 frames for SDL3 audio stream (fills with silence on underrun).
     void pop_stereo(int16_t* dst, size_t stereo_frames);
     size_t queued_frames() const;
+
+    // Save State v2 peripheral serialization: reserved channel configuration
+    // (format/sample count/volume) and the SRC/AudioOutput2 channel. The
+    // mixed-output ring buffer is NOT serialized: it only holds already-mixed
+    // PCM frames queued for the audio backend, which is host playback state,
+    // not guest/game state, and is safely dropped (silence) across a load.
+    void save_state(dragon::StateWriter& w) const;
+    bool load_state(dragon::StateReader& r);
 
 private:
     struct Channel {

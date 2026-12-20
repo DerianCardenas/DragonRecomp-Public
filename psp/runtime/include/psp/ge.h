@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "dragon/gpu3d.h"
+#include "dragon/state_io.h"
 
 namespace dragon::psp {
 
@@ -37,7 +38,23 @@ public:
     uint32_t triangles_submitted() const noexcept { return triangles_submitted_; }
     bool has_ge_drawn() const noexcept { return has_ge_drawn_; }
 
+    // GE draw-buffer registers (FBP/FBW), as last set by the display list.
+    uint32_t draw_fb_ptr() const noexcept { return fb_ptr_; }
+    uint32_t draw_fb_width() const noexcept { return fb_width_; }
+    uint32_t draw_fb_pixel_format() const noexcept { return fb_pixel_format_; }
+
     const dragon::gpu3d::SoftGpu3d& gpu3d() const noexcept { return gpu3d_; }
+
+    // Save State v2 peripheral serialization: display/draw-buffer registers,
+    // transform state, texture/CLUT registers, blend/test registers and list
+    // bookkeeping. The rasterizer's internal color/depth target (`gpu3d_`)
+    // and the decoded-texture cache (`decoded_tex_`) are NOT serialized: both
+    // are pure render-target/cache state derived from VRAM (already part of
+    // the base CPU+memory save state) and the next display list replayed
+    // after a load, so re-deriving them is correct and avoids duplicating
+    // several MB of framebuffer/depth data per save slot.
+    void save_state(dragon::StateWriter& w) const;
+    bool load_state(dragon::StateReader& r);
 
 private:
     struct GeListState {

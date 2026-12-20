@@ -1,9 +1,11 @@
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 #include "nds/bus.h"
 #include "nds/interpreter.h"
+#include "nds/runtime.h"
 
 using namespace dragon::nds;
 
@@ -47,6 +49,15 @@ void test_armv5te_clz_qadd_dsp_and_cp15() {
     assert(arm9.q == 1U);
     assert(static_cast<int32_t>(arm9.r[4]) == -70);
     assert(arm9.r[7] == 0x41059461U);
+
+    // An oversized CP15 TCM exponent must be rejected without a 32-bit shift
+    // wrapping the configured size to zero.
+    const uint32_t dtcm_before = arm9.dtcm_size;
+    const uint32_t itcm_before = arm9.itcm_size;
+    nds_cp15_write(&arm9, 9U, 1U, 0U, 0x027C0000U | (23U << 1U));
+    nds_cp15_write(&arm9, 9U, 1U, 1U, (23U << 1U));
+    assert(arm9.dtcm_size == dtcm_before && arm9.dtcm_size != 0U);
+    assert(arm9.itcm_size == itcm_before && arm9.itcm_size != 0U);
     std::printf("  passed!\n");
 }
 
@@ -116,12 +127,51 @@ void test_touchscreen_spi_and_swi_hle() {
     std::printf("  passed!\n");
 }
 
+void test_dynamic_arm9_call_runs_until_lr() {
+    std::printf("Running test_dynamic_arm9_call_runs_until_lr...\n");
+    Bus bus;
+    NdsCpuState arm9{}, arm7{};
+    bus.reset(arm9, arm7);
+
+    constexpr uint32_t caller = 0x02000000U;
+    constexpr uint32_t return_pc = caller + 4U;
+    constexpr uint32_t callee = 0x02000010U;
+    bus.arm9_write32(caller, 0xEB000002U, &arm9);  // BL callee
+    bus.arm9_write32(callee, 0xE3A0002AU, &arm9);  // MOV R0, #42
+    bus.arm9_write32(callee + 4U, 0xE12FFF1EU, &arm9);  // BX LR
+
+    arm9.r[14] = return_pc;
+    nds_runtime_dispatch(&arm9, callee, caller);
+    assert(arm9.r[0] == 42U);
+    assert(arm9.r[15] == return_pc);
+    assert(arm9.thumb == 0U);
+    std::printf("  passed!\n");
+}
+
+void test_optional_real_nds_rom_one_frame() {
+    const char* rom = std::getenv("DRAGON_TEST_NDS_ROM");
+    if (!rom || !*rom)
+        return;
+    std::printf("Running test_optional_real_nds_rom_one_frame...\n");
+    Bus bus;
+    std::string err;
+    assert(bus.load_rom(rom, &err));
+    NdsCpuState arm9{}, arm7{};
+    bus.reset(arm9, arm7);
+    const uint64_t before = bus.frame_count();
+    run_frame(arm9, arm7, bus);
+    assert(bus.frame_count() > before);
+    std::printf("  passed!\n");
+}
+
 }  // namespace
 
 int main() {
     test_armv5te_clz_qadd_dsp_and_cp15();
     test_ipc_fifo_and_math_hw();
     test_touchscreen_spi_and_swi_hle();
+    test_dynamic_arm9_call_runs_until_lr();
+    test_optional_real_nds_rom_one_frame();
     std::printf("All NDS CPU/Bus/IPC unit tests passed!\n");
     return 0;
 }

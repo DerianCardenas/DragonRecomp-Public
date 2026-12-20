@@ -32,7 +32,8 @@ int main(int argc, char** argv) {
     }
 
     const std::filesystem::path resolved_rom =
-        dragon::resolve_rom_path(opts.rom_path, opts.expected_sha1);
+        dragon::resolve_rom_path(opts.rom_path, opts.expected_sha1, "DRAGON_ROM_DIR",
+                                 {".pce", ".sgx"});
     if (resolved_rom.empty()) {
         std::fprintf(stderr,
                      "No se encontro el ROM original.\n"

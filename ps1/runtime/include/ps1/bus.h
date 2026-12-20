@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "dragon/state_io.h"
 #include "ps1/cdrom.h"
 #include "ps1/gpu.h"
 #include "ps1/spu.h"
@@ -73,6 +74,7 @@ public:
     uint16_t pad_buttons() const noexcept { return pad_buttons_; }
 
     void step_timers(uint32_t cpu_cycles) noexcept;
+    void step_cdrom(uint32_t cpu_cycles) noexcept;
     void on_vblank() noexcept;
 
     Ps1Gpu& gpu() noexcept { return gpu_; }
@@ -80,6 +82,7 @@ public:
     Ps1Spu& spu() noexcept { return spu_; }
     const Ps1Spu& spu() const noexcept { return spu_; }
     Ps1Cdrom& cdrom() noexcept { return cdrom_; }
+    const Ps1Cdrom& cdrom() const noexcept { return cdrom_; }
 
     uint8_t* main_ram() noexcept { return main_ram_.data(); }
     const uint8_t* main_ram() const noexcept { return main_ram_.data(); }
@@ -89,6 +92,13 @@ public:
     // Direct RAM pointer helper for BIOS HLE string/buffer access
     uint8_t* ram_ptr(uint32_t addr) noexcept;
     const uint8_t* ram_ptr(uint32_t addr) const noexcept;
+
+    // Save State v2 peripheral serialization: interrupt controller (I_STAT/
+    // I_MASK), DMA channel registers, Timers 0..2 and the SIO0 pad state
+    // machine. Does NOT include GPU/SPU/CD-ROM or main RAM/scratchpad/BIOS
+    // (those are serialized separately by the runtime and Ps1Cdrom).
+    void save_state(dragon::StateWriter& w) const;
+    bool load_state(dragon::StateReader& r);
 
 private:
     struct DmaChannel {

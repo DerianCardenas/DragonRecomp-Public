@@ -6,6 +6,7 @@
 #include <cstring>
 #include <vector>
 
+#include "dragon/process.h"
 #include "imgui.h"
 #include "studio/app.h"
 #include "studio/theme.h"
@@ -15,18 +16,7 @@ namespace dragon::studio {
 namespace {
 
 void open_dir_os(const std::filesystem::path& folder) {
-    if (folder.empty() || !std::filesystem::exists(folder)) {
-        return;
-    }
-#if defined(_WIN32)
-    std::string cmd = "explorer \"" + folder.string() + "\"";
-    int ret = std::system(cmd.c_str());
-    (void)ret;
-#else
-    std::string cmd = "xdg-open \"" + folder.string() + "\" >/dev/null 2>&1 &";
-    int ret = std::system(cmd.c_str());
-    (void)ret;
-#endif
+    (void)dragon::open_in_file_manager(folder);
 }
 
 // Draws a dashed rounded rectangle border for the ROM drop-zone.
@@ -578,7 +568,7 @@ void StudioApp::render_recompiler() {
         ImGui::Dummy(ImVec2(0.f, 14.f));
 
         const PipelineStage stage = pipeline_.stage();
-        const auto& stats = pipeline_.stats();
+        const RecompStats stats = pipeline_.stats();
         const bool is_ready = (stage == PipelineStage::Ready);
         const bool is_failed = (stage == PipelineStage::Failed);
         const bool is_compiling =

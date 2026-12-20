@@ -109,7 +109,12 @@ public:
     std::filesystem::path output_binary_windows() const;
     std::filesystem::path workspace_dir() const;
     std::filesystem::path config_file_path() const;
-    const RecompStats& stats() const;
+    RecompStats stats() const;
+
+    // Configures active ROM and isolated workspace directory without starting a background worker
+    // (used by deterministic unit tests for diagnostics/repair).
+    void set_active_rom_for_testing(const RomInfo& rom,
+                                    const std::filesystem::path& workspace_dir = {});
 
     // Launch game and monitor fallbacks
     bool launch_game(bool fullscreen = false, bool crt_filter = false,

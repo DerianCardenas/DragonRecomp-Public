@@ -73,6 +73,23 @@ bool is_hex_sha1(std::string_view s) {
     return true;
 }
 
+std::string unescape_cmake_or_c(std::string_view sv) {
+    std::string out;
+    out.reserve(sv.size());
+    for (size_t i = 0; i < sv.size(); ++i) {
+        if (sv[i] == '\\' && i + 1 < sv.size()) {
+            const char next = sv[i + 1];
+            if (next == '\\' || next == '"' || next == '$' || next == ';') {
+                out.push_back(next);
+                ++i;
+                continue;
+            }
+        }
+        out.push_back(sv[i]);
+    }
+    return out;
+}
+
 std::string extract_quoted_after(const std::string& text, std::string_view marker) {
     const size_t pos = text.find(marker);
     if (pos == std::string::npos) {
@@ -84,6 +101,75 @@ std::string extract_quoted_after(const std::string& text, std::string_view marke
         return {};
     }
     return text.substr(start, end - start);
+}
+
+std::string extract_cmake_def_string(const std::string& cmake_txt, std::string_view macro_name) {
+    // 1. Escaped CMake quoted form: "MACRO_NAME=\"...\""
+    const std::string escaped_marker = std::string(macro_name) + "=\\\"";
+    if (const size_t pos = cmake_txt.find(escaped_marker); pos != std::string::npos) {
+        const size_t start = pos + escaped_marker.size();
+        for (size_t i = start; i + 1 < cmake_txt.size(); ++i) {
+            if (cmake_txt[i] == '\\' && cmake_txt[i + 1] == '"') {
+                // Check how many backslashes precede '"': odd means closing \" of the C literal
+                size_t bs = 0;
+                for (size_t k = i + 1; k > start && cmake_txt[k - 1] == '\\'; --k) {
+                    ++bs;
+                }
+                if ((bs % 4U) == 1U) {
+                    // Unescape two levels (CMake quoted string -> C literal)
+                    return unescape_cmake_or_c(
+                        unescape_cmake_or_c(cmake_txt.substr(start, i - start)));
+                }
+            }
+        }
+    }
+    // 2. Legacy unescaped form: MACRO_NAME="..."
+    return extract_quoted_after(cmake_txt, std::string(macro_name) + "=\"");
+}
+
+bool resolve_confined_child_path(const std::filesystem::path& base_dir, std::string_view raw_rel,
+                                 std::filesystem::path& out_resolved) {
+    if (raw_rel.empty() || raw_rel.front() == '/' || raw_rel.front() == '\\') {
+        return false;
+    }
+    if (raw_rel.size() >= 2U && std::isalpha(static_cast<unsigned char>(raw_rel[0])) &&
+        raw_rel[1] == ':') {
+        return false;
+    }
+
+    std::string norm(raw_rel);
+    for (char& c : norm) {
+        if (c == '\\') {
+            c = '/';
+        }
+    }
+
+    const std::filesystem::path rel_path(norm);
+    if (rel_path.is_absolute() || rel_path.has_root_name() || rel_path.has_root_directory()) {
+        return false;
+    }
+    for (const auto& part : rel_path) {
+        if (part == "..") {
+            return false;
+        }
+    }
+
+    std::error_code ec1;
+    std::error_code ec2;
+    const auto canon_base = std::filesystem::weakly_canonical(base_dir, ec1);
+    const auto candidate = base_dir / rel_path;
+    const auto canon_cand = std::filesystem::weakly_canonical(candidate, ec2);
+    if (ec1 || ec2 || canon_base.empty() || canon_cand.empty()) {
+        return false;
+    }
+
+    const auto rel = canon_cand.lexically_relative(canon_base);
+    if (rel.empty() || rel == "." || rel.is_absolute() || *rel.begin() == "..") {
+        return false;
+    }
+
+    out_resolved = candidate;
+    return true;
 }
 
 bool is_likely_linux_binary(const std::filesystem::path& p) {
@@ -142,26 +228,31 @@ void scan_dir_for_executables(const std::filesystem::path& dir, std::filesystem:
         return;
     }
 
-    // 1. Check run.sh for target Linux binary name
+    // 1. Check run.sh for target Linux binary name (strictly confined to `dir`)
     if (exec_linux.empty() && std::filesystem::exists(dir / "run.sh", ec)) {
         const std::string sh = read_text_file(dir / "run.sh");
         for (std::string_view marker :
              {std::string_view("exec \"$SCRIPT_DIR/"), std::string_view("exec \"${SCRIPT_DIR}/")}) {
             const std::string bin_name = extract_quoted_after(sh, marker);
-            if (!bin_name.empty() && std::filesystem::exists(dir / bin_name, ec) &&
-                std::filesystem::is_regular_file(dir / bin_name, ec)) {
-                exec_linux = dir / bin_name;
+            std::filesystem::path resolved;
+            if (resolve_confined_child_path(dir, bin_name, resolved) &&
+                std::filesystem::exists(resolved, ec) &&
+                std::filesystem::is_regular_file(resolved, ec)) {
+                exec_linux = resolved;
                 break;
             }
         }
     }
 
-    // 2. Check run.bat for target Windows binary name
+    // 2. Check run.bat for target Windows binary name (strictly confined to `dir`)
     if (exec_windows.empty() && std::filesystem::exists(dir / "run.bat", ec)) {
         const std::string bat = read_text_file(dir / "run.bat");
         const std::string bin_name = extract_quoted_after(bat, "start \"\" \"%SCRIPT_DIR%");
-        if (!bin_name.empty() && std::filesystem::exists(dir / bin_name, ec)) {
-            exec_windows = dir / bin_name;
+        std::filesystem::path resolved;
+        if (resolve_confined_child_path(dir, bin_name, resolved) &&
+            std::filesystem::exists(resolved, ec) &&
+            std::filesystem::is_regular_file(resolved, ec)) {
+            exec_windows = resolved;
         }
     }
 
@@ -288,6 +379,10 @@ GameMode game_mode_from_key(const std::string& s) {
 }
 
 std::filesystem::path GameLibrary::default_path() {
+    if (const char* override_dir = std::getenv("DRAGON_STUDIO_DATA_DIR");
+        override_dir && override_dir[0] != '\0') {
+        return std::filesystem::path(override_dir) / "library.toml";
+    }
 #if defined(_WIN32)
     const char* appdata = std::getenv("APPDATA");
     if (appdata && appdata[0] != '\0') {
@@ -337,8 +432,8 @@ bool GameLibrary::load() {
         }
         GameEntry e;
         e.sha1 = lower((*t)["sha1"].value_or(std::string{}));
-        if (e.sha1.empty()) {
-            continue;  // an entry without identity is unusable
+        if (!is_hex_sha1(e.sha1)) {
+            continue;  // reject missing or malformed/traversal SHA-1 entries
         }
         e.title = (*t)["title"].value_or(std::string{});
         e.platform = (*t)["platform"].value_or(std::string("unknown"));
@@ -413,7 +508,7 @@ bool GameLibrary::save() const {
 }
 
 GameEntry* GameLibrary::add_rom(const RomInfo& info) {
-    if (!info.is_valid() || info.sha1.empty()) {
+    if (!info.is_valid() || !is_hex_sha1(info.sha1)) {
         return nullptr;
     }
     const std::string sha = lower(info.sha1);
@@ -477,7 +572,7 @@ GameEntry* GameLibrary::add_manual_portable(const std::string& title,
             sha = lower(detected.sha1);
         }
     }
-    if (sha.empty()) {
+    if (!is_hex_sha1(sha)) {
         const std::string seed =
             "manual:" + lower(platform_str) + ":" + trimmed_title + ":" + package_dir.string();
         sha = dragon::sha1_hex(
@@ -564,15 +659,15 @@ PortableInspection GameLibrary::inspect_portable_folder(const std::filesystem::p
     // 1. Parse CMakeLists.txt hints if present
     const std::string cmake_txt = read_text_file(metadata_dir / "CMakeLists.txt");
     if (!cmake_txt.empty()) {
-        const std::string t = extract_quoted_after(cmake_txt, "DRAGON_GAME_TITLE=\"");
+        const std::string t = extract_cmake_def_string(cmake_txt, "DRAGON_GAME_TITLE");
         if (!t.empty()) {
             out.hinted_title = t;
         }
-        const std::string s = extract_quoted_after(cmake_txt, "DRAGON_DEFAULT_ROM_SHA1=\"");
+        const std::string s = extract_cmake_def_string(cmake_txt, "DRAGON_DEFAULT_ROM_SHA1");
         if (is_hex_sha1(s)) {
             out.hinted_sha1 = lower(s);
         }
-        const std::string rp = extract_quoted_after(cmake_txt, "DRAGON_DEFAULT_ROM_PATH=\"");
+        const std::string rp = extract_cmake_def_string(cmake_txt, "DRAGON_DEFAULT_ROM_PATH");
         if (!rp.empty()) {
             hinted_rom_filename = std::filesystem::path(rp).filename().string();
         }
@@ -675,9 +770,8 @@ PortableInspection GameLibrary::inspect_portable_folder(const std::filesystem::p
 
         // b) Check by hinted SHA-1 inside `roms/`
         if (!out.hinted_sha1.empty()) {
-            const auto by_sha = dragon::find_rom_by_sha1(
-                roms_dir, out.hinted_sha1,
-                {".nes", ".sfc", ".smc", ".gb", ".gbc", ".gba", ".sms", ".gg", ".pce", ".sgx"});
+            const auto by_sha =
+                dragon::find_rom_by_sha1(roms_dir, out.hinted_sha1, dragon::all_rom_extensions());
             if (!by_sha.empty()) {
                 RomInfo info = detect_rom(by_sha);
                 if (info.is_valid()) {
@@ -811,8 +905,7 @@ bool GameLibrary::relocate_rom(const std::string& sha1, const std::filesystem::p
     if (!e->rom_path.empty() && std::filesystem::exists(e->rom_path, ec)) {
         return true;
     }
-    const auto found =
-        find_rom_by_sha1(search_root, e->sha1, {".nes", ".sfc", ".smc", ".gb", ".gbc", ".gba"});
+    const auto found = find_rom_by_sha1(search_root, e->sha1, dragon::all_rom_extensions());
     if (found.empty()) {
         return false;
     }

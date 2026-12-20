@@ -137,6 +137,94 @@ void test_ms0_file_io_hle() {
     std::filesystem::remove_all(tmp_dir, ec);
 }
 
+void test_fixed_pool_hle() {
+    PspRuntime rt;
+    auto& cpu = rt.cpu();
+    auto& hle = rt.hle();
+    auto& bus = rt.bus();
+    constexpr uint32_t kStack = 0x08903000U;
+    constexpr uint32_t kOut = 0x08903100U;
+    constexpr uint32_t kName = 0x08903200U;
+    const char pool_name[] = "fifa_pool";
+    bus.write_bytes(kName, pool_name, sizeof(pool_name));
+
+    // The PSP HLE import convention used by this runtime supplies the fifth
+    // argument in t0 (matching sceKernelCreateThread's attr handling).
+    cpu.gpr[29] = kStack;
+    cpu.gpr[4] = kName;
+    cpu.gpr[5] = 2U;       // user partition
+    cpu.gpr[6] = 0U;       // attributes
+    cpu.gpr[7] = 32U;      // block size
+    cpu.gpr[8] = 2U;
+    bus.write32(kStack + 16U, 0U);
+    bus.write32(kStack + 20U, 0U);  // options
+    CHECK(hle.dispatch_nid(rt, cpu, 0xC07BB470U));
+    const uint32_t fpl = cpu.gpr[2];
+    CHECK(fpl >= 0x100U);
+
+    cpu.gpr[4] = fpl;
+    cpu.gpr[5] = kOut;
+    CHECK(hle.dispatch_nid(rt, cpu, 0xD979E9BFU));
+    CHECK(cpu.gpr[2] == 0U);
+    const uint32_t block0 = bus.read32(kOut);
+    CHECK(block0 >= 0x09000000U);
+    CHECK(block0 % 4U == 0U);
+
+    CHECK(hle.dispatch_nid(rt, cpu, 0x623AE665U));
+    const uint32_t block1 = bus.read32(kOut);
+    CHECK(cpu.gpr[2] == 0U);
+    CHECK(block1 == block0 + 32U);
+
+    bus.write32(kOut, 0xDEADBEEFU);
+    CHECK(hle.dispatch_nid(rt, cpu, 0x623AE665U));
+    CHECK(cpu.gpr[2] == 0x800201A9U);
+    CHECK(bus.read32(kOut) == 0xDEADBEEFU);
+
+    cpu.gpr[5] = block0;
+    CHECK(hle.dispatch_nid(rt, cpu, 0xF6414A71U));
+    CHECK(cpu.gpr[2] == 0U);
+    cpu.gpr[5] = kOut;
+    CHECK(hle.dispatch_nid(rt, cpu, 0x623AE665U));
+    CHECK(cpu.gpr[2] == 0U);
+    CHECK(bus.read32(kOut) == block0);
+
+    cpu.gpr[4] = fpl;
+    CHECK(hle.dispatch_nid(rt, cpu, 0xED1410E0U));
+    CHECK(cpu.gpr[2] == 0U);
+    cpu.gpr[5] = kOut;
+    CHECK(hle.dispatch_nid(rt, cpu, 0xD979E9BFU));
+    CHECK(cpu.gpr[2] == 0x80020198U);
+}
+
+void test_alarm_hle_dispatches_handler() {
+    PspRuntime rt;
+    auto& cpu = rt.cpu();
+    auto& hle = rt.hle();
+    constexpr uint32_t kMainPc = 0x08804100U;
+    constexpr uint32_t kHandlerPc = 0x08805200U;
+    constexpr uint32_t kCommon = 0x08904000U;
+    hle.reset();
+    hle.init_main_thread(cpu, kMainPc, 0x09FFF000U, 0xC150U);
+
+    cpu.gpr[4] = 10000U;
+    cpu.gpr[5] = kHandlerPc;
+    cpu.gpr[6] = kCommon;
+    CHECK(hle.dispatch_nid(rt, cpu, 0x6652B8CAU));
+    CHECK(cpu.gpr[2] >= 0x100U);
+
+    hle.on_vblank(cpu);
+    CHECK(cpu.pc == kHandlerPc);
+    CHECK(cpu.gpr[4] == kCommon);
+    CHECK(cpu.gpr[29] >= 0x09000000U);
+    CHECK(hle.dispatch_nid(rt, cpu, 0xEDBA5844U));
+    CHECK(cpu.gpr[2] == 0U);
+
+    cpu.pc = PspHle::kModuleReturnStub;
+    cpu.npc = PspHle::kModuleReturnStub + 4U;
+    hle.on_module_return(rt, cpu);
+    CHECK(cpu.pc == kMainPc);
+}
+
 void test_module_start_return_schedules_thread() {
     PspRuntime rt;
     auto& cpu = rt.cpu();
@@ -504,6 +592,8 @@ void test_audio_output2_sema_vblank_and_utility_dialogs() {
 int main() {
     test_display_ctrl_mem_audio_hle();
     test_ms0_file_io_hle();
+    test_fixed_pool_hle();
+    test_alarm_hle_dispatches_handler();
     test_module_start_return_schedules_thread();
     test_module_return_syscall_marks_pending();
     test_async_file_io_and_kernel_memset();

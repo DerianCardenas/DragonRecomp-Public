@@ -18,6 +18,7 @@
 #include <unistd.h>
 #endif
 
+#include "dragon/process.h"
 #include "imgui.h"
 #include "imgui_impl_sdl3.h"
 #include "imgui_impl_sdlrenderer3.h"
@@ -38,7 +39,7 @@ void SDLCALL on_rom_file_picked(void* userdata, const char* const* filelist, int
 void SDLCALL on_export_folder_picked(void* userdata, const char* const* filelist, int /*filter*/) {
     if (userdata && filelist && *filelist) {
         auto* app = static_cast<StudioApp*>(userdata);
-        app->set_export_directory(*filelist);
+        app->queue_export_directory(*filelist);
     }
 }
 
@@ -81,17 +82,7 @@ void SDLCALL on_cover_file_picked(void* userdata, const char* const* filelist, i
 }
 
 void open_folder_in_file_manager(const std::filesystem::path& folder) {
-    if (std::filesystem::exists(folder)) {
-#if defined(_WIN32)
-        std::string cmd = "explorer \"" + folder.string() + "\"";
-        int ret = std::system(cmd.c_str());
-        (void)ret;
-#else
-        std::string cmd = "xdg-open \"" + folder.string() + "\" >/dev/null 2>&1 &";
-        int ret = std::system(cmd.c_str());
-        (void)ret;
-#endif
-    }
+    (void)dragon::open_in_file_manager(folder);
 }
 
 }  // namespace
@@ -147,6 +138,7 @@ bool StudioApp::init(int width, int height) {
     ImGui_ImplSDL3_InitForSDLRenderer(window_, renderer_);
     ImGui_ImplSDLRenderer3_Init(renderer_);
 
+    initialized_ = true;
     running_ = true;
     library_.load();
 
@@ -171,6 +163,12 @@ bool StudioApp::init(int width, int height) {
 void StudioApp::set_export_directory(const std::string& path) {
     std::strncpy(export_dir_buf_, path.c_str(), sizeof(export_dir_buf_) - 1);
     export_dir_buf_[sizeof(export_dir_buf_) - 1] = '\0';
+}
+
+void StudioApp::queue_export_directory(const std::string& path) {
+    std::lock_guard<std::mutex> lock(pending_export_dir_mutex_);
+    pending_export_dir_ = path;
+    has_pending_export_dir_ = true;
 }
 
 void StudioApp::open_pref_export_dir_dialog() {
@@ -254,22 +252,32 @@ void StudioApp::quick_save_to_library() {
 }
 
 void StudioApp::shutdown() {
-    if (running_) {
-        running_ = false;
-        ImGui_ImplSDLRenderer3_Shutdown();
-        ImGui_ImplSDL3_Shutdown();
-        ImGui::DestroyContext();
-
-        if (renderer_) {
-            SDL_DestroyRenderer(renderer_);
-            renderer_ = nullptr;
-        }
-        if (window_) {
-            SDL_DestroyWindow(window_);
-            window_ = nullptr;
-        }
-        SDL_Quit();
+    running_ = false;
+    if (!initialized_) {
+        return;
     }
+    initialized_ = false;
+
+    pipeline_.stop_game();
+    pipeline_.cancel();
+
+    // Join cover download workers and release all SDL_Texture handles on the main thread
+    // strictly before destroying the owning SDL_Renderer.
+    cover_mgr_.shutdown();
+
+    ImGui_ImplSDLRenderer3_Shutdown();
+    ImGui_ImplSDL3_Shutdown();
+    ImGui::DestroyContext();
+
+    if (renderer_) {
+        SDL_DestroyRenderer(renderer_);
+        renderer_ = nullptr;
+    }
+    if (window_) {
+        SDL_DestroyWindow(window_);
+        window_ = nullptr;
+    }
+    SDL_Quit();
 }
 
 void StudioApp::load_rom(const std::filesystem::path& rom_path) {
@@ -469,6 +477,7 @@ void StudioApp::launch_portable_game(const GameEntry& entry) {
 
 #if !defined(_WIN32)
     chmod(abs_bin.c_str(), 0755);
+#endif
 
     std::vector<std::string> arg_strings;
     arg_strings.push_back(abs_bin.string());
@@ -487,75 +496,30 @@ void StudioApp::launch_portable_game(const GameEntry& entry) {
         arg_strings.push_back((work_dir / "autosave.state").string());
     }
 
-    std::vector<char*> argv_ptrs;
-    argv_ptrs.reserve(arg_strings.size() + 1);
-    for (auto& s : arg_strings) {
-        argv_ptrs.push_back(s.data());
-    }
-    argv_ptrs.push_back(nullptr);
-
-    const std::string lib_dir = (work_dir / "lib").string();
-    std::string ld_path = lib_dir;
+    dragon::ProcessOptions proc_opts;
+    proc_opts.working_dir = work_dir;
+    proc_opts.capture_output = false;
+    proc_opts.wait_for_exit = false;
+#if !defined(_WIN32)
+    std::string ld_path = (work_dir / "lib").string();
     if (const char* cur_ld = std::getenv("LD_LIBRARY_PATH"); cur_ld && cur_ld[0] != '\0') {
         ld_path += ":" + std::string(cur_ld);
     }
-
-    pid_t pid = fork();
-    if (pid < 0) {
-        library_notice_ = "Error al iniciar el proceso del juego portable.";
-        return;
-    }
-    if (pid == 0) {
-        if (chdir(work_dir.c_str()) != 0) {
-            _exit(126);
-        }
-        setenv("LD_LIBRARY_PATH", ld_path.c_str(), 1);
-        execv(abs_bin.c_str(), argv_ptrs.data());
-        _exit(127);
-    }
-
-    portable_game_pid_ = static_cast<int>(pid);
-    portable_game_sha1_ = entry.sha1;
-    portable_game_start_unix_ = now;
-    library_.touch_played(entry.sha1, 0, now);
-    library_.save();
-    library_notice_ = "▶ Ejecutando portable: " + entry.title;
-#else
-    std::string cmd = "\"" + abs_bin.string() + "\"";
-    if (!rom_to_pass.empty()) {
-        cmd += " --rom \"" + rom_to_pass.string() + "\"";
-    }
-    if (entry.settings.fullscreen) {
-        cmd += " --fullscreen";
-    }
-    if (entry.settings.crt_filter || settings_.default_crt_filter) {
-        cmd += " --crt";
-    }
-    if (settings_.auto_save_state) {
-        cmd += " --save-state \"" + (work_dir / "autosave.state").string() + "\"";
-    }
-
-    STARTUPINFOA si{};
-    si.cb = sizeof(si);
-    PROCESS_INFORMATION pi{};
-    std::vector<char> cmd_buf(cmd.begin(), cmd.end());
-    cmd_buf.push_back('\0');
-
-    if (!CreateProcessA(NULL, cmd_buf.data(), NULL, NULL, FALSE, 0, NULL, work_dir.string().c_str(),
-                        &si, &pi)) {
-        library_notice_ = "No se pudo ejecutar el binario portable de Windows: " + abs_bin.string();
-        return;
-    }
-
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    portable_game_pid_ = static_cast<int>(pi.dwProcessId);
-    portable_game_sha1_ = entry.sha1;
-    portable_game_start_unix_ = now;
-    library_.touch_played(entry.sha1, 0, now);
-    library_.save();
-    library_notice_ = "▶ Ejecutando portable: " + entry.title;
+    proc_opts.env_overrides.emplace_back("LD_LIBRARY_PATH", ld_path);
 #endif
+
+    const dragon::ProcessResult spawned = dragon::run_process(arg_strings, proc_opts);
+    if (!spawned.spawned || spawned.pid <= 0) {
+        library_notice_ = "No se pudo ejecutar el binario portable: " + abs_bin.string();
+        return;
+    }
+
+    portable_game_pid_ = spawned.pid;
+    portable_game_sha1_ = entry.sha1;
+    portable_game_start_unix_ = now;
+    library_.touch_played(entry.sha1, 0, now);
+    library_.save();
+    library_notice_ = "▶ Ejecutando portable: " + entry.title;
 }
 
 void StudioApp::queue_load_rom(const std::filesystem::path& rom_path) {
@@ -599,6 +563,25 @@ void StudioApp::queue_assign_cover(const std::string& sha1,
 }
 
 void StudioApp::process_events() {
+    cover_mgr_.pump_main_thread();
+
+    {
+        std::string picked_export_dir;
+        bool apply_export_dir = false;
+        {
+            std::lock_guard<std::mutex> lock(pending_export_dir_mutex_);
+            if (has_pending_export_dir_) {
+                picked_export_dir = std::move(pending_export_dir_);
+                pending_export_dir_.clear();
+                has_pending_export_dir_ = false;
+                apply_export_dir = true;
+            }
+        }
+        if (apply_export_dir) {
+            set_export_directory(picked_export_dir);
+        }
+    }
+
     std::filesystem::path pending;
     {
         std::lock_guard<std::mutex> lock(pending_rom_mutex_);

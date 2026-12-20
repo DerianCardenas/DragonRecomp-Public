@@ -1,16 +1,24 @@
 #include "psp/runtime.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 
 #include "dragon/save_state.h"
+#include "dragon/state_io.h"
 #include "psp/interpreter.h"
 
 namespace dragon::psp {
 
 namespace {
-constexpr uint32_t kPspSaveVersion = 1U;
+// v2 adds the HLE/GE/audio peripheral section (threads, sync primitives,
+// alarms/vtimers, GE registers/display-list state, audio channel config) so
+// a save/load mid-game no longer loses the cooperative thread scheduler or
+// in-flight GE/audio configuration. v1 states remain rejected by version
+// check (not applied), same non-destructive-load guarantee as before.
+constexpr uint32_t kPspSaveVersion = 2U;
 }  // namespace
 
 PspRuntime::PspRuntime() : framebuffer_(PspGe::kScreenWidth * PspGe::kScreenHeight, 0xFF000000U) {
@@ -120,6 +128,32 @@ void PspRuntime::run_frame() {
 
         if (recomp_mode_ && !recomp_map_.empty()) {
             if (auto fn = lookup_recomp(cpu_.pc)) {
+                if (cpu_.pc == 0x08BBDA6CU) {
+                    if (const char* trace_path = std::getenv("DRAGON_PSP_TRACE_FILE");
+                        trace_path && *trace_path) {
+                        if (FILE* trace = std::fopen(trace_path, "a")) {
+                            const uint32_t next_offset = cpu_.gpr[6] ? 20U : 16U;
+                            const uint32_t first_offset = cpu_.gpr[6] ? 36U : 32U;
+                            uint32_t node = bus_.read32(cpu_.gpr[4] + first_offset);
+                            std::fprintf(trace,
+                                         "entry pc=%08X frame=%llu a0=%08X a1=%08X "
+                                         "a2=%08X a3=%08X ra=%08X first=%08X\n",
+                                         cpu_.pc,
+                                         static_cast<unsigned long long>(frames_executed_ + 1U),
+                                         cpu_.gpr[4], cpu_.gpr[5], cpu_.gpr[6], cpu_.gpr[7],
+                                         cpu_.gpr[31], node);
+                            for (uint32_t i = 0; i < 8U && node != 0U; ++i) {
+                                const uint32_t key = bus_.read32(node + 4U);
+                                const uint32_t next = bus_.read32(node + next_offset);
+                                std::fprintf(trace, "node[%u]=%08X key=%08X next=%08X\n", i,
+                                             node, key, next);
+                                node = next;
+                            }
+                            std::fflush(trace);
+                            std::fclose(trace);
+                        }
+                    }
+                }
                 ++recomp_calls_;
                 fn(&cpu_);
             } else {
@@ -134,6 +168,35 @@ void PspRuntime::run_frame() {
     hle_.on_vblank(cpu_);
     ge_.present_frame(bus_, framebuffer_.data());
     ++frames_executed_;
+
+    // Optional live trace for diagnosing games that remain open but stop
+    // drawing. The game process inherits this path from Studio; keep the trace
+    // outside the ROM/cache and flush one compact record per frame.
+    if (const char* trace_path = std::getenv("DRAGON_PSP_TRACE_FILE");
+        trace_path && *trace_path) {
+        static FILE* trace = nullptr;
+        static std::string opened_path;
+        if (!trace || opened_path != trace_path) {
+            if (trace)
+                std::fclose(trace);
+            opened_path = trace_path;
+            trace = std::fopen(trace_path, "a");
+        }
+        if (trace) {
+            std::fprintf(trace,
+                         "frame=%llu pc=%08X cycles=%llu halted=%u a0=%08X a1=%08X "
+                         "a2=%08X a3=%08X v0=%08X sp=%08X ra=%08X ge_cmd=%u ge_tri=%u "
+                         "fb_ptr=%08X fb_w=%u fb_pf=%u disp_top=%08X disp_w=%u disp_pf=%u\n",
+                         static_cast<unsigned long long>(frames_executed_), cpu_.pc,
+                         static_cast<unsigned long long>(cpu_.cycles), cpu_.halted,
+                         cpu_.gpr[4], cpu_.gpr[5], cpu_.gpr[6], cpu_.gpr[7], cpu_.gpr[2],
+                         cpu_.gpr[29], cpu_.gpr[31], ge_.commands_executed(),
+                         ge_.triangles_submitted(), ge_.draw_fb_ptr(), ge_.draw_fb_width(),
+                         ge_.draw_fb_pixel_format(), ge_.display_top_addr(),
+                         ge_.display_buf_width(), ge_.display_pixel_format());
+            std::fflush(trace);
+        }
+    }
 }
 
 bool PspRuntime::save_state(const std::filesystem::path& path) const {
@@ -141,18 +204,35 @@ bool PspRuntime::save_state(const std::filesystem::path& path) const {
     if (!f)
         return false;
 
+    dragon::StateWriter periph;
+    hle_.save_state(periph);
+    ge_.save_state(periph);
+    audio_.save_state(periph);
+    const std::vector<uint8_t>& periph_bytes = periph.data();
+    const uint32_t periph_size = static_cast<uint32_t>(periph_bytes.size());
+
     dragon::SaveStateHeader hdr{};
     std::memcpy(hdr.magic, "DRST", 4);
     std::memcpy(hdr.system, "PSP ", 4);
     hdr.version = kPspSaveVersion;
     hdr.payload_size = static_cast<uint32_t>(sizeof(PspCpuState) + PspBus::kScratchpadSize +
-                                             PspBus::kVramSize + PspBus::kMainRamSize);
+                                             PspBus::kVramSize + PspBus::kMainRamSize +
+                                             sizeof(uint32_t) + periph_size);
+
+    uint32_t checksum = dragon::fnv1a32(&cpu_, sizeof(cpu_));
+    checksum ^= dragon::fnv1a32(bus_.scratchpad(), PspBus::kScratchpadSize);
+    checksum ^= dragon::fnv1a32(bus_.vram(), PspBus::kVramSize);
+    checksum ^= dragon::fnv1a32(bus_.main_ram(), PspBus::kMainRamSize);
+    checksum ^= dragon::fnv1a32(periph_bytes.data(), periph_bytes.size());
+    hdr.checksum = checksum;
 
     f.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
     f.write(reinterpret_cast<const char*>(&cpu_), sizeof(cpu_));
     f.write(reinterpret_cast<const char*>(bus_.scratchpad()), PspBus::kScratchpadSize);
     f.write(reinterpret_cast<const char*>(bus_.vram()), PspBus::kVramSize);
     f.write(reinterpret_cast<const char*>(bus_.main_ram()), PspBus::kMainRamSize);
+    f.write(reinterpret_cast<const char*>(&periph_size), sizeof(periph_size));
+    f.write(reinterpret_cast<const char*>(periph_bytes.data()), static_cast<std::streamsize>(periph_bytes.size()));
     return f.good();
 }
 
@@ -167,16 +247,65 @@ bool PspRuntime::load_state(const std::filesystem::path& path) {
         return false;
     }
 
+    // Read all data into staging buffers first; apply to live state only after
+    // confirming the read was complete (non-destructive load).
     PspCpuState loaded_cpu{};
+    std::vector<uint8_t> scratchpad_buf(PspBus::kScratchpadSize);
+    std::vector<uint8_t> vram_buf(PspBus::kVramSize);
+    std::vector<uint8_t> main_ram_buf(PspBus::kMainRamSize);
+
     f.read(reinterpret_cast<char*>(&loaded_cpu), sizeof(loaded_cpu));
-    f.read(reinterpret_cast<char*>(bus_.scratchpad()), PspBus::kScratchpadSize);
-    f.read(reinterpret_cast<char*>(bus_.vram()), PspBus::kVramSize);
-    f.read(reinterpret_cast<char*>(bus_.main_ram()), PspBus::kMainRamSize);
-    if (!f)
+    f.read(reinterpret_cast<char*>(scratchpad_buf.data()), PspBus::kScratchpadSize);
+    f.read(reinterpret_cast<char*>(vram_buf.data()), PspBus::kVramSize);
+    f.read(reinterpret_cast<char*>(main_ram_buf.data()), PspBus::kMainRamSize);
+    uint32_t periph_size = 0;
+    f.read(reinterpret_cast<char*>(&periph_size), sizeof(periph_size));
+    if (!f.good() || periph_size > 64U * 1024U * 1024U)  // sanity bound against a corrupt length
+        return false;
+    std::vector<uint8_t> periph_bytes(periph_size);
+    if (periph_size > 0U) {
+        f.read(reinterpret_cast<char*>(periph_bytes.data()), static_cast<std::streamsize>(periph_size));
+    }
+    if (!f.good())
         return false;
 
+    if (hdr.checksum != 0U) {
+        uint32_t checksum = dragon::fnv1a32(&loaded_cpu, sizeof(loaded_cpu));
+        checksum ^= dragon::fnv1a32(scratchpad_buf.data(), scratchpad_buf.size());
+        checksum ^= dragon::fnv1a32(vram_buf.data(), vram_buf.size());
+        checksum ^= dragon::fnv1a32(main_ram_buf.data(), main_ram_buf.size());
+        checksum ^= dragon::fnv1a32(periph_bytes.data(), periph_bytes.size());
+        if (checksum != hdr.checksum)
+            return false;
+    }
+
+    // Dry-run the peripheral section into throwaway HLE/GE/audio instances
+    // before touching anything live, so a malformed (but checksum-matching,
+    // e.g. hand-crafted) peripheral blob cannot partially apply. PspAudio
+    // holds a std::mutex and is intentionally non-movable, so the real
+    // commit below re-parses the (already validated) bytes directly into the
+    // live objects instead of move-assigning staged copies.
+    {
+        PspHle dry_hle;
+        PspGe dry_ge;
+        PspAudio dry_audio;
+        dragon::StateReader dry_reader(periph_bytes.data(), periph_bytes.size());
+        if (!dry_hle.load_state(dry_reader) || !dry_ge.load_state(dry_reader) ||
+            !dry_audio.load_state(dry_reader)) {
+            return false;
+        }
+    }
+
+    // Commit: apply staging buffers to live runtime state.
     loaded_cpu.runtime = this;
     cpu_ = loaded_cpu;
+    std::memcpy(bus_.scratchpad(), scratchpad_buf.data(), PspBus::kScratchpadSize);
+    std::memcpy(bus_.vram(), vram_buf.data(), PspBus::kVramSize);
+    std::memcpy(bus_.main_ram(), main_ram_buf.data(), PspBus::kMainRamSize);
+    dragon::StateReader apply_reader(periph_bytes.data(), periph_bytes.size());
+    hle_.load_state(apply_reader);
+    ge_.load_state(apply_reader);
+    audio_.load_state(apply_reader);
     return true;
 }
 

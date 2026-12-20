@@ -37,7 +37,7 @@ int main(int argc, char** argv) {
     // exec) -- see README.md "ROM original" and specs/003. This package never
     // bundles the ROM itself; whoever runs it supplies their own copy.
     const std::filesystem::path resolved_rom =
-        dragon::resolve_rom_path(opts.rom_path, opts.expected_sha1);
+        dragon::resolve_rom_path(opts.rom_path, opts.expected_sha1, "DRAGON_ROM_DIR", {".nes"});
     if (resolved_rom.empty()) {
         std::fprintf(stderr,
                      "No se encontro el ROM original.\n"

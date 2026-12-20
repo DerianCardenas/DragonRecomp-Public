@@ -393,9 +393,6 @@ uint64_t Ps1Interpreter::run_slice(Ps1Runtime& rt, Ps1CpuState& cpu,
         }
         step(rt, cpu);
         ++executed;
-        if ((executed & 255ULL) == 0ULL) {
-            rt.bus().step_timers(256U);
-        }
     }
     return executed;
 }
@@ -581,6 +578,11 @@ void ps1_runtime_dispatch(Ps1CpuState* cpu, uint32_t target_pc) {
     rt->note_interp_fallback();
     const uint32_t ret_pc = cpu->gpr[31];
     dragon::ps1::Ps1Interpreter::run_until_return(*rt, *cpu, target_pc, ret_pc);
+}
+
+void ps1_interp_step(Ps1CpuState* cpu) {
+    auto* rt = get_rt(cpu);
+    dragon::ps1::Ps1Interpreter::step(*rt, *cpu);
 }
 
 }  // extern "C"

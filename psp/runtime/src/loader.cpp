@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <span>
 #include <unordered_map>
 
@@ -468,7 +469,12 @@ bool LoadedPspImage::read_disc_bytes(uint64_t offset, uint8_t* dst, size_t len) 
     }
 
 #ifdef DRAGON_HAVE_ZLIB
-    if (cso_block_size == 0 || cso_index.size() < 2)
+    if (cso_block_size == 0 || cso_index.size() < 2 || disc_total_bytes == 0 ||
+        disc_total_bytes > 2ULL * 1024ULL * 1024ULL * 1024ULL)
+        return false;
+    std::error_code size_ec;
+    const uint64_t source_size = std::filesystem::file_size(source_path, size_ec);
+    if (size_ec)
         return false;
     size_t done = 0;
     std::vector<uint8_t> comp_buf;
@@ -483,10 +489,18 @@ bool LoadedPspImage::read_disc_bytes(uint64_t offset, uint8_t* dst, size_t len) 
         const uint32_t idx0 = cso_index[blk];
         const uint32_t idx1 = cso_index[blk + 1U];
         const bool uncompressed = (idx0 & 0x80000000U) != 0U;
+        if (cso_index_shift > 31U)
+            return false;
         const uint64_t read_off = static_cast<uint64_t>(idx0 & 0x7FFFFFFFU) << cso_index_shift;
         const uint64_t next_off = static_cast<uint64_t>(idx1 & 0x7FFFFFFFU) << cso_index_shift;
-        const size_t chunk_len = (next_off > read_off) ? static_cast<size_t>(next_off - read_off)
-                                                       : static_cast<size_t>(cso_block_size);
+        if (read_off >= source_size || next_off <= read_off || next_off > source_size)
+            return false;
+        const uint64_t chunk_len64 = next_off - read_off;
+        const uint64_t max_chunk = static_cast<uint64_t>(cso_block_size) * 2ULL + 64ULL;
+        if (chunk_len64 == 0 || chunk_len64 > max_chunk || chunk_len64 > SIZE_MAX ||
+            chunk_len64 > std::numeric_limits<uInt>::max())
+            return false;
+        const size_t chunk_len = static_cast<size_t>(chunk_len64);
 
         f.seekg(static_cast<std::streamoff>(read_off), std::ios::beg);
         if (uncompressed) {
@@ -507,7 +521,7 @@ bool LoadedPspImage::read_disc_bytes(uint64_t offset, uint8_t* dst, size_t len) 
             zs.avail_out = static_cast<uInt>(block_buf.size());
             const int ret = inflate(&zs, Z_FINISH);
             inflateEnd(&zs);
-            if (ret != Z_STREAM_END && ret != Z_OK)
+            if (ret != Z_STREAM_END || zs.total_out != block_buf.size())
                 return false;
         }
 
@@ -665,9 +679,12 @@ bool load_psp_elf_buffer(const uint8_t* data, size_t size, LoadedPspImage& out,
             apply_prx_relocations(data, size, seg_bases, out.segments, sh_offset, sh_size, sh_type);
         }
 
-        if (shstr_off != 0 && sh_name < shstr_size && shstr_off + sh_name < size) {
+        if (shstr_off <= size && shstr_size <= size - shstr_off && sh_name < shstr_size) {
             const char* sname = reinterpret_cast<const char*>(data + shstr_off + sh_name);
-            if (std::strcmp(sname, ".rodata.sceModuleInfo") == 0) {
+            const size_t name_room = static_cast<size_t>(shstr_size - sh_name);
+            const void* terminator = std::memchr(sname, '\0', name_room);
+            if (terminator && static_cast<const char*>(terminator) - sname == 21 &&
+                std::memcmp(sname, ".rodata.sceModuleInfo", 21) == 0) {
                 modinfo_va = is_prx ? (out.base_addr + sh_addr) : sh_addr;
             }
         }
@@ -778,16 +795,40 @@ bool load_psp_image(const std::filesystem::path& path, LoadedPspImage& out, std:
         out.disc_total_bytes = rd64(hdr.data() + 8U);
         out.cso_block_size = rd32(hdr.data() + 16U);
         out.cso_index_shift = hdr[21U];
-        if (out.cso_block_size == 0 || out.disc_total_bytes == 0) {
+        constexpr uint64_t kMaxCsoBytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+        constexpr uint32_t kMaxCsoBlockSize = 1024U * 1024U;
+        if (out.cso_block_size == 0 || out.cso_block_size > kMaxCsoBlockSize ||
+            (out.cso_block_size & (out.cso_block_size - 1U)) != 0U ||
+            out.disc_total_bytes == 0 || out.disc_total_bytes > kMaxCsoBytes ||
+            out.cso_index_shift > 31U) {
             error = "invalid CSO header";
             return false;
         }
-        const size_t num_blocks = static_cast<size_t>(
-            (out.disc_total_bytes + out.cso_block_size - 1U) / out.cso_block_size);
+        const uint64_t num_blocks64 = out.disc_total_bytes / out.cso_block_size +
+                                      (out.disc_total_bytes % out.cso_block_size != 0U ? 1U : 0U);
+        if (num_blocks64 == 0 || num_blocks64 > 1024ULL * 1024ULL) {
+            error = "CSO block count exceeds limit";
+            return false;
+        }
+        const uint32_t declared_header_size = rd32(hdr.data() + 4U);
+        // A common legacy CISO producer leaves the reserved header-size field at 0;
+        // the fixed CISO header is still 24 bytes in that form.
+        const uint32_t header_size = declared_header_size == 0U ? 24U : declared_header_size;
+        const uint64_t index_bytes = (num_blocks64 + 1ULL) * sizeof(uint32_t);
+        if (header_size < 24U || header_size > file_size ||
+            index_bytes > file_size - header_size) {
+            error = "CSO index table is out of bounds";
+            return false;
+        }
+        const size_t num_blocks = static_cast<size_t>(num_blocks64);
         out.cso_index.resize(num_blocks + 1U);
-        f.seekg(24, std::ios::beg);
+        f.seekg(static_cast<std::streamoff>(header_size), std::ios::beg);
         f.read(reinterpret_cast<char*>(out.cso_index.data()),
                static_cast<std::streamsize>(out.cso_index.size() * sizeof(uint32_t)));
+        if (f.gcount() != static_cast<std::streamsize>(index_bytes)) {
+            error = "truncated CSO index table";
+            return false;
+        }
         out.title = path.stem().string();
         // Fast deterministic hash over header + index
         out.sha1_hex = dragon::sha1_hex(hdr);

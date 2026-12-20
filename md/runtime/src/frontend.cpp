@@ -405,9 +405,11 @@ int run_md_app(const RunnerOptions& opts) {
             return 1;
         }
         const std::string title =
-            bus.cartridge().header().overseas_title.empty()
-                ? "DragonRecomp Genesis"
-                : ("DragonRecomp — " + bus.cartridge().header().overseas_title);
+            !opts.window_title.empty()
+                ? opts.window_title
+                : (bus.cartridge().header().overseas_title.empty()
+                       ? "DragonRecomp Genesis"
+                       : ("DragonRecomp — " + bus.cartridge().header().overseas_title));
         const int win_w = 320 * opts.window_scale;
         const int win_h = 240 * opts.window_scale;
         ctx.window = SDL_CreateWindow(title.c_str(), win_w, win_h, SDL_WINDOW_RESIZABLE);

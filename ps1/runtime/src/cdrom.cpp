@@ -8,6 +8,11 @@ namespace {
 inline uint8_t bcd_to_bin(uint8_t b) noexcept {
     return static_cast<uint8_t>(((b >> 4U) * 10U) + (b & 0x0FU));
 }
+
+// PS1 CPU clock (33.8688 MHz) / 75 sectors-per-second at 1x CD speed.
+// Reference: psx-spx "CDROM Timings".
+constexpr uint32_t kCyclesPerSector1x = 451584U;
+constexpr uint32_t kCyclesPerSector2x = 225792U;
 }  // namespace
 
 Ps1Cdrom::Ps1Cdrom() : data_buf_(2048U, 0U) {
@@ -110,11 +115,35 @@ void Ps1Cdrom::write8(uint32_t addr, uint8_t val) noexcept {
             irq_flags_ &= static_cast<uint8_t>(~(val & 0x1FU));
             if ((val & 0x40U) != 0U)
                 param_fifo_.clear();
-            if (reading_ && (irq_flags_ & 7U) == 0U) {
-                load_current_sector();
-                push_response(stat_);
-                trigger_irq(1U);  // INT1 data ready
-            }
+            // The next sector's INT1 is no longer fired synchronously on
+            // ack: step() delivers it once the real per-sector cadence has
+            // elapsed (Spec 007 item 3), which this ack just makes eligible
+            // by clearing irq_flags_ above.
+        }
+    }
+}
+
+void Ps1Cdrom::step(uint32_t cycles) noexcept {
+    if (!reading_)
+        return;
+    const uint32_t period = ((mode_ & 0x80U) != 0U) ? kCyclesPerSector2x : kCyclesPerSector1x;
+    while (cycles > 0U) {
+        if (sector_cycles_remaining_ == 0U)
+            sector_cycles_remaining_ = period;
+        if (cycles < sector_cycles_remaining_) {
+            sector_cycles_remaining_ -= cycles;
+            return;
+        }
+        cycles -= sector_cycles_remaining_;
+        sector_cycles_remaining_ = 0U;
+        // Only deliver the next sector once the previous one has actually
+        // been consumed and its INT1 acknowledged -- otherwise keep the
+        // countdown at zero so the sector is delivered as soon as the game
+        // catches up, matching the pre-existing ack-driven behavior.
+        if (data_pos_ >= data_buf_.size() && (irq_flags_ & 7U) == 0U) {
+            load_current_sector();
+            push_response(stat_);
+            trigger_irq(1U);
         }
     }
 }
@@ -214,6 +243,80 @@ void Ps1Cdrom::execute_command(uint8_t cmd) noexcept {
             trigger_irq(3U);
             break;
     }
+}
+
+void Ps1Cdrom::save_state(dragon::StateWriter& w) const {
+    w.write_u8(index_);
+    w.write_u8(irq_enable_);
+    w.write_u8(irq_flags_);
+    w.write_u8(mode_);
+    w.write_u8(stat_);
+    w.write_u32(setloc_lba_);
+    w.write_u32(read_lba_);
+    w.write_bool(reading_);
+
+    w.write_u32(static_cast<uint32_t>(param_fifo_.size()));
+    for (uint8_t b : param_fifo_)
+        w.write_u8(b);
+    w.write_u32(static_cast<uint32_t>(resp_fifo_.size()));
+    for (uint8_t b : resp_fifo_)
+        w.write_u8(b);
+    w.write_blob(data_buf_.data(), static_cast<uint32_t>(data_buf_.size()));
+    w.write_u64(static_cast<uint64_t>(data_pos_));
+    w.write_u32(sector_cycles_remaining_);
+}
+
+bool Ps1Cdrom::load_state(dragon::StateReader& r) {
+    uint8_t index = 0, irq_enable = 0, irq_flags = 0, mode = 0, stat = 0;
+    uint32_t setloc_lba = 0, read_lba = 0;
+    bool reading = false;
+    if (!r.read_u8(index) || !r.read_u8(irq_enable) || !r.read_u8(irq_flags) ||
+        !r.read_u8(mode) || !r.read_u8(stat) || !r.read_u32(setloc_lba) ||
+        !r.read_u32(read_lba) || !r.read_bool(reading))
+        return false;
+
+    uint32_t param_count = 0;
+    if (!r.read_u32(param_count))
+        return false;
+    std::deque<uint8_t> param_fifo;
+    for (uint32_t i = 0; i < param_count; ++i) {
+        uint8_t b = 0;
+        if (!r.read_u8(b))
+            return false;
+        param_fifo.push_back(b);
+    }
+    uint32_t resp_count = 0;
+    if (!r.read_u32(resp_count))
+        return false;
+    std::deque<uint8_t> resp_fifo;
+    for (uint32_t i = 0; i < resp_count; ++i) {
+        uint8_t b = 0;
+        if (!r.read_u8(b))
+            return false;
+        resp_fifo.push_back(b);
+    }
+    std::vector<uint8_t> data_buf;
+    uint64_t data_pos = 0;
+    if (!r.read_blob(data_buf) || !r.read_u64(data_pos))
+        return false;
+    uint32_t sector_cycles_remaining = 0;
+    if (!r.read_u32(sector_cycles_remaining))
+        return false;
+
+    index_ = index;
+    irq_enable_ = irq_enable;
+    irq_flags_ = irq_flags;
+    mode_ = mode;
+    stat_ = stat;
+    setloc_lba_ = setloc_lba;
+    read_lba_ = read_lba;
+    reading_ = reading;
+    param_fifo_ = std::move(param_fifo);
+    resp_fifo_ = std::move(resp_fifo);
+    data_buf_ = std::move(data_buf);
+    data_pos_ = static_cast<size_t>(data_pos);
+    sector_cycles_remaining_ = sector_cycles_remaining;
+    return true;
 }
 
 }  // namespace dragon::ps1

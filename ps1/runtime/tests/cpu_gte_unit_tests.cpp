@@ -1,5 +1,6 @@
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <vector>
 
 #include "ps1/gte.h"
@@ -134,12 +135,145 @@ void test_save_state_roundtrip() {
     std::filesystem::remove(path, ec);
 }
 
+void test_save_state_truncated_and_corrupt_load_is_non_destructive() {
+    Ps1Runtime rt;
+    rt.cpu().gpr[5] = 0x13572468U;
+    rt.bus().write32(0x80030000U, 0xDEADBEEFU);
+    const auto path = std::filesystem::temp_directory_path() / "dragon_ps1_state_trunc.drst";
+    CHECK(rt.save_state(path));
+
+    // Truncated file: load must fail and must not touch live state.
+    {
+        std::vector<uint8_t> bytes;
+        {
+            std::ifstream in(path, std::ios::binary);
+            bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+        const auto trunc_path = std::filesystem::temp_directory_path() / "dragon_ps1_state_trunc_half.drst";
+        {
+            std::ofstream out(trunc_path, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(bytes.data()),
+                      static_cast<std::streamsize>(bytes.size() / 2U));
+        }
+        Ps1Runtime victim;
+        victim.cpu().gpr[5] = 0x11111111U;
+        CHECK(!victim.load_state(trunc_path));
+        CHECK(victim.cpu().gpr[5] == 0x11111111U);
+        std::error_code ec;
+        std::filesystem::remove(trunc_path, ec);
+    }
+
+    // Corrupted payload (checksum mismatch): load must fail and must not touch live state.
+    {
+        std::vector<uint8_t> bytes;
+        {
+            std::ifstream in(path, std::ios::binary);
+            bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+        CHECK(bytes.size() > 24U);
+        bytes[24] ^= 0xFFU;  // flip a byte inside the CPU state payload, after the header
+        const auto corrupt_path = std::filesystem::temp_directory_path() / "dragon_ps1_state_corrupt.drst";
+        {
+            std::ofstream out(corrupt_path, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(bytes.data()),
+                      static_cast<std::streamsize>(bytes.size()));
+        }
+        Ps1Runtime victim;
+        victim.cpu().gpr[5] = 0x22222222U;
+        CHECK(!victim.load_state(corrupt_path));
+        CHECK(victim.cpu().gpr[5] == 0x22222222U);
+        std::error_code ec;
+        std::filesystem::remove(corrupt_path, ec);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+void test_save_state_v2_peripherals_roundtrip() {
+    Ps1Runtime rt;
+    rt.cpu().gpr[5] = 0x13572468U;
+
+    // Interrupt controller + a timer register (Ps1Bus peripheral section).
+    rt.bus().request_irq(kPs1IrqVBlank);
+    rt.bus().write16(0x1F801104U, 0x0001U);  // Timer 0 mode
+    rt.bus().write16(0x1F801108U, 0x00FFU);  // Timer 0 target
+
+    // CD-ROM: select index 1, set IRQ enable, then index 0 and queue a
+    // parameter byte (exercises irq_enable_ and param_fifo_).
+    rt.bus().write8(0x1F801800U, 1U);
+    rt.bus().write8(0x1F801802U, 0x1FU);
+    rt.bus().write8(0x1F801800U, 0U);
+    rt.bus().write8(0x1F801802U, 0xABU);
+
+    // BIOS HLE: exercise calls_handled_ via a trivial syscall.
+    rt.bios().handle_syscall(rt, rt.cpu(), 0U);
+    const uint64_t calls_before = rt.bios().calls_handled();
+    CHECK(calls_before > 0U);
+
+    const auto path = std::filesystem::temp_directory_path() / "dragon_ps1_state_v2.drst";
+    CHECK(rt.save_state(path));
+
+    Ps1Runtime rt2;
+    CHECK(rt2.load_state(path));
+    CHECK(rt2.cpu().gpr[5] == 0x13572468U);
+    CHECK(rt2.bus().i_stat() == rt.bus().i_stat());
+    CHECK((rt2.bus().i_stat() & kPs1IrqVBlank) != 0U);
+    CHECK(rt2.bus().read16(0x1F801108U) == 0x00FFU);
+    CHECK(rt2.bios().calls_handled() == calls_before);
+
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+// Spec 007 item 3: the CD-ROM's continuous-read (ReadN) sector cadence must
+// be paced by elapsed CPU cycles (Ps1Bus::step_cdrom(), called per run_frame()
+// chunk) at roughly the real drive's sector rate, not fired the instant the
+// game acknowledges the previous sector's IRQ.
+void test_cdrom_streaming_cadence_paced_per_chunk() {
+    Ps1Runtime rt;
+    auto& bus = rt.bus();
+
+    // Allow all CD-ROM IRQ causes through so has_pending_irq() reflects
+    // irq_flags_ directly.
+    bus.write8(0x1F801800U, 1U);
+    bus.write8(0x1F801802U, 0x1FU);
+    bus.write8(0x1F801800U, 0U);
+
+    // Issue ReadN (0x06). The very first sector is still delivered
+    // synchronously, matching the pre-existing, already-tested behavior.
+    bus.write8(0x1F801801U, 0x06U);
+    CHECK(bus.cdrom().has_pending_irq());
+
+    // Drain the sector and acknowledge INT1 (index 1, port 3, clear bits 0-2).
+    for (int i = 0; i < 2048; ++i)
+        (void)bus.read8(0x1F801802U);
+    bus.write8(0x1F801800U, 1U);
+    bus.write8(0x1F801803U, 0x07U);
+    CHECK(!bus.cdrom().has_pending_irq());
+
+    // Without any elapsed cycles, the next sector must not appear.
+    CHECK(!bus.cdrom().has_pending_irq());
+
+    // Just under one sector period (33.8688 MHz / 75 sectors/sec): still no
+    // new sector/IRQ.
+    bus.step_cdrom(451584U - 1U);
+    CHECK(!bus.cdrom().has_pending_irq());
+
+    // Crossing the remaining cycle delivers the next sector's INT1.
+    bus.step_cdrom(2U);
+    CHECK(bus.cdrom().has_pending_irq());
+}
+
 }  // namespace
 
 int main() {
     test_r3000a_and_dma_otc();
     test_gte_rtps_nclip_avsz3();
     test_save_state_roundtrip();
+    test_save_state_truncated_and_corrupt_load_is_non_destructive();
+    test_save_state_v2_peripherals_roundtrip();
+    test_cdrom_streaming_cadence_paced_per_chunk();
     if (g_failures == 0) {
         std::printf("ps1_cpu_gte_unit_tests: ALL PASSED\n");
         return 0;

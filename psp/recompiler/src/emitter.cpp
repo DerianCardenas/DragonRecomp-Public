@@ -258,6 +258,7 @@ void emit_non_branch_stmt(std::ostringstream& os, const dragon::mips::DecodedMip
 
         case MipsOp::Syscall:
             os << indent << "psp_hle_syscall(cpu, " << hex32(d.syscall_code) << ");\n";
+            os << indent << "if (cpu->halted || cpu->vblank_yield) return;\n";
             break;
 
         // Basic FPU ops inlined directly in C99
@@ -340,6 +341,18 @@ std::string branch_cond_expr(const dragon::mips::DecodedMips& d) {
 void emit_function(std::ostringstream& os, const PspFunction& fn, const PspCfg& cfg) {
     using dragon::mips::MipsOp;
     os << "void " << func_symbol(fn.entry_addr) << "(PspCpuState* cpu) {\n";
+    os << "    uint64_t _cycle_slice_start = cpu->cycles;\n";
+    if (fn.entry_addr == 0x08BBDA6CU) {
+        os << "    { const char* _trace_path = getenv(\"DRAGON_PSP_TRACE_FILE\");\n";
+        os << "      if (_trace_path && *_trace_path) { FILE* _trace = fopen(_trace_path, \"a\");\n";
+        os << "        if (_trace) { const uint32_t _next_off = cpu->gpr[6] ? 20U : 16U;\n";
+        os << "          const uint32_t _first_off = cpu->gpr[6] ? 36U : 32U;\n";
+        os << "          uint32_t _node = psp_read32(cpu, cpu->gpr[4] + _first_off);\n";
+        os << "          fprintf(_trace, \"entry pc=%08X a0=%08X a1=%08X a2=%08X a3=%08X ra=%08X first=%08X\\n\", 0x08BBDA6CU, cpu->gpr[4], cpu->gpr[5], cpu->gpr[6], cpu->gpr[7], cpu->gpr[31], _node);\n";
+        os << "          for (uint32_t _i = 0; _i < 8U && _node; ++_i) { const uint32_t _key = psp_read32(cpu, _node + 4U); const uint32_t _next = psp_read32(cpu, _node + _next_off);\n";
+        os << "            fprintf(_trace, \"node[%u]=%08X key=%08X next=%08X\\n\", _i, _node, _key, _next); _node = _next; }\n";
+        os << "          fflush(_trace); fclose(_trace); } } }\n";
+    }
 
     std::set<uint32_t> skip_delay_slots;
     for (auto it = fn.instructions.begin(); it != fn.instructions.end(); ++it) {
@@ -410,6 +423,12 @@ void emit_function(std::ostringstream& os, const PspFunction& fn, const PspCfg& 
             if (fn.local_labels.count(d.target) != 0U && fn.instructions.count(d.target) != 0U) {
                 char lbl[32];
                 std::snprintf(lbl, sizeof(lbl), "L_%08X", d.target);
+                if (d.target <= pc) {
+                    os << "    if (cpu->cycles - _cycle_slice_start >= 250000ULL) { cpu->pc = "
+                       << hex32(d.target)
+                       << "; cpu->npc = cpu->pc + 4U; cpu->vblank_yield = 1U; return; }\n";
+                }
+                os << "    if (cpu->vblank_yield) { cpu->pc = " << hex32(d.target) << "; return; }\n";
                 os << "    goto " << lbl << ";\n";
             } else if (cfg.functions.count(d.target) != 0U) {
                 os << "    " << func_symbol(d.target) << "(cpu); return;\n";
@@ -425,25 +444,78 @@ void emit_function(std::ostringstream& os, const PspFunction& fn, const PspCfg& 
             std::snprintf(lbl, sizeof(lbl), "L_%08X", d.target);
 
             if (d.is_call) {
-                os << "    cpu->gpr[31] = " << hex32(pc + 8U) << ";\n";
-            }
-
-            if (d.is_branch_likely) {
+                // BLTZAL/BGEZAL/BLTZALL/BGEZALL: evaluate condition BEFORE writing $ra
+                // (handles the rs == $ra case where the condition reads $ra's old value)
+                if (d.is_branch_likely) {
+                    os << "    { int _c = (" << cond << ");\n";
+                    os << "      cpu->gpr[31] = " << hex32(pc + 8U) << ";\n";
+                    os << "      if (_c) {\n";
+                    if (has_ds)
+                        emit_non_branch_stmt(os, ds_it->second, "          ");
+                    if (is_local) {
+                        if (d.target <= pc) {
+                            os << "          if (cpu->cycles - _cycle_slice_start >= 250000ULL) { cpu->pc = "
+                               << hex32(d.target)
+                               << "; cpu->npc = cpu->pc + 4U; cpu->vblank_yield = 1U; return; }\n";
+                        }
+                        os << "          goto " << lbl << ";\n";
+                    } else {
+                        os << "          psp_runtime_dispatch(cpu, " << hex32(d.target) << ");\n";
+                        os << "          if (cpu->halted || cpu->vblank_yield) return;\n";
+                    }
+                    os << "      }\n";
+                    os << "    }\n";
+                } else {
+                    os << "    { int _c = (" << cond << ");\n";
+                    os << "      cpu->gpr[31] = " << hex32(pc + 8U) << ";\n";
+                    if (has_ds)
+                        emit_non_branch_stmt(os, ds_it->second, "      ");
+                    if (is_local) {
+                        if (d.target <= pc) {
+                            os << "      if (_c && cpu->cycles - _cycle_slice_start >= 250000ULL) { cpu->pc = "
+                               << hex32(d.target)
+                               << "; cpu->npc = cpu->pc + 4U; cpu->vblank_yield = 1U; return; }\n";
+                        }
+                        os << "      if (_c) goto " << lbl << "; }\n";
+                    } else {
+                        os << "      if (_c) {\n";
+                        os << "          psp_runtime_dispatch(cpu, " << hex32(d.target) << ");\n";
+                        os << "          if (cpu->halted || cpu->vblank_yield) return;\n";
+                        os << "      }\n";
+                        os << "    }\n";
+                    }
+                }
+            } else if (d.is_branch_likely) {
                 os << "    if (" << cond << ") {\n";
                 if (has_ds)
                     emit_non_branch_stmt(os, ds_it->second, "        ");
-                if (is_local)
+                if (is_local) {
+                    if (d.target <= pc) {
+                        os << "        if (cpu->cycles - _cycle_slice_start >= 250000ULL) { cpu->pc = "
+                           << hex32(d.target)
+                           << "; cpu->npc = cpu->pc + 4U; cpu->vblank_yield = 1U; return; }\n";
+                    }
+                    os << "        if (cpu->vblank_yield) { cpu->pc = " << hex32(d.target)
+                       << "; return; }\n";
                     os << "        goto " << lbl << ";\n";
-                else
+                } else
                     os << "        psp_runtime_dispatch(cpu, " << hex32(d.target) << "); return;\n";
                 os << "    }\n";
             } else {
                 os << "    { int _c = (" << cond << ");\n";
                 if (has_ds)
                     emit_non_branch_stmt(os, ds_it->second, "      ");
-                if (is_local)
-                    os << "      if (_c) goto " << lbl << "; }\n";
-                else
+                if (is_local) {
+                    os << "      if (_c) {\n";
+                    if (d.target <= pc) {
+                        os << "          if (cpu->cycles - _cycle_slice_start >= 250000ULL) { cpu->pc = "
+                           << hex32(d.target)
+                           << "; cpu->npc = cpu->pc + 4U; cpu->vblank_yield = 1U; return; }\n";
+                    }
+                    os << "          if (cpu->vblank_yield) { cpu->pc = " << hex32(d.target)
+                       << "; return; }\n";
+                    os << "          goto " << lbl << "; } }\n";
+                } else
                     os << "      if (_c) { psp_runtime_dispatch(cpu, " << hex32(d.target)
                        << "); return; } }\n";
             }
@@ -498,7 +570,8 @@ EmitResult emit_psp_c99(const PspCfg& cfg, const dragon::GameConfig& config,
         std::max<size_t>(1U, (all_funcs.size() + kFuncsPerFile - 1U) / kFuncsPerFile);
     for (size_t c = 0; c < num_chunks; ++c) {
         std::ostringstream src;
-        src << "#include \"psp_recomp.h\"\n\n";
+        src << "#include \"psp_recomp.h\"\n";
+        src << "#include <stdio.h>\n#include <stdlib.h>\n\n";
         const size_t begin = c * kFuncsPerFile;
         const size_t end = std::min(all_funcs.size(), begin + kFuncsPerFile);
         for (size_t i = begin; i < end; ++i) {

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 
@@ -31,8 +32,12 @@ constexpr NidEntry kKnownNids[] = {
     {0xCEADEB47U, "sceKernelDelayThread"},
     {0x68DA9E36U, "sceKernelDelayThreadCB"},
     {0x293B45B8U, "sceKernelGetThreadId"},
+    {0x912354A7U, "sceKernelRotateThreadReadyQueue"},
     {0xE81CAF8FU, "sceKernelCreateCallback"},
     {0x349D6D6CU, "sceKernelCheckCallback"},
+    {0xEDBA5844U, "sceKernelDeleteCallback"},
+    {0x6652B8CAU, "sceKernelSetAlarm"},
+    {0x7E65B999U, "sceKernelCancelAlarm"},
     {0xD6DA4BA1U, "sceKernelCreateSema"},
     {0x28B6489CU, "sceKernelDeleteSema"},
     {0x3F53E640U, "sceKernelSignalSema"},
@@ -53,7 +58,13 @@ constexpr NidEntry kKnownNids[] = {
     {0xC8CD158CU, "sceKernelUSec2SysClockWide"},
     {0xBA6B92E2U, "sceKernelSysClock2USec"},
     {0x71BC9871U, "sceKernelChangeThreadPriority"},
+    {0xEA748E31U, "sceKernelChangeCurrentThreadAttr"},
     {0x17C1684EU, "sceKernelReferThreadStatus"},
+    {0xC07BB470U, "sceKernelCreateFpl"},
+    {0xD979E9BFU, "sceKernelAllocateFpl"},
+    {0x623AE665U, "sceKernelTryAllocateFpl"},
+    {0xF6414A71U, "sceKernelFreeFpl"},
+    {0xED1410E0U, "sceKernelDeleteFpl"},
     {0xB7D098C6U, "sceKernelCreateMutex"},
     {0xB011B11FU, "sceKernelLockMutex"},
     {0x6B30100FU, "sceKernelUnlockMutex"},
@@ -228,6 +239,7 @@ constexpr NidEntry kKnownNids[] = {
     {0x4928BD96U, "sceUtilityMsgDialogAbort"},
     // ModuleMgrForUser
     {0x977DE386U, "sceKernelLoadModule"},
+    {0xB7F46618U, "sceKernelLoadModuleByID"},
     {0x50F0C1ECU, "sceKernelStartModule"},
     {0xD1FF982AU, "sceKernelStopModule"},
     {0x2E0911AAU, "sceKernelUnloadModule"},
@@ -271,6 +283,8 @@ void PspHle::reset() {
     semas_.clear();
     evflags_.clear();
     mutexes_.clear();
+    fpls_.clear();
+    alarms_.clear();
     vtimers_.clear();
     files_.clear();
     dirs_.clear();
@@ -516,6 +530,33 @@ void PspHle::on_vblank(PspCpuState& cpu) {
             t.state = ThreadState::Ready;
         }
     }
+    bool alarm_due = false;
+    int alarm_resume_thread = 0;
+    for (auto& alarm : alarms_) {
+        if (alarm.active && now >= alarm.deadline_us) {
+            if (const char* trace_path = std::getenv("DRAGON_PSP_TRACE_FILE");
+                trace_path && *trace_path) {
+                if (FILE* trace = std::fopen(trace_path, "a")) {
+                    std::fprintf(trace, "alarm_due uid=%d now=%llu deadline=%llu thread=%d\n",
+                                 alarm.uid, static_cast<unsigned long long>(now),
+                                 static_cast<unsigned long long>(alarm.deadline_us), alarm.thread_uid);
+                    std::fclose(trace);
+                }
+            }
+            alarm.active = false;
+            alarm_due = true;
+            alarm_resume_thread = alarm.resume_thread_uid;
+        }
+    }
+    if (alarm_due) {
+        for (auto& thread : threads_) {
+            if (thread.id == alarm_resume_thread && thread.state != ThreadState::Dead) {
+                thread.state = ThreadState::Ready;
+                thread.wake_time_us = 0U;
+                break;
+            }
+        }
+    }
     if (current_thread_idx_ >= 0 &&
         static_cast<size_t>(current_thread_idx_) < threads_.size() &&
         threads_[static_cast<size_t>(current_thread_idx_)].state != ThreadState::Running) {
@@ -567,15 +608,25 @@ void PspHle::handle_syscall(PspRuntime& rt, PspCpuState& cpu, uint32_t code) {
         cpu.gpr[2] = 0U;
         return;
     }
+    if (std::getenv("DRAGON_PSP_SYSCALL_TRACE")) {
+        const auto mod_it = syscall_to_module_.find(code);
+        const char* name = nid_name(it->second);
+        std::fprintf(stderr, "syscall nid=%08X mod=%s name=%s pc=%08X a0=%08X a1=%08X\n",
+                     it->second, mod_it != syscall_to_module_.end() ? mod_it->second.c_str() : "?",
+                     name ? name : "?", cpu.pc, cpu.gpr[4], cpu.gpr[5]);
+    }
     if (!dispatch_nid(rt, cpu, it->second)) {
         // Unimplemented HLE function: return 0 cleanly so games don't crash on non-critical calls
         static std::unordered_map<uint32_t, bool> logged_once;
         if (!logged_once[it->second]) {
             logged_once[it->second] = true;
             const auto mod_it = syscall_to_module_.find(code);
-            char msg[160];
-            std::snprintf(msg, sizeof(msg), "PSP HLE unimplemented NID 0x%08X (%s)", it->second,
-                          mod_it != syscall_to_module_.end() ? mod_it->second.c_str() : "?");
+            char msg[256];
+            std::snprintf(msg, sizeof(msg),
+                          "PSP HLE unimplemented NID 0x%08X (%s) pc=0x%08X ra=0x%08X a0=0x%08X",
+                          it->second,
+                          mod_it != syscall_to_module_.end() ? mod_it->second.c_str() : "?",
+                          cpu.pc, cpu.gpr[31], cpu.gpr[4]);
             dragon::log_warn(msg);
         }
         cpu.gpr[2] = 0U;
@@ -589,6 +640,7 @@ bool PspHle::dispatch_nid(PspRuntime& rt, PspCpuState& cpu, uint32_t nid) {
     const uint32_t a2 = cpu.gpr[6];
     const uint32_t a3 = cpu.gpr[7];
     const uint32_t t0 = cpu.gpr[8];
+    const uint32_t arg5 = t0 != 0U ? t0 : bus.read32(cpu.gpr[29] + 16U);
     uint32_t& v0 = cpu.gpr[2];
     uint32_t& v1 = cpu.gpr[3];
 
@@ -608,6 +660,10 @@ bool PspHle::dispatch_nid(PspRuntime& rt, PspCpuState& cpu, uint32_t nid) {
             v0 = 0U;
             return true;
         case 0x289D82FEU:  // sceDisplaySetFrameBuf(topaddr, bufferwidth, pixelformat, sync)
+            if (std::getenv("DRAGON_PSP_GE_TRACE")) {
+                std::fprintf(stderr, "sceDisplaySetFrameBuf pc=%08X topaddr=%08X bufw=%u pf=%u\n",
+                             cpu.pc, a0, a1, a2);
+            }
             rt.ge().set_display_framebuf(a0, a1, a2);
             v0 = 0U;
             return true;
@@ -701,10 +757,22 @@ bool PspHle::dispatch_nid(PspRuntime& rt, PspCpuState& cpu, uint32_t nid) {
             v0 = PspBus::kVramBase;
             return true;
         case 0xAB49E76AU:  // sceGeListEnQueue(list, stall, cbid, arg)
-        case 0x1C0D95A6U:  // sceGeListEnQueueHead
+        case 0x1C0D95A6U: {  // sceGeListEnQueueHead
+            const bool ge_trace = std::getenv("DRAGON_PSP_GE_TRACE") != nullptr;
+            const uint32_t before = rt.ge().commands_executed();
             v0 = static_cast<uint32_t>(rt.ge().enqueue_list(bus, a0, a1, static_cast<int>(a2)));
+            if (ge_trace) {
+                std::fprintf(stderr,
+                              "sceGeListEnQueue list=%08X stall=%08X cbid=%u cmds_before=%u "
+                              "cmds_after=%u\n",
+                              a0, a1, a2, before, rt.ge().commands_executed());
+            }
             return true;
+        }
         case 0xE0D68148U:  // sceGeListUpdateStallAddr(qid, stall)
+            if (std::getenv("DRAGON_PSP_GE_TRACE")) {
+                std::fprintf(stderr, "sceGeListUpdateStallAddr qid=%u stall=%08X\n", a0, a1);
+            }
             v0 = static_cast<uint32_t>(rt.ge().update_stall_addr(bus, static_cast<int>(a0), a1));
             return true;
         case 0x03444EB4U:  // sceGeListSync
@@ -1022,6 +1090,41 @@ bool PspHle::dispatch_nid(PspRuntime& rt, PspCpuState& cpu, uint32_t nid) {
             }
             return true;
         }
+        case 0x912354A7U: {  // sceKernelRotateThreadReadyQueue(priority)
+            // NID = first 4 bytes (little-endian) of SHA-1("sceKernelRotateThreadReadyQueue").
+            // https://freeshell.de/~sven/pspsdk/group__ThreadMan.html
+            v0 = 0U;
+            if (current_thread_idx_ < 0 ||
+                static_cast<size_t>(current_thread_idx_) >= threads_.size()) {
+                return true;
+            }
+            const int prev_idx = current_thread_idx_;
+            const uint32_t priority = (a0 != 0U)
+                                           ? a0
+                                           : static_cast<uint32_t>(threads_[static_cast<size_t>(prev_idx)].priority);
+            const size_t n = threads_.size();
+            int target = -1;
+            for (size_t offset = 1; offset <= n; ++offset) {
+                const size_t idx = (static_cast<size_t>(prev_idx) + offset) % n;
+                if (static_cast<int>(idx) == prev_idx)
+                    continue;
+                if (threads_[idx].state == ThreadState::Ready &&
+                    static_cast<uint32_t>(threads_[idx].priority) == priority) {
+                    target = static_cast<int>(idx);
+                    break;
+                }
+            }
+            if (target < 0) {
+                return true;  // no peer thread at this priority ready to run
+            }
+            save_active_thread(cpu);
+            threads_[static_cast<size_t>(prev_idx)].state = ThreadState::Ready;
+            current_thread_idx_ = target;
+            threads_[static_cast<size_t>(target)].state = ThreadState::Running;
+            restore_active_thread(cpu);
+            cpu.vblank_yield = 2U;  // unwind caller to dispatch the switched thread
+            return true;
+        }
         case 0x293B45B8U:  // sceKernelGetThreadId
             v0 = (current_thread_idx_ >= 0 &&
                   static_cast<size_t>(current_thread_idx_) < threads_.size())
@@ -1031,9 +1134,81 @@ bool PspHle::dispatch_nid(PspRuntime& rt, PspCpuState& cpu, uint32_t nid) {
         case 0xE81CAF8FU:  // sceKernelCreateCallback
             v0 = static_cast<uint32_t>(next_uid_++);
             return true;
+        case 0xEDBA5844U:  // sceKernelDeleteCallback(uid)
+            v0 = 0U;
+            return true;
         case 0x349D6D6CU:  // sceKernelCheckCallback
             v0 = 0U;
             return true;
+        case 0x6652B8CAU: {  // sceKernelSetAlarm(usec, handler, common)
+            constexpr uint32_t kNoMemory = 0x800200D9U;
+            if (const char* trace_path = std::getenv("DRAGON_PSP_TRACE_FILE");
+                trace_path && *trace_path) {
+                if (FILE* trace = std::fopen(trace_path, "a")) {
+                    std::fprintf(trace, "set_alarm pc=%08X ra=%08X sp=%08X usec=%u handler=%08X common=%08X\n",
+                                 cpu.pc, cpu.gpr[31], cpu.gpr[29], a0, a1, a2);
+                    std::fclose(trace);
+                }
+            }
+            if (a1 == 0U) {
+                v0 = 0x800200D2U;  // SCE_KERNEL_ERROR_ILLEGAL_ARGUMENT
+                return true;
+            }
+            HleThread alarm_thread{};
+            alarm_thread.id = next_uid_++;
+            alarm_thread.name = "alarm";
+            alarm_thread.state = ThreadState::Waiting;
+            alarm_thread.init_priority = 0;
+            alarm_thread.priority = 0;
+            alarm_thread.entry_pc = a1;
+            alarm_thread.stack_size = 16384U;
+            alarm_thread.stack_base = bus.alloc_user_block(alarm_thread.stack_size, 64U);
+            if (alarm_thread.stack_base == 0U) {
+                v0 = kNoMemory;
+                return true;
+            }
+            alarm_thread.stack_addr =
+                (alarm_thread.stack_base + alarm_thread.stack_size) & ~15U;
+            alarm_thread.wake_time_us = current_time_us(cpu) + std::max<uint32_t>(a0, 1U);
+            alarm_thread.saved_ctx = PspCpuState{};
+            alarm_thread.saved_ctx.pc = a1;
+            alarm_thread.saved_ctx.npc = a1 + 4U;
+            alarm_thread.saved_ctx.gpr[4] = a2;  // SceKernelAlarmHandler(common)
+            alarm_thread.saved_ctx.gpr[28] = cpu.gpr[28];
+            alarm_thread.saved_ctx.gpr[29] = alarm_thread.stack_addr;
+            alarm_thread.saved_ctx.gpr[31] = kModuleReturnStub;
+            HleAlarm alarm{};
+            alarm.uid = next_uid_++;
+            alarm.thread_uid = alarm_thread.id;
+            alarm.resume_thread_uid =
+                (current_thread_idx_ >= 0 && static_cast<size_t>(current_thread_idx_) < threads_.size())
+                    ? threads_[static_cast<size_t>(current_thread_idx_)].id
+                    : 0;
+            alarm.deadline_us = alarm_thread.wake_time_us;
+            alarm.active = true;
+            threads_.push_back(std::move(alarm_thread));
+            alarms_.push_back(alarm);
+            v0 = static_cast<uint32_t>(alarm.uid);
+            return true;
+        }
+        case 0x7E65B999U: {  // sceKernelCancelAlarm(uid)
+            for (auto& alarm : alarms_) {
+                if (alarm.uid != static_cast<int>(a0) || !alarm.active)
+                    continue;
+                alarm.active = false;
+                for (auto& thread : threads_) {
+                    if (thread.id == alarm.thread_uid &&
+                        thread.state == ThreadState::Waiting) {
+                        thread.state = ThreadState::Dead;
+                        thread.wake_time_us = 0;
+                    }
+                }
+                v0 = 0U;
+                return true;
+            }
+            v0 = 0x80020198U;
+            return true;
+        }
         case 0x71BC9871U: {  // sceKernelChangeThreadPriority(thid, priority)
             HleThread* target = nullptr;
             if (a0 == 0U) {
@@ -1055,6 +1230,29 @@ bool PspHle::dispatch_nid(PspRuntime& rt, PspCpuState& cpu, uint32_t nid) {
             }
             target->priority = (a1 == 0U) ? target->init_priority : static_cast<int>(a1);
             v0 = 0U;
+            return true;
+        }
+        case 0xEA748E31U: {  // sceKernelChangeCurrentThreadAttr(thid, attr, bits)
+            HleThread* target = nullptr;
+            if (a0 == 0U) {
+                if (current_thread_idx_ >= 0 &&
+                    static_cast<size_t>(current_thread_idx_) < threads_.size()) {
+                    target = &threads_[static_cast<size_t>(current_thread_idx_)];
+                }
+            } else {
+                for (auto& thread : threads_) {
+                    if (thread.id == static_cast<int>(a0)) {
+                        target = &thread;
+                        break;
+                    }
+                }
+            }
+            if (!target) {
+                v0 = 0x80020198U;  // SCE_KERNEL_ERROR_UNKNOWN_THID
+            } else {
+                target->attr = (target->attr & ~a2) | (a1 & a2);
+                v0 = 0U;
+            }
             return true;
         }
         case 0x17C1684EU: {  // sceKernelReferThreadStatus(thid, SceKernelThreadInfo* info)
@@ -1222,6 +1420,124 @@ bool PspHle::dispatch_nid(PspRuntime& rt, PspCpuState& cpu, uint32_t nid) {
                 v0 = static_cast<uint32_t>(base_us & 0xFFFFFFFFULL);
                 v1 = static_cast<uint32_t>(base_us >> 32U);
             }
+            return true;
+        }
+
+        // Fixed-size memory pools
+        case 0xC07BB470U: {  // sceKernelCreateFpl(name, partition, attr, blockSize, blocks, opt)
+            if (const char* trace_path = std::getenv("DRAGON_PSP_TRACE_FILE");
+                trace_path && *trace_path) {
+                if (FILE* trace = std::fopen(trace_path, "a")) {
+                    std::fprintf(trace,
+                                 "create_fpl pc=%08X ra=%08X sp=%08X a0=%08X a1=%08X "
+                                 "a2=%08X a3=%08X stack=%08X,%08X,%08X,%08X t0=%08X\n",
+                                 cpu.pc, cpu.gpr[31], cpu.gpr[29], a0, a1, a2, a3,
+                                 bus.read32(cpu.gpr[29] + 16U),
+                                 bus.read32(cpu.gpr[29] + 20U),
+                                 bus.read32(cpu.gpr[29] + 24U),
+                                 bus.read32(cpu.gpr[29] + 28U), t0);
+                    std::fclose(trace);
+                }
+            }
+            constexpr uint32_t kInvalidArgument = 0x800200D2U;
+            constexpr uint32_t kNoMemory = 0x800200D9U;
+            if (a3 == 0U || arg5 == 0U) {
+                v0 = kInvalidArgument;
+                return true;
+            }
+            const uint32_t stride = (a3 + 3U) & ~3U;
+            const uint64_t total = static_cast<uint64_t>(stride) * arg5;
+            if (stride < a3 || total > UINT32_MAX) {
+                v0 = kInvalidArgument;
+                return true;
+            }
+            const uint32_t base = bus.alloc_user_block(static_cast<uint32_t>(total), 64U);
+            if (base == 0U) {
+                v0 = kNoMemory;
+                return true;
+            }
+            HleFpl pool{};
+            pool.uid = next_uid_++;
+            pool.name = a0 ? bus.read_cstring(a0, 32) : "fpl";
+            pool.base_addr = base;
+            pool.block_size = a3;
+            pool.block_stride = stride;
+            pool.allocated.assign(arg5, false);
+            pool.active = true;
+            std::array<uint8_t, 256> zeros{};
+            for (uint32_t offset = 0; offset < static_cast<uint32_t>(total);) {
+                const uint32_t chunk = std::min<uint32_t>(
+                    static_cast<uint32_t>(zeros.size()), static_cast<uint32_t>(total) - offset);
+                bus.write_bytes(base + offset, zeros.data(), chunk);
+                offset += chunk;
+            }
+            fpls_.push_back(std::move(pool));
+            v0 = static_cast<uint32_t>(fpls_.back().uid);
+            return true;
+        }
+        case 0xD979E9BFU:    // sceKernelAllocateFpl(uid, void **data, timeout)
+        case 0x623AE665U: {  // sceKernelTryAllocateFpl(uid, void **data)
+            constexpr uint32_t kUnknownUid = 0x80020198U;
+            constexpr uint32_t kNoBlocks = 0x800201A9U;
+            if (a1 == 0U || !bus.is_valid_addr(a1)) {
+                v0 = 0x800200D2U;  // SCE_KERNEL_ERROR_ILLEGAL_ARGUMENT
+                return true;
+            }
+            for (auto& pool : fpls_) {
+                if (pool.uid != static_cast<int>(a0) || !pool.active)
+                    continue;
+                for (size_t i = 0; i < pool.allocated.size(); ++i) {
+                    if (!pool.allocated[i]) {
+                        pool.allocated[i] = true;
+                        const uint32_t block = pool.base_addr +
+                                               static_cast<uint32_t>(i) * pool.block_stride;
+                        bus.write32(a1, block);
+                        v0 = 0U;
+                        return true;
+                    }
+                }
+                v0 = kNoBlocks;
+                return true;
+            }
+            v0 = kUnknownUid;
+            return true;
+        }
+        case 0xF6414A71U: {  // sceKernelFreeFpl(uid, data)
+            constexpr uint32_t kUnknownUid = 0x80020198U;
+            constexpr uint32_t kIllegalArgument = 0x800200D2U;
+            for (auto& pool : fpls_) {
+                if (pool.uid != static_cast<int>(a0) || !pool.active)
+                    continue;
+                if (a1 < pool.base_addr || pool.block_stride == 0U) {
+                    v0 = kIllegalArgument;
+                    return true;
+                }
+                const uint32_t offset = a1 - pool.base_addr;
+                if (offset % pool.block_stride != 0U) {
+                    v0 = kIllegalArgument;
+                    return true;
+                }
+                const size_t index = offset / pool.block_stride;
+                if (index >= pool.allocated.size() || !pool.allocated[index]) {
+                    v0 = kIllegalArgument;
+                    return true;
+                }
+                pool.allocated[index] = false;
+                v0 = 0U;
+                return true;
+            }
+            v0 = kUnknownUid;
+            return true;
+        }
+        case 0xED1410E0U: {  // sceKernelDeleteFpl(uid)
+            for (auto& pool : fpls_) {
+                if (pool.uid == static_cast<int>(a0) && pool.active) {
+                    pool.active = false;
+                    v0 = 0U;
+                    return true;
+                }
+            }
+            v0 = 0x80020198U;
             return true;
         }
 
@@ -1444,6 +1760,14 @@ bool PspHle::dispatch_nid(PspRuntime& rt, PspCpuState& cpu, uint32_t nid) {
         case 0x89AA9906U: {  // sceIoOpenAsync(file, flags, mode)
             const bool is_async = (nid == 0x89AA9906U);
             std::string path = bus.read_cstring(a0, 256);
+            if (const char* trace_path = std::getenv("DRAGON_PSP_TRACE_FILE");
+                trace_path && *trace_path) {
+                if (FILE* trace = std::fopen(trace_path, "a")) {
+                    std::fprintf(trace, "io_open pc=%08X path=%s flags=%08X mode=%08X\n",
+                                 cpu.pc, path.c_str(), a1, a2);
+                    std::fclose(trace);
+                }
+            }
             if (path.find(':') == std::string::npos) {
                 path = cwd_ + path;
             }
@@ -1454,6 +1778,21 @@ bool PspHle::dispatch_nid(PspRuntime& rt, PspCpuState& cpu, uint32_t nid) {
             if (path.rfind("disc0:/", 0) == 0 || path.rfind("umd0:", 0) == 0) {
                 const std::string sub =
                     (path.rfind("disc0:/", 0) == 0) ? path.substr(7) : path.substr(5);
+                if (sub.empty()) {
+                    // Opening the device itself ("umd0:" / "disc0:/") is a valid
+                    // mount probe. Model it as a raw, read-only view of the disc.
+                    f->is_disc = true;
+                    f->disc_offset = 0U;
+                    f->disc_size = rt.image().disc_total_bytes;
+                    const int fd = f->fd;
+                    if (is_async) {
+                        f->async_result = fd;
+                        f->has_async_result = true;
+                    }
+                    files_.push_back(std::move(f));
+                    v0 = static_cast<uint32_t>(fd);
+                    return true;
+                }
                 const IsoEntry* ent = rt.image().find_iso_entry(sub);
                 if (!ent || ent->is_dir) {
                     v0 = kPspErrnoNotFound;
@@ -1828,8 +2167,8 @@ bool PspHle::dispatch_nid(PspRuntime& rt, PspCpuState& cpu, uint32_t nid) {
             v0 = 0U;
             return true;
         case 0x6B4A146CU:
-            v0 = 0x32U;
-            return true;  // PSP_UMD_PRESENT | PSP_UMD_READABLE | PSP_UMD_READY
+            v0 = 0x22U;
+            return true;  // PSP_UMD_PRESENT (0x02) | PSP_UMD_READY (0x20)
         case 0xAEE7404DU:
         case 0xBD2BDE07U:
         case 0x20628E6FU:
@@ -1927,6 +2266,7 @@ bool PspHle::dispatch_nid(PspRuntime& rt, PspCpuState& cpu, uint32_t nid) {
 
         // ================= ModuleMgr / InterruptManager / Stdio =================
         case 0x977DE386U:  // sceKernelLoadModule(path, flags, opt)
+        case 0xB7F46618U:  // sceKernelLoadModuleByID(fid, flags, opt)
             // Secondary PRX loading is not performed yet; hand out a unique module id.
             v0 = static_cast<uint32_t>(next_uid_++);
             return true;
@@ -1958,6 +2298,407 @@ bool PspHle::dispatch_nid(PspRuntime& rt, PspCpuState& cpu, uint32_t nid) {
         default:
             return false;
     }
+}
+
+namespace {
+constexpr uint32_t kHleStateTag = 0x53504854U;  // "THPS" little-endian tag, marks the payload start
+}  // namespace
+
+void PspHle::save_state(dragon::StateWriter& w) const {
+    w.write_u32(kHleStateTag);
+
+    w.write_u32(static_cast<uint32_t>(threads_.size()));
+    for (const auto& t : threads_) {
+        w.write_i32(t.id);
+        w.write_string(t.name);
+        w.write_u8(static_cast<uint8_t>(t.state));
+        w.write_i32(t.init_priority);
+        w.write_i32(t.priority);
+        w.write_u32(t.attr);
+        w.write_u32(t.entry_pc);
+        w.write_u32(t.stack_base);
+        w.write_u32(t.stack_addr);
+        w.write_u32(t.stack_size);
+        w.write_u64(t.wake_time_us);
+        w.write_i32(t.wait_sema);
+        w.write_i32(t.wait_sema_need);
+        w.write_i32(t.wait_evflag);
+        w.write_u32(t.wait_evflag_bits);
+        w.write_u32(t.wait_evflag_mode);
+        w.write_u32(t.wait_evflag_out_addr);
+        w.write_blob(&t.saved_ctx, sizeof(t.saved_ctx));
+    }
+    w.write_i32(current_thread_idx_);
+    w.write_i32(next_uid_);
+
+    w.write_u32(static_cast<uint32_t>(mem_blocks_.size()));
+    for (const auto& m : mem_blocks_) {
+        w.write_i32(m.uid);
+        w.write_string(m.name);
+        w.write_u32(m.addr);
+        w.write_u32(m.size);
+        w.write_bool(m.active);
+    }
+
+    w.write_u32(static_cast<uint32_t>(semas_.size()));
+    for (const auto& s : semas_) {
+        w.write_i32(s.uid);
+        w.write_string(s.name);
+        w.write_i32(s.count);
+        w.write_i32(s.max_count);
+        w.write_bool(s.active);
+    }
+
+    w.write_u32(static_cast<uint32_t>(evflags_.size()));
+    for (const auto& e : evflags_) {
+        w.write_i32(e.uid);
+        w.write_string(e.name);
+        w.write_u32(e.bits);
+        w.write_bool(e.active);
+    }
+
+    w.write_u32(static_cast<uint32_t>(mutexes_.size()));
+    for (const auto& mu : mutexes_) {
+        w.write_i32(mu.uid);
+        w.write_string(mu.name);
+        w.write_i32(mu.count);
+        w.write_i32(mu.owner_tid);
+        w.write_bool(mu.active);
+    }
+
+    w.write_u32(static_cast<uint32_t>(fpls_.size()));
+    for (const auto& fpl : fpls_) {
+        w.write_i32(fpl.uid);
+        w.write_string(fpl.name);
+        w.write_u32(fpl.base_addr);
+        w.write_u32(fpl.block_size);
+        w.write_u32(fpl.block_stride);
+        w.write_u32(static_cast<uint32_t>(fpl.allocated.size()));
+        for (bool b : fpl.allocated)
+            w.write_bool(b);
+        w.write_bool(fpl.active);
+    }
+
+    w.write_u32(static_cast<uint32_t>(alarms_.size()));
+    for (const auto& a : alarms_) {
+        w.write_i32(a.uid);
+        w.write_i32(a.thread_uid);
+        w.write_i32(a.resume_thread_uid);
+        w.write_u64(a.deadline_us);
+        w.write_bool(a.active);
+    }
+
+    w.write_u32(static_cast<uint32_t>(vtimers_.size()));
+    for (const auto& vt : vtimers_) {
+        w.write_i32(vt.uid);
+        w.write_string(vt.name);
+        w.write_bool(vt.active);
+        w.write_bool(vt.running);
+        w.write_u64(vt.start_us);
+        w.write_u64(vt.elapsed_us);
+    }
+
+    // Open file/directory handles: only accounting fields are preserved (see
+    // header comment on save_state/load_state). The host fstream is not
+    // serialized and is reopened by the guest as needed after a load.
+    w.write_u32(static_cast<uint32_t>(files_.size()));
+    for (const auto& fptr : files_) {
+        const HleFile& f = *fptr;
+        w.write_i32(f.fd);
+        w.write_bool(f.open);
+        w.write_bool(f.is_disc);
+        w.write_u64(f.disc_offset);
+        w.write_u64(f.disc_size);
+        w.write_u64(f.cursor);
+        w.write_i32(static_cast<int32_t>(f.async_result));
+        w.write_bool(f.has_async_result);
+        w.write_string(f.host_path.string());
+    }
+    w.write_i32(next_fd_);
+
+    w.write_u32(static_cast<uint32_t>(dirs_.size()));
+    for (const auto& d : dirs_) {
+        w.write_i32(d.dd);
+        w.write_bool(d.open);
+        w.write_u32(static_cast<uint32_t>(d.entries.size()));
+        for (const auto& entry : d.entries) {
+            w.write_string(entry.first);
+            w.write_u32(entry.second);
+        }
+        w.write_u64(static_cast<uint64_t>(d.index));
+    }
+
+    w.write_u32(input_.buttons);
+    w.write_u8(input_.lx);
+    w.write_u8(input_.ly);
+    w.write_u32(prev_buttons_);
+    w.write_u32(sampling_cycle_);
+    w.write_u32(sampling_mode_);
+    w.write_u32(display_mode_);
+    w.write_u32(vblank_count_);
+    w.write_u64(syscalls_handled_);
+    w.write_u32(cpu_freq_mhz_);
+    w.write_u32(bus_freq_mhz_);
+    w.write_bool(exit_requested_);
+    w.write_bool(module_return_pending_);
+    w.write_bool(module_started_);
+    w.write_u32(module_status_);
+    w.write_i32(module_thread_id_);
+    w.write_u32(savedata_status_);
+    w.write_u32(msgdialog_status_);
+    w.write_string(cwd_);
+}
+
+bool PspHle::load_state(dragon::StateReader& r) {
+    uint32_t tag = 0;
+    if (!r.read_u32(tag) || tag != kHleStateTag)
+        return false;
+
+    uint32_t thread_count = 0;
+    if (!r.read_u32(thread_count))
+        return false;
+    std::vector<HleThread> threads;
+    threads.reserve(thread_count);
+    for (uint32_t i = 0; i < thread_count; ++i) {
+        HleThread t{};
+        uint8_t state8 = 0;
+        std::vector<uint8_t> ctx_blob;
+        if (!r.read_i32(t.id) || !r.read_string(t.name) || !r.read_u8(state8) ||
+            !r.read_i32(t.init_priority) || !r.read_i32(t.priority) || !r.read_u32(t.attr) ||
+            !r.read_u32(t.entry_pc) || !r.read_u32(t.stack_base) || !r.read_u32(t.stack_addr) ||
+            !r.read_u32(t.stack_size) || !r.read_u64(t.wake_time_us) || !r.read_i32(t.wait_sema) ||
+            !r.read_i32(t.wait_sema_need) || !r.read_i32(t.wait_evflag) ||
+            !r.read_u32(t.wait_evflag_bits) || !r.read_u32(t.wait_evflag_mode) ||
+            !r.read_u32(t.wait_evflag_out_addr) || !r.read_blob(ctx_blob)) {
+            return false;
+        }
+        if (ctx_blob.size() != sizeof(t.saved_ctx))
+            return false;
+        t.state = static_cast<ThreadState>(state8);
+        std::memcpy(&t.saved_ctx, ctx_blob.data(), sizeof(t.saved_ctx));
+        threads.push_back(std::move(t));
+    }
+
+    int32_t current_thread_idx = -1;
+    int32_t next_uid = 0;
+    if (!r.read_i32(current_thread_idx) || !r.read_i32(next_uid))
+        return false;
+
+    uint32_t mem_block_count = 0;
+    if (!r.read_u32(mem_block_count))
+        return false;
+    std::vector<HleMemBlock> mem_blocks;
+    mem_blocks.reserve(mem_block_count);
+    for (uint32_t i = 0; i < mem_block_count; ++i) {
+        HleMemBlock m{};
+        if (!r.read_i32(m.uid) || !r.read_string(m.name) || !r.read_u32(m.addr) ||
+            !r.read_u32(m.size) || !r.read_bool(m.active))
+            return false;
+        mem_blocks.push_back(std::move(m));
+    }
+
+    uint32_t sema_count = 0;
+    if (!r.read_u32(sema_count))
+        return false;
+    std::vector<HleSema> semas;
+    semas.reserve(sema_count);
+    for (uint32_t i = 0; i < sema_count; ++i) {
+        HleSema s{};
+        if (!r.read_i32(s.uid) || !r.read_string(s.name) || !r.read_i32(s.count) ||
+            !r.read_i32(s.max_count) || !r.read_bool(s.active))
+            return false;
+        semas.push_back(std::move(s));
+    }
+
+    uint32_t evflag_count = 0;
+    if (!r.read_u32(evflag_count))
+        return false;
+    std::vector<HleEventFlag> evflags;
+    evflags.reserve(evflag_count);
+    for (uint32_t i = 0; i < evflag_count; ++i) {
+        HleEventFlag e{};
+        if (!r.read_i32(e.uid) || !r.read_string(e.name) || !r.read_u32(e.bits) ||
+            !r.read_bool(e.active))
+            return false;
+        evflags.push_back(std::move(e));
+    }
+
+    uint32_t mutex_count = 0;
+    if (!r.read_u32(mutex_count))
+        return false;
+    std::vector<HleMutex> mutexes;
+    mutexes.reserve(mutex_count);
+    for (uint32_t i = 0; i < mutex_count; ++i) {
+        HleMutex mu{};
+        if (!r.read_i32(mu.uid) || !r.read_string(mu.name) || !r.read_i32(mu.count) ||
+            !r.read_i32(mu.owner_tid) || !r.read_bool(mu.active))
+            return false;
+        mutexes.push_back(std::move(mu));
+    }
+
+    uint32_t fpl_count = 0;
+    if (!r.read_u32(fpl_count))
+        return false;
+    std::vector<HleFpl> fpls;
+    fpls.reserve(fpl_count);
+    for (uint32_t i = 0; i < fpl_count; ++i) {
+        HleFpl fpl{};
+        uint32_t alloc_count = 0;
+        if (!r.read_i32(fpl.uid) || !r.read_string(fpl.name) || !r.read_u32(fpl.base_addr) ||
+            !r.read_u32(fpl.block_size) || !r.read_u32(fpl.block_stride) || !r.read_u32(alloc_count))
+            return false;
+        fpl.allocated.resize(alloc_count);
+        for (uint32_t j = 0; j < alloc_count; ++j) {
+            bool b = false;
+            if (!r.read_bool(b))
+                return false;
+            fpl.allocated[j] = b;
+        }
+        if (!r.read_bool(fpl.active))
+            return false;
+        fpls.push_back(std::move(fpl));
+    }
+
+    uint32_t alarm_count = 0;
+    if (!r.read_u32(alarm_count))
+        return false;
+    std::vector<HleAlarm> alarms;
+    alarms.reserve(alarm_count);
+    for (uint32_t i = 0; i < alarm_count; ++i) {
+        HleAlarm a{};
+        if (!r.read_i32(a.uid) || !r.read_i32(a.thread_uid) || !r.read_i32(a.resume_thread_uid) ||
+            !r.read_u64(a.deadline_us) || !r.read_bool(a.active))
+            return false;
+        alarms.push_back(std::move(a));
+    }
+
+    uint32_t vtimer_count = 0;
+    if (!r.read_u32(vtimer_count))
+        return false;
+    std::vector<HleVTimer> vtimers;
+    vtimers.reserve(vtimer_count);
+    for (uint32_t i = 0; i < vtimer_count; ++i) {
+        HleVTimer vt{};
+        if (!r.read_i32(vt.uid) || !r.read_string(vt.name) || !r.read_bool(vt.active) ||
+            !r.read_bool(vt.running) || !r.read_u64(vt.start_us) || !r.read_u64(vt.elapsed_us))
+            return false;
+        vtimers.push_back(std::move(vt));
+    }
+
+    uint32_t file_count = 0;
+    if (!r.read_u32(file_count))
+        return false;
+    std::vector<std::unique_ptr<HleFile>> files;
+    files.reserve(file_count);
+    for (uint32_t i = 0; i < file_count; ++i) {
+        auto f = std::make_unique<HleFile>();
+        int32_t async_result32 = 0;
+        std::string host_path_str;
+        if (!r.read_i32(f->fd) || !r.read_bool(f->open) || !r.read_bool(f->is_disc) ||
+            !r.read_u64(f->disc_offset) || !r.read_u64(f->disc_size) || !r.read_u64(f->cursor) ||
+            !r.read_i32(async_result32) || !r.read_bool(f->has_async_result) ||
+            !r.read_string(host_path_str))
+            return false;
+        f->async_result = async_result32;
+        f->host_path = host_path_str;
+        // The host fstream is intentionally not reopened here; the accounting
+        // fields above are restored for inspection/tests, but `open` is
+        // cleared since no live handle exists after a load_state().
+        f->open = false;
+        files.push_back(std::move(f));
+    }
+    int32_t next_fd = 3;
+    if (!r.read_i32(next_fd))
+        return false;
+
+    uint32_t dir_count = 0;
+    if (!r.read_u32(dir_count))
+        return false;
+    std::vector<HleDir> dirs;
+    dirs.reserve(dir_count);
+    for (uint32_t i = 0; i < dir_count; ++i) {
+        HleDir d{};
+        uint32_t entry_count = 0;
+        if (!r.read_i32(d.dd) || !r.read_bool(d.open) || !r.read_u32(entry_count))
+            return false;
+        d.entries.reserve(entry_count);
+        for (uint32_t j = 0; j < entry_count; ++j) {
+            std::string name;
+            uint32_t size = 0;
+            if (!r.read_string(name) || !r.read_u32(size))
+                return false;
+            d.entries.emplace_back(std::move(name), size);
+        }
+        uint64_t idx = 0;
+        if (!r.read_u64(idx))
+            return false;
+        d.index = static_cast<size_t>(idx);
+        dirs.push_back(std::move(d));
+    }
+
+    PspInputState input{};
+    uint8_t lx = 128;
+    uint8_t ly = 128;
+    uint32_t prev_buttons = 0;
+    uint32_t sampling_cycle = 0;
+    uint32_t sampling_mode = 1;
+    uint32_t display_mode = 0;
+    uint32_t vblank_count = 0;
+    uint64_t syscalls_handled = 0;
+    uint32_t cpu_freq_mhz = 222U;
+    uint32_t bus_freq_mhz = 111U;
+    bool exit_requested = false;
+    bool module_return_pending = false;
+    bool module_started = false;
+    uint32_t module_status = 0;
+    int32_t module_thread_id = 0;
+    uint32_t savedata_status = 0;
+    uint32_t msgdialog_status = 0;
+    std::string cwd;
+    if (!r.read_u32(input.buttons) || !r.read_u8(lx) || !r.read_u8(ly) ||
+        !r.read_u32(prev_buttons) || !r.read_u32(sampling_cycle) || !r.read_u32(sampling_mode) ||
+        !r.read_u32(display_mode) || !r.read_u32(vblank_count) || !r.read_u64(syscalls_handled) ||
+        !r.read_u32(cpu_freq_mhz) || !r.read_u32(bus_freq_mhz) || !r.read_bool(exit_requested) ||
+        !r.read_bool(module_return_pending) || !r.read_bool(module_started) ||
+        !r.read_u32(module_status) || !r.read_i32(module_thread_id) ||
+        !r.read_u32(savedata_status) || !r.read_u32(msgdialog_status) || !r.read_string(cwd)) {
+        return false;
+    }
+    input.lx = lx;
+    input.ly = ly;
+
+    // Everything decoded successfully into local staging containers: commit.
+    threads_ = std::move(threads);
+    current_thread_idx_ = current_thread_idx;
+    next_uid_ = next_uid;
+    mem_blocks_ = std::move(mem_blocks);
+    semas_ = std::move(semas);
+    evflags_ = std::move(evflags);
+    mutexes_ = std::move(mutexes);
+    fpls_ = std::move(fpls);
+    alarms_ = std::move(alarms);
+    vtimers_ = std::move(vtimers);
+    files_ = std::move(files);
+    next_fd_ = next_fd;
+    dirs_ = std::move(dirs);
+    input_ = input;
+    prev_buttons_ = prev_buttons;
+    sampling_cycle_ = sampling_cycle;
+    sampling_mode_ = sampling_mode;
+    display_mode_ = display_mode;
+    vblank_count_ = vblank_count;
+    syscalls_handled_ = syscalls_handled;
+    cpu_freq_mhz_ = cpu_freq_mhz;
+    bus_freq_mhz_ = bus_freq_mhz;
+    exit_requested_ = exit_requested;
+    module_return_pending_ = module_return_pending;
+    module_started_ = module_started;
+    module_status_ = module_status;
+    module_thread_id_ = module_thread_id;
+    savedata_status_ = savedata_status;
+    msgdialog_status_ = msgdialog_status;
+    cwd_ = std::move(cwd);
+    return true;
 }
 
 }  // namespace dragon::psp

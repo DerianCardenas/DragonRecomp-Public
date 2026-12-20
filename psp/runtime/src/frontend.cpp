@@ -23,6 +23,13 @@ void parse_runner_args(int argc, char** argv, RunnerOptions& opts) {
         const std::string arg = argv[i];
         if ((arg == "--rom" || arg == "-r") && i + 1 < argc) {
             opts.rom_path = argv[++i];
+        } else if (arg == "--save-state" && i + 1 < argc) {
+            opts.save_state_path = argv[++i];
+        } else if (arg == "--load-state" && i + 1 < argc) {
+            opts.load_state_path = argv[++i];
+        } else if ((arg == "--state-slot" || arg == "--slot" || arg == "--save-path") &&
+                   i + 1 < argc) {
+            ++i;
         } else if (arg == "--dump-ppm" && i + 1 < argc) {
             opts.dump_ppm_path = argv[++i];
         } else if (arg == "--headlessframes" && i + 1 < argc) {
@@ -92,8 +99,10 @@ int run_psp_app(const RunnerOptions& opts, const PspRecompFuncEntry* recomp_tabl
     const int win_w = static_cast<int>(PspGe::kScreenWidth) * opts.scale;
     const int win_h = static_cast<int>(PspGe::kScreenHeight) * opts.scale;
     const std::string title =
-        "DragonRecomp PSP — " +
-        (rt.image().title.empty() ? opts.rom_path.stem().string() : rt.image().title);
+        !opts.window_title.empty()
+            ? opts.window_title
+            : ("DragonRecomp PSP — " +
+               (rt.image().title.empty() ? opts.rom_path.stem().string() : rt.image().title));
 
     SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE;
     if (opts.fullscreen)

@@ -6,6 +6,7 @@
 #include <cstring>
 #include <fstream>
 #include <span>
+#include <system_error>
 
 #include "dragon/file_io.h"
 #include "dragon/sha1.h"
@@ -31,6 +32,51 @@ std::string to_upper_path(std::string s) {
     if (semi != std::string::npos)
         s.resize(semi);
     return s;
+}
+
+bool is_safe_cue_relative_bin(const std::filesystem::path& cue_path, std::string_view raw_bin,
+                              std::filesystem::path& out_bin) {
+    if (raw_bin.empty() || raw_bin.front() == '/' || raw_bin.front() == '\\') {
+        return false;
+    }
+    if (raw_bin.size() >= 2U && std::isalpha(static_cast<unsigned char>(raw_bin[0])) &&
+        raw_bin[1] == ':') {
+        return false;
+    }
+
+    std::string norm(raw_bin);
+    for (char& c : norm) {
+        if (c == '\\') {
+            c = '/';
+        }
+    }
+    const std::filesystem::path rel(norm);
+    if (rel.is_absolute() || rel.has_root_name() || rel.has_root_directory()) {
+        return false;
+    }
+    for (const auto& part : rel) {
+        if (part == "..") {
+            return false;
+        }
+    }
+
+    const std::filesystem::path base_dir =
+        cue_path.has_parent_path() ? cue_path.parent_path() : std::filesystem::current_path();
+    std::error_code ec1;
+    std::error_code ec2;
+    const auto canon_base = std::filesystem::weakly_canonical(base_dir, ec1);
+    const auto candidate = base_dir / rel;
+    const auto canon_cand = std::filesystem::weakly_canonical(candidate, ec2);
+    if (ec1 || ec2 || canon_base.empty() || canon_cand.empty()) {
+        return false;
+    }
+    const auto lex_rel = canon_cand.lexically_relative(canon_base);
+    if (lex_rel.empty() || lex_rel == "." || lex_rel.is_absolute() || *lex_rel.begin() == "..") {
+        return false;
+    }
+
+    out_bin = candidate;
+    return true;
 }
 
 bool parse_cue_first_bin(const std::filesystem::path& cue_path, std::filesystem::path& out_bin,
@@ -62,7 +108,13 @@ bool parse_cue_first_bin(const std::filesystem::path& cue_path, std::filesystem:
                 const auto sp = trimmed.find(' ', 5U);
                 bin_name = trimmed.substr(5U, sp - 5U);
             }
-            out_bin = cue_path.parent_path() / bin_name;
+            while (!bin_name.empty() && (bin_name.back() == '\r' || bin_name.back() == ' ' ||
+                                         bin_name.back() == '\t')) {
+                bin_name.pop_back();
+            }
+            if (!is_safe_cue_relative_bin(cue_path, bin_name, out_bin)) {
+                return false;
+            }
             found_file = true;
         } else if (found_file && up.find("TRACK 01") != std::string::npos) {
             if (up.find("MODE1/2048") != std::string::npos) {

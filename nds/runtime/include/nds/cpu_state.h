@@ -127,6 +127,15 @@ static inline uint32_t nds_ldrsh16(NdsCpuState* cpu, uint32_t addr) {
     return (uint32_t)(int32_t)(int16_t)nds_bus_read16(cpu, addr & ~1U);
 }
 
+static inline void nds_write_pc(NdsCpuState* cpu, uint32_t value, int allow_interwork) {
+    if (allow_interwork && cpu->is_arm9) {
+        cpu->thumb = (uint8_t)(value & 1U);
+        cpu->r[15] = cpu->thumb ? (value & ~1U) : (value & ~3U);
+    } else {
+        cpu->r[15] = value & ~3U;
+    }
+}
+
 static inline uint32_t nds_ldrsb8(NdsCpuState* cpu, uint32_t addr) {
     return (uint32_t)(int32_t)(int8_t)nds_bus_read8(cpu, addr);
 }
@@ -366,6 +375,59 @@ static inline uint32_t nds_sbc_flags(NdsCpuState* cpu, uint32_t a, uint32_t b, i
         cpu->v = (uint8_t)(((a ^ b) & (a ^ res)) >> 31);
     }
     return res;
+}
+
+/* Barrel-shifter helpers for the ARM32 data-processing encoding.
+ * carry_io is in/out: on entry it holds the current C flag;
+ * on exit it holds the shifter carry-out (only updated when imm5 or amt != 0). */
+static inline uint32_t nds_shift_imm(uint32_t val, uint8_t type, uint8_t imm5,
+                                     uint8_t* carry_io) {
+    switch (type) {
+        case 0U: /* LSL */
+            if (imm5 == 0U) return val;
+            *carry_io = (uint8_t)((val >> (32U - imm5)) & 1U);
+            return val << imm5;
+        case 1U: /* LSR */
+            if (imm5 == 0U) { *carry_io = (uint8_t)(val >> 31); return 0U; }
+            *carry_io = (uint8_t)((val >> (imm5 - 1U)) & 1U);
+            return val >> imm5;
+        case 2U: /* ASR */
+            if (imm5 == 0U) { *carry_io = (uint8_t)(val >> 31); return (uint32_t)(int32_t)val >> 31; }
+            *carry_io = (uint8_t)((val >> (imm5 - 1U)) & 1U);
+            return (uint32_t)((int32_t)val >> imm5);
+        default: /* ROR / RRX */
+            if (imm5 == 0U) { /* RRX */
+                uint8_t old_c = *carry_io;
+                *carry_io = (uint8_t)(val & 1U);
+                return (val >> 1U) | ((uint32_t)old_c << 31U);
+            }
+            *carry_io = (uint8_t)((val >> (imm5 - 1U)) & 1U);
+            return nds_ror32(val, imm5);
+    }
+}
+
+static inline uint32_t nds_shift_reg(uint32_t val, uint8_t type, uint8_t amt,
+                                     uint8_t* carry_io) {
+    if (amt == 0U) return val;
+    switch (type) {
+        case 0U: /* LSL */
+            if (amt >= 32U) { *carry_io = (amt == 32U) ? (uint8_t)(val & 1U) : 0U; return 0U; }
+            *carry_io = (uint8_t)((val >> (32U - amt)) & 1U);
+            return val << amt;
+        case 1U: /* LSR */
+            if (amt >= 32U) { *carry_io = (amt == 32U) ? (uint8_t)(val >> 31) : 0U; return 0U; }
+            *carry_io = (uint8_t)((val >> (amt - 1U)) & 1U);
+            return val >> amt;
+        case 2U: /* ASR */
+            if (amt >= 32U) { *carry_io = (uint8_t)(val >> 31); return (uint32_t)(int32_t)val >> 31; }
+            *carry_io = (uint8_t)((val >> (amt - 1U)) & 1U);
+            return (uint32_t)((int32_t)val >> amt);
+        default: /* ROR */
+            amt &= 31U;
+            if (amt == 0U) return val;
+            *carry_io = (uint8_t)((val >> (amt - 1U)) & 1U);
+            return nds_ror32(val, amt);
+    }
 }
 
 static inline void nds_set_nz(NdsCpuState* cpu, uint32_t res) {

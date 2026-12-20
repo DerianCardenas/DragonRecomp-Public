@@ -115,6 +115,12 @@ void Ps1Bus::on_vblank() noexcept {
     }
 }
 
+void Ps1Bus::step_cdrom(uint32_t cpu_cycles) noexcept {
+    cdrom_.step(cpu_cycles);
+    if (cdrom_.has_pending_irq())
+        request_irq(kPs1IrqCdrom);
+}
+
 void Ps1Bus::step_timers(uint32_t cpu_cycles) noexcept {
     for (int i = 0; i < 3; ++i) {
         auto& t = timers_[static_cast<size_t>(i)];
@@ -555,6 +561,83 @@ void Ps1Bus::write32(uint32_t addr, uint32_t val) noexcept {
         spu_.write16(p + 2U, static_cast<uint16_t>(val >> 16U));
         return;
     }
+}
+
+void Ps1Bus::save_state(dragon::StateWriter& w) const {
+    w.write_u32(i_stat_);
+    w.write_u32(i_mask_);
+
+    for (const auto& ch : dma_) {
+        w.write_u32(ch.madr);
+        w.write_u32(ch.bcr);
+        w.write_u32(ch.chcr);
+    }
+    w.write_u32(dpcr_);
+    w.write_u32(dicr_);
+
+    for (const auto& t : timers_) {
+        w.write_u32(t.counter);
+        w.write_pod(t.mode);
+        w.write_pod(t.target);
+        w.write_u32(t.div_accum);
+    }
+
+    w.write_u32(pad_buttons_);
+    w.write_pod(sio_ctrl_);
+    w.write_pod(sio_mode_);
+    w.write_pod(sio_baud_);
+    w.write_u8(sio_rx_byte_);
+    w.write_bool(sio_rx_ready_);
+    w.write_i32(sio_step_);
+    w.write_u8(sio_device_);
+}
+
+bool Ps1Bus::load_state(dragon::StateReader& r) {
+    uint32_t i_stat = 0, i_mask = 0;
+    if (!r.read_u32(i_stat) || !r.read_u32(i_mask))
+        return false;
+
+    std::array<DmaChannel, 7> dma{};
+    for (auto& ch : dma) {
+        if (!r.read_u32(ch.madr) || !r.read_u32(ch.bcr) || !r.read_u32(ch.chcr))
+            return false;
+    }
+    uint32_t dpcr = 0, dicr = 0;
+    if (!r.read_u32(dpcr) || !r.read_u32(dicr))
+        return false;
+
+    std::array<Timer, 3> timers{};
+    for (auto& t : timers) {
+        if (!r.read_u32(t.counter) || !r.read_pod(t.mode) || !r.read_pod(t.target) ||
+            !r.read_u32(t.div_accum))
+            return false;
+    }
+
+    uint32_t pad_buttons = 0;
+    uint16_t sio_ctrl = 0, sio_mode = 0, sio_baud = 0;
+    uint8_t sio_rx_byte = 0, sio_device = 0;
+    bool sio_rx_ready = false;
+    int32_t sio_step = 0;
+    if (!r.read_u32(pad_buttons) || !r.read_pod(sio_ctrl) || !r.read_pod(sio_mode) ||
+        !r.read_pod(sio_baud) || !r.read_u8(sio_rx_byte) || !r.read_bool(sio_rx_ready) ||
+        !r.read_i32(sio_step) || !r.read_u8(sio_device))
+        return false;
+
+    i_stat_ = i_stat;
+    i_mask_ = i_mask;
+    dma_ = dma;
+    dpcr_ = dpcr;
+    dicr_ = dicr;
+    timers_ = timers;
+    pad_buttons_ = pad_buttons;
+    sio_ctrl_ = sio_ctrl;
+    sio_mode_ = sio_mode;
+    sio_baud_ = sio_baud;
+    sio_rx_byte_ = sio_rx_byte;
+    sio_rx_ready_ = sio_rx_ready;
+    sio_step_ = sio_step;
+    sio_device_ = sio_device;
+    return true;
 }
 
 }  // namespace dragon::ps1

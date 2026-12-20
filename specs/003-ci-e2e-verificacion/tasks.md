@@ -1,8 +1,7 @@
 # Tareas: Spec 003 — CI y Verificación End-to-End
 
-> Estado: **EN PROGRESO** (implementación inicial 2026-11-15). Ver notas por
-> tarea; lo marcado `[x]` está construido y verificado localmente (build +
-> ctest, incluyendo una simulación de clon limpio sin `roms/`).
+> Estado: **EN PROGRESO** (implementación inicial 2026-11-15; re-verificada en auditoría `2026-12-14`, base `daeabce`). Ver notas por
+> tarea y el cierre de auditoría al final; lo marcado `[x]` está construido y verificado localmente.
 
 ## Tarea 1: Resolución de ROMs y "skip ≠ pass" (ADR-007)
 
@@ -178,3 +177,15 @@ copyright) sino que el ejecutable resuelva su propio ROM por SHA-1.
       (`exit=0`) — confirma la resolución por SHA-1, no por nombre.
 - [x] 11.5 Documentado en `README.md` (aviso superior + sección dedicada
       "📦 ROM original en paquetes exportados").
+
+---
+
+## Re-verificación en Auditoría `2026-12-14` (`daeabce`)
+
+La auditoría integral ([`docs/audits/2026-12-14-code-review.md`](../../docs/audits/2026-12-14-code-review.md)) verificó el estado real de Spec 003 tras la incorporación de las 10 consolas:
+
+- **CI hosted (Tarea 2):** `.github/workflows/ci.yml` corre en verde en 3 jobs (`linux-clang`, `linux-gcc`, `windows-mingw`) con `-DDRAGON_BUILD_STUDIO=OFF` (`59/59` CTests headless; `61/61` en local con Studio habilitado: `56 passed` + `5 skipped` con código `77`). Falta `ZLIB` en `windows-mingw` (CSO deshabilitado) y Studio no se valida en CI hosted.
+- **`report.toml` (Tarea 7.1):** actualmente emitido por **5/10** recompiladores (`nes`, `snes`, `gb`, `gba`, `md`). Falta en `sms`, `pce`, `nds`, `psp` y `ps1` → seguimiento en **Spec 008** (`common/report_writer`).
+- **`--verify` lock-step (Tarea 5):** sigue implementado solo en **2/10** runtimes (`nes`, `snes`). Falta en `gb`, `gba`, `sms`, `pce`, `md`, `nds`, `psp` y `ps1` → seguimiento en **Spec 008** (Fase C4).
+- **Configs TOML y Nivel 0 (Tareas 3 y 6):** siguen existiendo solo **4 configs** committeados (`nes/games/dk`, `nes/games/smb`, `snes/games/smb_snes`, `snes/games/smw`) y siguen pendientes los tests sintéticos Nivel 0 de GB/GBA → seguimiento en **Spec 008** (Fase C4).
+- **Portabilidad / `rom_locator` (Tarea 11):** `resolve_rom_path()` cubre solo 6 extensiones (NES/SNES/GB/GBC/GBA), rompiendo SMS/GG y PCE, mientras MD/NDS/PSP/PS1 lo omiten y `find_rom_by_sha1()` lee el archivo entero en RAM → corrección P0 en **Spec 006** (Fases A1 y A3).

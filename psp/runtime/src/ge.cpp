@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "psp/bus.h"
@@ -881,6 +883,10 @@ void PspGe::copy_gpu3d_to_vram(PspBus& bus) const {
 }
 
 void PspGe::execute_block_transfer(PspBus& bus, uint32_t arg) {
+    if (std::getenv("DRAGON_PSP_GE_TRACE")) {
+        std::fprintf(stderr, "BLT src=%08X dst=%08X srcw=%u dstw=%u size=%08X\n", xfer_src_,
+                     xfer_dst_, xfer_src_w_, xfer_dst_w_, xfer_size_);
+    }
     const uint32_t bpp = ((arg & 1U) != 0U) ? 4U : 2U;
     const uint32_t sx = xfer_src_pos_ & 0x3FFU;
     const uint32_t sy = (xfer_src_pos_ >> 10U) & 0x3FFU;
@@ -923,6 +929,244 @@ void PspGe::present_frame(const PspBus& bus, uint32_t* out_abgr480x272) const {
             dst[x] = abgr;
         }
     }
+}
+
+void PspGe::save_state(dragon::StateWriter& w) const {
+    w.write_u32(display_top_addr_);
+    w.write_u32(display_buf_width_);
+    w.write_u32(display_pixel_format_);
+
+    w.write_u32(base_addr_);
+    w.write_u32(offset_addr_);
+    w.write_u32(vaddr_);
+    w.write_u32(iaddr_);
+    w.write_u32(vtype_);
+    w.write_u32(fb_ptr_);
+    w.write_u32(fb_width_);
+    w.write_u32(fb_pixel_format_);
+    w.write_u32(zbuf_ptr_);
+    w.write_u32(zbuf_width_);
+
+    w.write_bool(clear_mode_);
+    w.write_u8(clear_flags_);
+    w.write_bool(cull_enable_);
+    w.write_u32(cull_dir_);
+    w.write_bool(texture_enable_);
+    w.write_bool(alpha_blend_enable_);
+    w.write_bool(alpha_test_enable_);
+    w.write_u8(alpha_test_ref_);
+    w.write_bool(depth_test_enable_);
+    w.write_u32(depth_func_);
+    w.write_bool(depth_write_disable_);
+    w.write_u32(blend_mode_);
+    w.write_u32(tex_func_);
+
+    w.write_blob(world_mtx_.data(), static_cast<uint32_t>(world_mtx_.size() * sizeof(float)));
+    w.write_blob(view_mtx_.data(), static_cast<uint32_t>(view_mtx_.size() * sizeof(float)));
+    w.write_blob(proj_mtx_.data(), static_cast<uint32_t>(proj_mtx_.size() * sizeof(float)));
+    w.write_u32(world_idx_);
+    w.write_u32(view_idx_);
+    w.write_u32(proj_idx_);
+
+    w.write_f32(vp_xscale_);
+    w.write_f32(vp_yscale_);
+    w.write_f32(vp_zscale_);
+    w.write_f32(vp_xcenter_);
+    w.write_f32(vp_ycenter_);
+    w.write_f32(vp_zcenter_);
+    w.write_f32(offset_x_);
+    w.write_f32(offset_y_);
+    w.write_f32(tex_scale_u_);
+    w.write_f32(tex_scale_v_);
+    w.write_f32(tex_offset_u_);
+    w.write_f32(tex_offset_v_);
+
+    w.write_u32(tex_addr_);
+    w.write_u32(tex_buf_width_);
+    w.write_u32(tex_width_);
+    w.write_u32(tex_height_);
+    w.write_u32(tex_format_);
+    w.write_bool(tex_swizzled_);
+    w.write_bool(tex_clamp_u_);
+    w.write_bool(tex_clamp_v_);
+    w.write_u32(clut_addr_);
+    w.write_u32(clut_format_);
+    w.write_blob(clut_rgba_.data(), static_cast<uint32_t>(clut_rgba_.size() * sizeof(uint32_t)));
+
+    w.write_u32(xfer_src_);
+    w.write_u32(xfer_src_w_);
+    w.write_u32(xfer_dst_);
+    w.write_u32(xfer_dst_w_);
+    w.write_u32(xfer_src_pos_);
+    w.write_u32(xfer_dst_pos_);
+    w.write_u32(xfer_size_);
+
+    w.write_u32(static_cast<uint32_t>(lists_.size()));
+    for (const auto& list : lists_) {
+        w.write_bool(list.active);
+        w.write_bool(list.finished);
+        w.write_u32(list.pc);
+        w.write_u32(list.stall_addr);
+        w.write_blob(list.call_stack.data(),
+                      static_cast<uint32_t>(list.call_stack.size() * sizeof(uint32_t)));
+        w.write_u8(list.call_depth);
+    }
+    w.write_i32(next_list_id_);
+    w.write_u32(commands_executed_);
+    w.write_u32(triangles_submitted_);
+    w.write_bool(has_ge_drawn_);
+}
+
+bool PspGe::load_state(dragon::StateReader& r) {
+    uint32_t display_top_addr = 0, display_buf_width = 0, display_pixel_format = 0;
+    if (!r.read_u32(display_top_addr) || !r.read_u32(display_buf_width) ||
+        !r.read_u32(display_pixel_format))
+        return false;
+
+    uint32_t base_addr = 0, offset_addr = 0, vaddr = 0, iaddr = 0, vtype = 0, fb_ptr = 0,
+             fb_width = 0, fb_pixel_format = 0, zbuf_ptr = 0, zbuf_width = 0;
+    if (!r.read_u32(base_addr) || !r.read_u32(offset_addr) || !r.read_u32(vaddr) ||
+        !r.read_u32(iaddr) || !r.read_u32(vtype) || !r.read_u32(fb_ptr) || !r.read_u32(fb_width) ||
+        !r.read_u32(fb_pixel_format) || !r.read_u32(zbuf_ptr) || !r.read_u32(zbuf_width))
+        return false;
+
+    bool clear_mode = false, cull_enable = false, texture_enable = false,
+         alpha_blend_enable = false, alpha_test_enable = false, depth_test_enable = false,
+         depth_write_disable = false;
+    uint8_t clear_flags = 0, alpha_test_ref = 0;
+    uint32_t cull_dir = 0, depth_func = 0, blend_mode = 0, tex_func = 0;
+    if (!r.read_bool(clear_mode) || !r.read_u8(clear_flags) || !r.read_bool(cull_enable) ||
+        !r.read_u32(cull_dir) || !r.read_bool(texture_enable) ||
+        !r.read_bool(alpha_blend_enable) || !r.read_bool(alpha_test_enable) ||
+        !r.read_u8(alpha_test_ref) || !r.read_bool(depth_test_enable) || !r.read_u32(depth_func) ||
+        !r.read_bool(depth_write_disable) || !r.read_u32(blend_mode) || !r.read_u32(tex_func))
+        return false;
+
+    std::vector<uint8_t> world_blob, view_blob, proj_blob, clut_blob;
+    if (!r.read_blob(world_blob) || world_blob.size() != sizeof(float) * 16 ||
+        !r.read_blob(view_blob) || view_blob.size() != sizeof(float) * 16 ||
+        !r.read_blob(proj_blob) || proj_blob.size() != sizeof(float) * 16)
+        return false;
+    uint32_t world_idx = 0, view_idx = 0, proj_idx = 0;
+    if (!r.read_u32(world_idx) || !r.read_u32(view_idx) || !r.read_u32(proj_idx))
+        return false;
+
+    float vp_xscale = 0, vp_yscale = 0, vp_zscale = 0, vp_xcenter = 0, vp_ycenter = 0,
+          vp_zcenter = 0, offset_x = 0, offset_y = 0, tex_scale_u = 0, tex_scale_v = 0,
+          tex_offset_u = 0, tex_offset_v = 0;
+    if (!r.read_f32(vp_xscale) || !r.read_f32(vp_yscale) || !r.read_f32(vp_zscale) ||
+        !r.read_f32(vp_xcenter) || !r.read_f32(vp_ycenter) || !r.read_f32(vp_zcenter) ||
+        !r.read_f32(offset_x) || !r.read_f32(offset_y) || !r.read_f32(tex_scale_u) ||
+        !r.read_f32(tex_scale_v) || !r.read_f32(tex_offset_u) || !r.read_f32(tex_offset_v))
+        return false;
+
+    uint32_t tex_addr = 0, tex_buf_width = 0, tex_width = 0, tex_height = 0, tex_format = 0,
+             clut_addr = 0, clut_format = 0;
+    bool tex_swizzled = false, tex_clamp_u = false, tex_clamp_v = false;
+    if (!r.read_u32(tex_addr) || !r.read_u32(tex_buf_width) || !r.read_u32(tex_width) ||
+        !r.read_u32(tex_height) || !r.read_u32(tex_format) || !r.read_bool(tex_swizzled) ||
+        !r.read_bool(tex_clamp_u) || !r.read_bool(tex_clamp_v) || !r.read_u32(clut_addr) ||
+        !r.read_u32(clut_format) || !r.read_blob(clut_blob) || clut_blob.size() != sizeof(uint32_t) * 256)
+        return false;
+
+    uint32_t xfer_src = 0, xfer_src_w = 0, xfer_dst = 0, xfer_dst_w = 0, xfer_src_pos = 0,
+             xfer_dst_pos = 0, xfer_size = 0;
+    if (!r.read_u32(xfer_src) || !r.read_u32(xfer_src_w) || !r.read_u32(xfer_dst) ||
+        !r.read_u32(xfer_dst_w) || !r.read_u32(xfer_src_pos) || !r.read_u32(xfer_dst_pos) ||
+        !r.read_u32(xfer_size))
+        return false;
+
+    uint32_t list_count = 0;
+    if (!r.read_u32(list_count) || list_count != 16U)
+        return false;
+    std::array<GeListState, 16> lists{};
+    for (auto& list : lists) {
+        std::vector<uint8_t> stack_blob;
+        if (!r.read_bool(list.active) || !r.read_bool(list.finished) || !r.read_u32(list.pc) ||
+            !r.read_u32(list.stall_addr) || !r.read_blob(stack_blob) ||
+            stack_blob.size() != sizeof(uint32_t) * 8)
+            return false;
+        std::memcpy(list.call_stack.data(), stack_blob.data(), stack_blob.size());
+        if (!r.read_u8(list.call_depth))
+            return false;
+    }
+
+    int32_t next_list_id = 1;
+    uint32_t commands_executed = 0, triangles_submitted = 0;
+    bool has_ge_drawn = false;
+    if (!r.read_i32(next_list_id) || !r.read_u32(commands_executed) ||
+        !r.read_u32(triangles_submitted) || !r.read_bool(has_ge_drawn))
+        return false;
+
+    // Everything decoded successfully: commit to live state.
+    display_top_addr_ = display_top_addr;
+    display_buf_width_ = display_buf_width;
+    display_pixel_format_ = display_pixel_format;
+    base_addr_ = base_addr;
+    offset_addr_ = offset_addr;
+    vaddr_ = vaddr;
+    iaddr_ = iaddr;
+    vtype_ = vtype;
+    fb_ptr_ = fb_ptr;
+    fb_width_ = fb_width;
+    fb_pixel_format_ = fb_pixel_format;
+    zbuf_ptr_ = zbuf_ptr;
+    zbuf_width_ = zbuf_width;
+    clear_mode_ = clear_mode;
+    clear_flags_ = clear_flags;
+    cull_enable_ = cull_enable;
+    cull_dir_ = cull_dir;
+    texture_enable_ = texture_enable;
+    alpha_blend_enable_ = alpha_blend_enable;
+    alpha_test_enable_ = alpha_test_enable;
+    alpha_test_ref_ = alpha_test_ref;
+    depth_test_enable_ = depth_test_enable;
+    depth_func_ = depth_func;
+    depth_write_disable_ = depth_write_disable;
+    blend_mode_ = blend_mode;
+    tex_func_ = tex_func;
+    std::memcpy(world_mtx_.data(), world_blob.data(), world_blob.size());
+    std::memcpy(view_mtx_.data(), view_blob.data(), view_blob.size());
+    std::memcpy(proj_mtx_.data(), proj_blob.data(), proj_blob.size());
+    world_idx_ = world_idx;
+    view_idx_ = view_idx;
+    proj_idx_ = proj_idx;
+    vp_xscale_ = vp_xscale;
+    vp_yscale_ = vp_yscale;
+    vp_zscale_ = vp_zscale;
+    vp_xcenter_ = vp_xcenter;
+    vp_ycenter_ = vp_ycenter;
+    vp_zcenter_ = vp_zcenter;
+    offset_x_ = offset_x;
+    offset_y_ = offset_y;
+    tex_scale_u_ = tex_scale_u;
+    tex_scale_v_ = tex_scale_v;
+    tex_offset_u_ = tex_offset_u;
+    tex_offset_v_ = tex_offset_v;
+    tex_addr_ = tex_addr;
+    tex_buf_width_ = tex_buf_width;
+    tex_width_ = tex_width;
+    tex_height_ = tex_height;
+    tex_format_ = tex_format;
+    tex_swizzled_ = tex_swizzled;
+    tex_clamp_u_ = tex_clamp_u;
+    tex_clamp_v_ = tex_clamp_v;
+    clut_addr_ = clut_addr;
+    clut_format_ = clut_format;
+    std::memcpy(clut_rgba_.data(), clut_blob.data(), clut_blob.size());
+    xfer_src_ = xfer_src;
+    xfer_src_w_ = xfer_src_w;
+    xfer_dst_ = xfer_dst;
+    xfer_dst_w_ = xfer_dst_w;
+    xfer_src_pos_ = xfer_src_pos;
+    xfer_dst_pos_ = xfer_dst_pos;
+    xfer_size_ = xfer_size;
+    lists_ = lists;
+    next_list_id_ = next_list_id;
+    commands_executed_ = commands_executed;
+    triangles_submitted_ = triangles_submitted;
+    has_ge_drawn_ = has_ge_drawn;
+    return true;
 }
 
 }  // namespace dragon::psp

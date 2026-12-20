@@ -30,6 +30,7 @@
 #include <set>
 #include "dragon/config.h"
 #include "dragon/file_io.h"
+#include "dragon/process.h"
 
 namespace dragon::studio {
 
@@ -228,6 +229,10 @@ std::filesystem::path find_build_root() {
 }
 
 std::filesystem::path get_user_knowledge_dir() {
+    if (const char* override_dir = std::getenv("DRAGON_USER_KNOWLEDGE_DIR");
+        override_dir && override_dir[0] != '\0') {
+        return std::filesystem::path(override_dir);
+    }
 #if defined(_WIN32)
     const char* appdata = std::getenv("APPDATA");
     if (appdata && appdata[0] != '\0') {
@@ -332,30 +337,10 @@ std::string to_toml_string(const std::string& s) {
     return out;
 }
 
-// Result of running a child process (no shell involved).
-struct ProcResult {
-    bool spawned = false;  // the process was started (fork+exec succeeded to the point of exec)
-    int exit_code = -1;    // process exit status, or -1 if it did not exit normally
-    std::string output;    // combined stdout+stderr
-};
-
 // Escape a string so it is a valid C string literal body, surrounded by quotes.
-// Used to pass -D<macro>="value" safely as a single argv element (no shell).
+// Passed as a single argv element to dragon::run_process (no shell; Windows quoting
+// in dragon::quote_windows_arg preserves embedded quotes verbatim for the compiler CRT).
 std::string c_str_literal(const std::string& s) {
-#if defined(_WIN32)
-    std::string out = "\\\"";
-    for (char c : s) {
-        if (c == '\\') {
-            out += "\\\\";
-        } else if (c == '"') {
-            out += "\\\"";
-        } else {
-            out.push_back(c);
-        }
-    }
-    out += "\\\"";
-    return out;
-#else
     std::string out = "\"";
     for (char c : s) {
         if (c == '\\' || c == '"') {
@@ -365,147 +350,34 @@ std::string c_str_literal(const std::string& s) {
     }
     out.push_back('"');
     return out;
-#endif
 }
 
-// Run a child process with an explicit argument vector — NO shell, so ROM paths
-// and titles can never be interpreted as shell metacharacters (fixes the former
-// popen injection/quoting bugs). All allocation happens before fork(); the child
-// only performs async-signal-safe calls before execvp (fixes the former
-// fork()+execv() non-async-signal-safe path). On spawn failure, *err_detail is
-// always populated.
+using ProcResult = dragon::ProcessResult;
+
+ProcResult run_process(const std::vector<std::string>& argv, std::string* err_detail) {
+    return dragon::run_process(argv, err_detail);
+}
+
 #if defined(_WIN32)
-ProcResult run_process(const std::vector<std::string>& argv, std::string* err_detail) {
-    ProcResult res;
-    if (argv.empty()) {
-        if (err_detail) {
-            *err_detail = "run_process: argv vacio";
-        }
-        return res;
+std::wstring utf8_to_wide_win(std::string_view s) {
+    if (s.empty()) {
+        return {};
     }
-
-    std::string cmdline;
-    for (size_t i = 0; i < argv.size(); ++i) {
-        if (i > 0)
-            cmdline += " ";
-        const std::string& arg = argv[i];
-        if (arg.find(' ') != std::string::npos || arg.find('\t') != std::string::npos ||
-            arg.empty()) {
-            cmdline += "\"" + arg + "\"";
-        } else {
-            cmdline += arg;
-        }
+    int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(),
+                                  static_cast<int>(s.size()), nullptr, 0);
+    UINT cp = CP_UTF8;
+    DWORD flags = MB_ERR_INVALID_CHARS;
+    if (len <= 0) {
+        cp = CP_ACP;
+        flags = 0;
+        len = MultiByteToWideChar(cp, flags, s.data(), static_cast<int>(s.size()), nullptr, 0);
     }
-
-    SECURITY_ATTRIBUTES sa{};
-    sa.nLength = sizeof(sa);
-    sa.bInheritHandle = TRUE;
-
-    HANDLE h_read = NULL;
-    HANDLE h_write = NULL;
-    if (!CreatePipe(&h_read, &h_write, &sa, 0)) {
-        if (err_detail)
-            *err_detail = "CreatePipe falló";
-        return res;
+    if (len <= 0) {
+        return {};
     }
-    SetHandleInformation(h_read, HANDLE_FLAG_INHERIT, 0);
-
-    STARTUPINFOA si{};
-    si.cb = sizeof(si);
-    si.hStdOutput = h_write;
-    si.hStdError = h_write;
-    si.dwFlags |= STARTF_USESTDHANDLES;
-
-    PROCESS_INFORMATION pi{};
-    std::vector<char> cmd_buf(cmdline.begin(), cmdline.end());
-    cmd_buf.push_back('\0');
-
-    if (!CreateProcessA(NULL, cmd_buf.data(), NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
-        if (err_detail)
-            *err_detail = "CreateProcess fallo: error " + std::to_string(GetLastError());
-        CloseHandle(h_read);
-        CloseHandle(h_write);
-        return res;
-    }
-
-    CloseHandle(h_write);
-
-    char buf[512];
-    DWORD bytes_read = 0;
-    while (ReadFile(h_read, buf, sizeof(buf), &bytes_read, NULL) && bytes_read > 0) {
-        res.output.append(buf, bytes_read);
-    }
-    CloseHandle(h_read);
-
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    DWORD exit_code = 0;
-    GetExitCodeProcess(pi.hProcess, &exit_code);
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
-
-    res.spawned = true;
-    res.exit_code = static_cast<int>(exit_code);
-    return res;
-}
-#else
-ProcResult run_process(const std::vector<std::string>& argv, std::string* err_detail) {
-    ProcResult res;
-    if (argv.empty()) {
-        if (err_detail) {
-            *err_detail = "run_process: argv vacío";
-        }
-        return res;
-    }
-
-    int pipe_fd[2];
-    if (pipe(pipe_fd) != 0) {
-        if (err_detail) {
-            *err_detail = std::string("pipe() falló: ") + std::strerror(errno);
-        }
-        return res;
-    }
-
-    // Build the raw argv array before forking so the child allocates nothing.
-    std::vector<char*> cargv;
-    cargv.reserve(argv.size() + 1U);
-    for (const auto& s : argv) {
-        cargv.push_back(const_cast<char*>(s.c_str()));
-    }
-    cargv.push_back(nullptr);
-
-    const pid_t pid = fork();
-    if (pid < 0) {
-        if (err_detail) {
-            *err_detail = std::string("fork() falló: ") + std::strerror(errno);
-        }
-        close(pipe_fd[0]);
-        close(pipe_fd[1]);
-        return res;
-    }
-
-    if (pid == 0) {
-        // Child: only async-signal-safe calls until exec.
-        dup2(pipe_fd[1], STDOUT_FILENO);
-        dup2(pipe_fd[1], STDERR_FILENO);
-        close(pipe_fd[0]);
-        close(pipe_fd[1]);
-        execvp(cargv[0], cargv.data());
-        _exit(127);
-    }
-
-    close(pipe_fd[1]);
-    char buf[512];
-    ssize_t n;
-    while ((n = read(pipe_fd[0], buf, sizeof(buf))) > 0) {
-        res.output.append(buf, static_cast<size_t>(n));
-    }
-    close(pipe_fd[0]);
-
-    int status = 0;
-    waitpid(pid, &status, 0);
-    res.spawned = true;
-    res.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-    return res;
+    std::wstring out(static_cast<size_t>(len), L'\0');
+    MultiByteToWideChar(cp, flags, s.data(), static_cast<int>(s.size()), out.data(), len);
+    return out;
 }
 #endif
 
@@ -719,13 +591,13 @@ std::vector<CompileLogEntry> Pipeline::compile_log() const {
 
 void Pipeline::append_log(LogLevel level, const std::string& msg) {
     const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(mutex_);
     const int total_s = std::max(
         0,
         static_cast<int>(
             std::chrono::duration_cast<std::chrono::seconds>(now - pipeline_start_time_).count()));
     char tbuf[16];
     std::snprintf(tbuf, sizeof(tbuf), "%02d:%02d", total_s / 60, total_s % 60);
-    std::lock_guard<std::mutex> lock(mutex_);
     compile_log_.push_back(CompileLogEntry{tbuf, level, msg});
 }
 
@@ -759,9 +631,19 @@ std::filesystem::path Pipeline::config_file_path() const {
     return toml_path_;
 }
 
-const RecompStats& Pipeline::stats() const {
+RecompStats Pipeline::stats() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return stats_;
+}
+
+void Pipeline::set_active_rom_for_testing(const RomInfo& rom,
+                                          const std::filesystem::path& workspace_dir) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    active_rom_ = rom;
+    workspace_dir_ = workspace_dir;
+    toml_path_ = workspace_dir.empty() ? std::filesystem::path{} : (workspace_dir / "game.toml");
+    captured_fallbacks_.clear();
+    unapplied_fallbacks_.clear();
 }
 
 bool Pipeline::is_game_running() const {
@@ -800,6 +682,8 @@ bool Pipeline::start_pipeline(const RomInfo& rom) {
         if (is_new_rom) {
             captured_fallbacks_.clear();
             unapplied_fallbacks_.clear();
+            workspace_dir_.clear();
+            toml_path_.clear();
         }
         step_desc_ = "Inicializando entorno de trabajo y analizando ROM...";
         error_msg_.clear();
@@ -1276,8 +1160,12 @@ bool Pipeline::compile_c_to_binary(const RomInfo& rom, const std::filesystem::pa
     };
     if (rom.platform == RomPlatform::Genesis) {
         cpp_argv.push_back("-I" + (repo_root / "sms" / "runtime" / "include").string());
-    } else if (rom.platform == RomPlatform::NintendoDS) {
+    }
+    if (rom.platform == RomPlatform::NintendoDS || rom.platform == RomPlatform::PSP) {
         cpp_argv.push_back("-I" + (repo_root / "common" / "gpu3d" / "include").string());
+    }
+    if (rom.platform == RomPlatform::PSP || rom.platform == RomPlatform::PS1) {
+        cpp_argv.push_back("-I" + (repo_root / "common" / "mips" / "include").string());
     }
 
     std::string spawn_err;
@@ -1460,7 +1348,26 @@ bool Pipeline::compile_windows_binary(const RomInfo& rom, const std::filesystem:
     }
     const auto main_cpp = repo_root / runtime_dir / "runtime" / "src" / main_cpp_name;
     const auto runtime_inc = repo_root / runtime_dir / "runtime" / "include";
+    const auto runtime_src_dir = repo_root / runtime_dir / "runtime" / "src";
     const auto common_inc = repo_root / "common" / "include";
+    const auto toml_inc = repo_root / "third_party" / "tomlplusplus";
+    const auto gpu3d_inc = repo_root / "common" / "gpu3d" / "include";
+    const auto mips_inc = repo_root / "common" / "mips" / "include";
+    const auto sms_inc = repo_root / "sms" / "runtime" / "include";
+
+    const auto add_platform_includes = [&](std::vector<std::string>& args) {
+        args.push_back("-I" + common_inc.string());
+        args.push_back("-I" + runtime_inc.string());
+        if (rom.platform == RomPlatform::Genesis) {
+            args.push_back("-I" + sms_inc.string());
+        }
+        if (rom.platform == RomPlatform::NintendoDS || rom.platform == RomPlatform::PSP) {
+            args.push_back("-I" + gpu3d_inc.string());
+        }
+        if (rom.platform == RomPlatform::PSP || rom.platform == RomPlatform::PS1) {
+            args.push_back("-I" + mips_inc.string());
+        }
+    };
 
     std::vector<std::filesystem::path> obj_files;
     for (const auto& entry : std::filesystem::directory_iterator(gen_dir)) {
@@ -1468,7 +1375,7 @@ bool Pipeline::compile_windows_binary(const RomInfo& rom, const std::filesystem:
             auto obj_path = entry.path();
             obj_path.replace_extension(".obj");
 
-            const std::vector<std::string> cc_argv = {
+            std::vector<std::string> cc_argv = {
                 "x86_64-w64-mingw32-gcc",
                 "-O2",
                 "-std=c99",
@@ -1477,9 +1384,8 @@ bool Pipeline::compile_windows_binary(const RomInfo& rom, const std::filesystem:
                 "-o",
                 obj_path.string(),
                 "-I" + gen_dir.string(),
-                "-I" + common_inc.string(),
-                "-I" + runtime_inc.string(),
             };
+            add_platform_includes(cc_argv);
 
             std::string spawn_err;
             const ProcResult r = run_process(cc_argv, &spawn_err);
@@ -1490,50 +1396,115 @@ bool Pipeline::compile_windows_binary(const RomInfo& rom, const std::filesystem:
         }
     }
 
-    const auto main_obj = gen_dir / "game_main.obj";
-    const std::vector<std::string> cpp_argv = {
-        "x86_64-w64-mingw32-g++",
-        "-O2",
-        "-std=c++20",
-        "-c",
-        main_cpp.string(),
-        "-o",
-        main_obj.string(),
-        "-I" + gen_dir.string(),
-        "-I" + common_inc.string(),
-        "-I" + runtime_inc.string(),
-        "-DDRAGON_GAME_TITLE=" + c_str_literal(rom.clean_name),
-        "-DDRAGON_DEFAULT_ROM_PATH=" + c_str_literal(rom.file_path.generic_string()),
-        "-DDRAGON_DEFAULT_ROM_SHA1=" + c_str_literal(rom.sha1),
+    const auto win_obj_dir = gen_dir / "win_runtime_objs";
+    std::error_code ec_dir;
+    std::filesystem::create_directories(win_obj_dir, ec_dir);
+
+    auto compile_cxx_unit = [&](const std::filesystem::path& src_path,
+                                const std::string& obj_prefix,
+                                const std::vector<std::string>& extra_flags,
+                                std::filesystem::path& out_obj) -> bool {
+        out_obj = win_obj_dir / (obj_prefix + "_" + src_path.stem().string() + ".obj");
+        std::vector<std::string> argv = {
+            "x86_64-w64-mingw32-g++", "-O2", "-std=c++20", "-c",
+            src_path.string(),        "-o",  out_obj.string(),
+        };
+        add_platform_includes(argv);
+        for (const auto& f : extra_flags) {
+            argv.push_back(f);
+        }
+        std::string err;
+        const ProcResult r = run_process(argv, &err);
+        return r.spawned && r.exit_code == 0;
     };
 
-    std::string spawn_err;
-    const ProcResult r_cpp = run_process(cpp_argv, &spawn_err);
-    if (!r_cpp.spawned || r_cpp.exit_code != 0) {
+    std::filesystem::path main_obj;
+    if (!compile_cxx_unit(
+            main_cpp, "main",
+            {
+                "-I" + gen_dir.string(),
+                "-DDRAGON_HAVE_SDL3=1",
+                "-DDRAGON_GAME_TITLE=" + c_str_literal(rom.clean_name),
+                "-DDRAGON_DEFAULT_ROM_PATH=" + c_str_literal(rom.file_path.generic_string()),
+                "-DDRAGON_DEFAULT_ROM_SHA1=" + c_str_literal(rom.sha1),
+            },
+            main_obj)) {
         return false;
     }
 
-    // game_main.cpp resolves the ROM via dragon::resolve_rom_path (see
-    // */runtime/src/*_recomp_game_main.cpp) instead of trusting the baked-in
-    // DRAGON_DEFAULT_ROM_PATH -- cross-compile its dependencies (sha1, file
-    // I/O, the SHA-1 ROM search) directly, since this path does not link the
-    // prebuilt native libdragon_common.a (that one is built for the host
-    // triple, not mingw).
+    std::vector<std::filesystem::path> runtime_objs;
+
+    // 1. Cross-compile dragon_common sources
     const std::filesystem::path common_src = repo_root / "common" / "src";
-    std::vector<std::filesystem::path> common_objs;
-    for (const char* src_name : {"rom_locator.cpp", "sha1.cpp", "file_io.cpp"}) {
-        const auto src_path = common_src / src_name;
-        auto obj_path = gen_dir / src_name;
-        obj_path.replace_extension(".obj");
-        const std::vector<std::string> common_argv = {
-            "x86_64-w64-mingw32-g++", "-O2", "-std=c++20",      "-c",
-            src_path.string(),        "-o",  obj_path.string(), "-I" + common_inc.string(),
-        };
-        const ProcResult r_common = run_process(common_argv, &spawn_err);
-        if (!r_common.spawned || r_common.exit_code != 0) {
-            return false;
+    if (std::filesystem::exists(common_src)) {
+        for (const auto& entry : std::filesystem::directory_iterator(common_src)) {
+            if (entry.is_regular_file() && entry.path().extension() == ".cpp") {
+                std::filesystem::path obj;
+                if (!compile_cxx_unit(entry.path(), "common", {"-I" + toml_inc.string()}, obj)) {
+                    return false;
+                }
+                runtime_objs.push_back(obj);
+            }
         }
-        common_objs.push_back(obj_path);
+    }
+
+    // 2. Cross-compile platform runtime sources (excluding standalone runner/game entry mains)
+    if (std::filesystem::exists(runtime_src_dir)) {
+        for (const auto& entry : std::filesystem::directory_iterator(runtime_src_dir)) {
+            if (entry.is_regular_file() && entry.path().extension() == ".cpp") {
+                const std::string fname = entry.path().filename().string();
+                if (fname.ends_with("_runner_main.cpp") ||
+                    fname.ends_with("_recomp_game_main.cpp")) {
+                    continue;
+                }
+                std::filesystem::path obj;
+                if (!compile_cxx_unit(entry.path(), "rt", {"-DDRAGON_HAVE_SDL3=1"}, obj)) {
+                    return false;
+                }
+                runtime_objs.push_back(obj);
+            }
+        }
+    }
+
+    // 3. Cross-compile shared subsystem sources (SMS PSG for Genesis, gpu3d for NDS/PSP, mips for
+    //    PSP/PS1)
+    if (rom.platform == RomPlatform::Genesis) {
+        const auto sms_psg = repo_root / "sms" / "runtime" / "src" / "psg.cpp";
+        if (std::filesystem::exists(sms_psg)) {
+            std::filesystem::path obj;
+            if (!compile_cxx_unit(sms_psg, "sms", {}, obj)) {
+                return false;
+            }
+            runtime_objs.push_back(obj);
+        }
+    }
+    if (rom.platform == RomPlatform::NintendoDS || rom.platform == RomPlatform::PSP) {
+        const auto gpu3d_src = repo_root / "common" / "gpu3d" / "src";
+        if (std::filesystem::exists(gpu3d_src)) {
+            for (const auto& entry : std::filesystem::directory_iterator(gpu3d_src)) {
+                if (entry.is_regular_file() && entry.path().extension() == ".cpp") {
+                    std::filesystem::path obj;
+                    if (!compile_cxx_unit(entry.path(), "gpu3d", {}, obj)) {
+                        return false;
+                    }
+                    runtime_objs.push_back(obj);
+                }
+            }
+        }
+    }
+    if (rom.platform == RomPlatform::PSP || rom.platform == RomPlatform::PS1) {
+        const auto mips_src = repo_root / "common" / "mips" / "src";
+        if (std::filesystem::exists(mips_src)) {
+            for (const auto& entry : std::filesystem::directory_iterator(mips_src)) {
+                if (entry.is_regular_file() && entry.path().extension() == ".cpp") {
+                    std::filesystem::path obj;
+                    if (!compile_cxx_unit(entry.path(), "mips", {}, obj)) {
+                        return false;
+                    }
+                    runtime_objs.push_back(obj);
+                }
+            }
+        }
     }
 
     std::vector<std::string> link_argv = {"x86_64-w64-mingw32-g++", "-O2", "-mwindows"};
@@ -1541,13 +1512,15 @@ bool Pipeline::compile_windows_binary(const RomInfo& rom, const std::filesystem:
         link_argv.push_back(obj.string());
     }
     link_argv.push_back(main_obj.string());
-    for (const auto& obj : common_objs) {
+    for (const auto& obj : runtime_objs) {
         link_argv.push_back(obj.string());
     }
     link_argv.push_back("-lSDL3");
+    link_argv.push_back("-lshell32");
     link_argv.push_back("-o");
     link_argv.push_back(out_bin.string());
 
+    std::string spawn_err;
     const ProcResult r_link = run_process(link_argv, &spawn_err);
     return (r_link.spawned && r_link.exit_code == 0 && std::filesystem::exists(out_bin));
 #endif
@@ -1591,7 +1564,13 @@ void Pipeline::run_worker(RomInfo rom) {
     }
 
     // 1. Prepare cache directory
-    const auto cache_base = find_repo_root() / "build" / "studio_cache" / rom.sha1;
+    std::filesystem::path custom_ws;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        custom_ws = workspace_dir_;
+    }
+    const auto cache_base =
+        !custom_ws.empty() ? custom_ws : (find_repo_root() / "build" / "studio_cache" / rom.sha1);
     try {
         std::filesystem::create_directories(cache_base);
     } catch (const std::exception& e) {
@@ -1601,8 +1580,12 @@ void Pipeline::run_worker(RomInfo rom) {
         return;
     }
 
-    workspace_dir_ = cache_base;
-    toml_path_ = cache_base / "game.toml";
+    const auto toml_path = cache_base / "game.toml";
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        workspace_dir_ = cache_base;
+        toml_path_ = toml_path;
+    }
     const auto gen_dir = cache_base / "generated";
 #if defined(_WIN32)
     const auto out_bin = cache_base / "game_binary.exe";
@@ -1610,17 +1593,17 @@ void Pipeline::run_worker(RomInfo rom) {
     const auto out_bin = cache_base / "game_binary";
 #endif
 
-    bool need_gen = !std::filesystem::exists(toml_path_);
+    bool need_gen = !std::filesystem::exists(toml_path);
     if (!need_gen) {
         try {
-            dragon::load_game_config(toml_path_);
+            dragon::load_game_config(toml_path);
         } catch (...) {
             need_gen = true;
         }
     }
 
     if (need_gen) {
-        if (!generate_initial_toml(rom, toml_path_)) {
+        if (!generate_initial_toml(rom, toml_path)) {
             stage_ = PipelineStage::Failed;
             std::lock_guard<std::mutex> lock(mutex_);
             error_msg_ = "Error al generar configuracion inicial TOML";
@@ -1667,7 +1650,7 @@ void Pipeline::run_worker(RomInfo rom) {
     const auto tool_path = find_tool(tool_name);
 
     std::vector<std::string> recomp_argv = {
-        tool_path.string(), toml_path_.string(), "--rom", rom.file_path.string(), "--out",
+        tool_path.string(), toml_path.string(), "--rom", rom.file_path.string(), "--out",
         gen_dir.string(),
     };
     if (rom.platform != RomPlatform::GameBoyAdvance && rom.platform != RomPlatform::NintendoDS &&
@@ -1774,7 +1757,16 @@ void Pipeline::run_worker(RomInfo rom) {
                funcs_found == 0 ? "Modo interprete activo" : "Codigo 100% optimizado");
 
     if (relaunch_after_compile_.exchange(false)) {
-        launch_game(last_fullscreen_, last_crt_, last_autosave_);
+        bool fs = false;
+        bool crt = false;
+        bool autosave = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            fs = last_fullscreen_;
+            crt = last_crt_;
+            autosave = last_autosave_;
+        }
+        launch_game(fs, crt, autosave);
     }
 }
 
@@ -1941,18 +1933,24 @@ bool Pipeline::launch_game(bool fullscreen, bool crt_filter, bool auto_save_stat
         return false;
     }
 
-    last_fullscreen_ = fullscreen;
-    last_crt_ = crt_filter;
-    last_autosave_ = auto_save_state;
-
-    const auto bin = output_binary();
-    if (!std::filesystem::exists(bin)) {
-        return false;
-    }
-
+    std::filesystem::path bin;
+    RomInfo rom_copy;
+    std::filesystem::path ws_copy;
+    std::filesystem::path toml_copy;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        last_fullscreen_ = fullscreen;
+        last_crt_ = crt_filter;
+        last_autosave_ = auto_save_state;
         last_game_error_.clear();
+        bin = output_binary_;
+        rom_copy = active_rom_;
+        ws_copy = workspace_dir_;
+        toml_copy = toml_path_;
+    }
+
+    if (bin.empty() || !std::filesystem::exists(bin)) {
+        return false;
     }
 
     // Build argv and read config BEFORE fork() so the child performs only
@@ -1961,20 +1959,20 @@ bool Pipeline::launch_game(bool fullscreen, bool crt_filter, bool auto_save_stat
     std::vector<std::string> arg_strings;
     arg_strings.push_back(bin.string());
     arg_strings.push_back("--rom");
-    arg_strings.push_back(std::filesystem::absolute(active_rom_.file_path).string());
+    arg_strings.push_back(std::filesystem::absolute(rom_copy.file_path).string());
     if (fullscreen) {
         arg_strings.push_back("--fullscreen");
     }
     if (crt_filter) {
         arg_strings.push_back("--crt");
     }
-    if (auto_save_state && !workspace_dir_.empty()) {
+    if (auto_save_state && !ws_copy.empty()) {
         arg_strings.push_back("--save-state");
-        arg_strings.push_back((workspace_dir_ / "autosave.state").string());
+        arg_strings.push_back((ws_copy / "autosave.state").string());
     }
     try {
-        if (std::filesystem::exists(toml_path_)) {
-            auto cfg = dragon::load_game_config(toml_path_);
+        if (!toml_copy.empty() && std::filesystem::exists(toml_copy)) {
+            auto cfg = dragon::load_game_config(toml_copy);
             if (!cfg.palette.empty()) {
                 arg_strings.push_back("--palette");
                 arg_strings.push_back(cfg.palette);
@@ -1983,6 +1981,9 @@ bool Pipeline::launch_game(bool fullscreen, bool crt_filter, bool auto_save_stat
     } catch (...) {
     }
 
+    const RomPlatform platform = rom_copy.platform;
+
+#if !defined(_WIN32)
     std::vector<char*> argv_ptrs;
     argv_ptrs.reserve(arg_strings.size() + 1);
     for (auto& s : arg_strings) {
@@ -1990,9 +1991,6 @@ bool Pipeline::launch_game(bool fullscreen, bool crt_filter, bool auto_save_stat
     }
     argv_ptrs.push_back(nullptr);
 
-    const RomPlatform platform = active_rom_.platform;
-
-#if !defined(_WIN32)
     int pipe_fd[2];
     if (pipe(pipe_fd) != 0) {
         return false;
@@ -2036,20 +2034,23 @@ bool Pipeline::launch_game(bool fullscreen, bool crt_filter, bool auto_save_stat
     }
     SetHandleInformation(h_read, HANDLE_FLAG_INHERIT, 0);
 
-    STARTUPINFOA si{};
+    STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.hStdError = h_write;
     si.dwFlags |= STARTF_USESTDHANDLES;
 
     PROCESS_INFORMATION pi{};
-    std::string cmdline = "\"" + bin.string() + "\"";
-    for (size_t i = 1; i < arg_strings.size(); ++i) {
-        cmdline += " \"" + arg_strings[i] + "\"";
+    const std::wstring wcmdline = utf8_to_wide_win(dragon::build_windows_cmdline(arg_strings));
+    if (wcmdline.empty()) {
+        CloseHandle(h_read);
+        CloseHandle(h_write);
+        return false;
     }
-    std::vector<char> cmd_buf(cmdline.begin(), cmdline.end());
-    cmd_buf.push_back('\0');
+    std::vector<wchar_t> cmd_buf(wcmdline.begin(), wcmdline.end());
+    cmd_buf.push_back(L'\0');
 
-    if (!CreateProcessA(NULL, cmd_buf.data(), NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
+    if (!CreateProcessW(nullptr, cmd_buf.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si,
+                        &pi)) {
         CloseHandle(h_read);
         CloseHandle(h_write);
         return false;
@@ -2072,6 +2073,7 @@ bool Pipeline::launch_game(bool fullscreen, bool crt_filter, bool auto_save_stat
 bool Pipeline::optimize_and_recompile() {
     std::vector<FallbackEvent> to_apply;
     RomInfo current_rom;
+    std::filesystem::path toml_path;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (unapplied_fallbacks_.empty()) {
@@ -2080,6 +2082,7 @@ bool Pipeline::optimize_and_recompile() {
         to_apply = unapplied_fallbacks_;
         unapplied_fallbacks_.clear();
         current_rom = active_rom_;
+        toml_path = toml_path_;
     }
 
     // Structural dedup: parse the existing config and collect (bank, addr) of
@@ -2088,7 +2091,7 @@ bool Pipeline::optimize_and_recompile() {
     // dropping valid entries that shared a 16-bit address in a different bank.
     std::set<std::tuple<int, uint32_t, bool>> existing_eps;
     try {
-        const auto cfg = dragon::load_game_config(toml_path_);
+        const auto cfg = dragon::load_game_config(toml_path);
         for (const auto& ep : cfg.entry_points) {
             existing_eps.insert({ep.bank, ep.addr, ep.thumb});
         }
@@ -2232,7 +2235,7 @@ bool Pipeline::optimize_and_recompile() {
     }
 
     // Append newly learned entry points to TOML
-    std::ofstream out(toml_path_, std::ios::app);
+    std::ofstream out(toml_path, std::ios::app);
     if (!out.is_open()) {
         return false;
     }
@@ -2266,21 +2269,23 @@ bool Pipeline::optimize_and_recompile() {
         const auto user_game_toml =
             get_user_knowledge_dir() / "games" / (current_rom.sha1 + ".toml");
         std::filesystem::create_directories(user_game_toml.parent_path());
-        std::filesystem::copy_file(toml_path_, user_game_toml,
+        std::filesystem::copy_file(toml_path, user_game_toml,
                                    std::filesystem::copy_options::overwrite_existing);
     } catch (...) {
     }
 
     // Trigger recompile with cleaned config
-    return start_pipeline(active_rom_);
+    return start_pipeline(current_rom);
 }
 
 DiagnosticResult Pipeline::diagnose_and_repair(DiagnosticSymptom symptom) {
     DiagnosticResult res;
     RomInfo current_rom;
+    std::filesystem::path custom_ws;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         current_rom = active_rom_;
+        custom_ws = workspace_dir_;
     }
 
     if (!current_rom.is_valid()) {
@@ -2303,7 +2308,9 @@ DiagnosticResult Pipeline::diagnose_and_repair(DiagnosticSymptom symptom) {
         stop_game();
     }
 
-    const auto cache_base = find_repo_root() / "build" / "studio_cache" / current_rom.sha1;
+    const auto cache_base = !custom_ws.empty()
+                                ? custom_ws
+                                : (find_repo_root() / "build" / "studio_cache" / current_rom.sha1);
     const auto toml_path = cache_base / "game.toml";
 
     switch (symptom) {
@@ -2313,12 +2320,15 @@ DiagnosticResult Pipeline::diagnose_and_repair(DiagnosticSymptom symptom) {
                 symptom == DiagnosticSymptom::FreezeOnBoot) {
                 const size_t pruned = sanitize_learned_entry_points(toml_path, true);
                 if (pruned > 0) {
-                    std::lock_guard<std::mutex> lock(mutex_);
-                    captured_fallbacks_.clear();
-                    unapplied_fallbacks_.clear();
+                    {
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        captured_fallbacks_.clear();
+                        unapplied_fallbacks_.clear();
+                    }
                     try {
                         const auto user_game_toml =
                             get_user_knowledge_dir() / "games" / (current_rom.sha1 + ".toml");
+                        std::filesystem::create_directories(user_game_toml.parent_path());
                         std::filesystem::copy_file(
                             toml_path, user_game_toml,
                             std::filesystem::copy_options::overwrite_existing);
@@ -2480,7 +2490,7 @@ DiagnosticResult Pipeline::diagnose_and_repair(DiagnosticSymptom symptom) {
                                                  "classic_palette = true");
                     res.summary = "Paleta cambiada a DMG verde clasico.";
                     changed = true;
-                } else if (auto pos = content.find("[output]"); pos != std::string::npos) {
+                } else if (auto pos = content.find("[game]"); pos != std::string::npos) {
                     if (auto eol = content.find('\n', pos); eol != std::string::npos) {
                         content.insert(eol + 1, "classic_palette = true\n");
                         res.summary = "Paleta cambiada a DMG verde clasico.";
@@ -2610,7 +2620,16 @@ DiagnosticResult Pipeline::diagnose_and_repair(DiagnosticSymptom symptom) {
     if (!pipeline_busy()) {
         relaunch_after_compile_ = false;
         if (was_running) {
-            launch_game(last_fullscreen_, last_crt_);
+            bool fs = false;
+            bool crt = false;
+            bool autosave = false;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                fs = last_fullscreen_;
+                crt = last_crt_;
+                autosave = last_autosave_;
+            }
+            launch_game(fs, crt, autosave);
         }
     }
 

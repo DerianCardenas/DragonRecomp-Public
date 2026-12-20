@@ -1,6 +1,7 @@
 // GameLibrary tests: no ROM required (synthetic RomInfo / files), per AGENTS.md.
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -14,6 +15,28 @@
 using namespace dragon::studio;
 
 namespace {
+
+void set_env_var(const char* name, const char* value) {
+#if defined(_WIN32)
+    _putenv_s(name, value ? value : "");
+#else
+    if (value && value[0] != '\0') {
+        setenv(name, value, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
+
+constexpr const char* kShaAUpper = "AAAA000000000000000000000000000000000001";
+constexpr const char* kShaALower = "aaaa000000000000000000000000000000000001";
+constexpr const char* kShaB1 = "b100000000000000000000000000000000000001";
+constexpr const char* kShaB2 = "b200000000000000000000000000000000000002";
+constexpr const char* kShaC1 = "c100000000000000000000000000000000000001";
+constexpr const char* kShaC2 = "c200000000000000000000000000000000000002";
+constexpr const char* kShaC3 = "c300000000000000000000000000000000000003";
+constexpr const char* kShaCover1 = "1234000000000000000000000000000000001234";
+constexpr const char* kShaCover2 = "5678000000000000000000000000000000005678";
 
 RomInfo make_rom(const std::string& sha1, const std::string& name, RomPlatform p,
                  const std::filesystem::path& path = "x.nes") {
@@ -35,16 +58,16 @@ std::filesystem::path fresh_dir(const char* name) {
 void test_add_find_remove() {
     std::cout << "[Test] library add/find/remove...\n";
     GameLibrary lib(fresh_dir("dragon_lib_t1") / "library.toml");
-    assert(lib.add_rom(make_rom("AAAA", "Tetris", RomPlatform::GameBoy)) != nullptr);
+    assert(lib.add_rom(make_rom(kShaAUpper, "Tetris", RomPlatform::GameBoy)) != nullptr);
     assert(lib.entries().size() == 1);
-    assert(lib.find("aaaa") != nullptr);  // SHA-1 lookup is case-insensitive
+    assert(lib.find(kShaALower) != nullptr);  // SHA-1 lookup is case-insensitive
     // Re-adding the same SHA-1 must not duplicate it.
-    lib.add_rom(make_rom("aaaa", "Other name", RomPlatform::GameBoy));
+    lib.add_rom(make_rom(kShaALower, "Other name", RomPlatform::GameBoy));
     assert(lib.entries().size() == 1);
-    assert(lib.find("aaaa")->title == "Tetris");
+    assert(lib.find(kShaALower)->title == "Tetris");
     assert(lib.add_rom(RomInfo{}) == nullptr);  // invalid ROM is rejected
-    assert(lib.remove("AAAA"));
-    assert(!lib.remove("aaaa"));
+    assert(lib.remove(kShaAUpper));
+    assert(!lib.remove(kShaALower));
     assert(lib.entries().empty());
 }
 
@@ -53,21 +76,21 @@ void test_roundtrip() {
     const auto file = fresh_dir("dragon_lib_t2") / "sub" / "library.toml";
     {
         GameLibrary lib(file);
-        auto* e = lib.add_rom(make_rom("b1", "Zelda \"ALttP\"", RomPlatform::SNES, "z.sfc"));
+        auto* e = lib.add_rom(make_rom(kShaB1, "Zelda \"ALttP\"", RomPlatform::SNES, "z.sfc"));
         assert(e);
         e->settings.crt_filter = true;
         e->settings.scale = "smooth";
         e->settings.volume = 40;
-        lib.set_mode("b1", GameMode::Interpreter);
-        lib.set_cover("b1", "covers/b1.png");
-        lib.touch_played("b1", 120, 1000);
-        lib.add_rom(make_rom("b2", "Metroid", RomPlatform::GameBoyAdvance, "m.gba"));
+        lib.set_mode(kShaB1, GameMode::Interpreter);
+        lib.set_cover(kShaB1, "covers/b1.png");
+        lib.touch_played(kShaB1, 120, 1000);
+        lib.add_rom(make_rom(kShaB2, "Metroid", RomPlatform::GameBoyAdvance, "m.gba"));
         assert(lib.save());
     }
     GameLibrary lib(file);
     assert(lib.load());
     assert(lib.entries().size() == 2);
-    const auto* z = lib.find("b1");
+    const auto* z = lib.find(kShaB1);
     assert(z);
     assert(z->title == "Zelda \"ALttP\"");
     assert(z->platform == "snes");
@@ -94,35 +117,35 @@ void test_missing_and_corrupt() {
 void test_shelves_and_last_played() {
     std::cout << "[Test] library shelves/last_played...\n";
     GameLibrary lib(fresh_dir("dragon_lib_t4") / "library.toml");
-    lib.add_rom(make_rom("c1", "zebra", RomPlatform::NES));
-    lib.add_rom(make_rom("c2", "Apple", RomPlatform::NES));
-    lib.add_rom(make_rom("c3", "Tetris", RomPlatform::GameBoy));
+    lib.add_rom(make_rom(kShaC1, "zebra", RomPlatform::NES));
+    lib.add_rom(make_rom(kShaC2, "Apple", RomPlatform::NES));
+    lib.add_rom(make_rom(kShaC3, "Tetris", RomPlatform::GameBoy));
     const auto nes = lib.shelf("nes");
     assert(nes.size() == 2 && nes[0]->title == "Apple" && nes[1]->title == "zebra");
     assert(lib.shelf("gb").size() == 1 && lib.shelf("gba").empty());
     assert(lib.last_played() == nullptr);
-    lib.touch_played("c1", 10, 500);
-    lib.touch_played("c3", 10, 900);
-    lib.touch_played("c3", -5, 950);  // negative durations never reduce playtime
-    assert(lib.last_played()->sha1 == "c3");
-    assert(lib.find("c3")->playtime_s == 10);
+    lib.touch_played(kShaC1, 10, 500);
+    lib.touch_played(kShaC3, 10, 900);
+    lib.touch_played(kShaC3, -5, 950);  // negative durations never reduce playtime
+    assert(lib.last_played()->sha1 == kShaC3);
+    assert(lib.find(kShaC3)->playtime_s == 10);
 }
 
 void test_relocate_by_sha1() {
     std::cout << "[Test] library relocate ROM by SHA-1...\n";
     const auto dir = fresh_dir("dragon_lib_t5");
-    const auto moved = dir / "newhome" / "game.gb";
+    const auto moved = dir / "newhome" / "game.sms";
     std::filesystem::create_directories(moved.parent_path());
-    const std::string content = "synthetic rom bytes";
+    const std::string content = "synthetic sms rom bytes";
     std::ofstream(moved, std::ios::binary) << content;
     const std::string sha = dragon::sha1_hex(
         std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(content.data()), content.size()));
 
     GameLibrary lib(dir / "library.toml");
-    lib.add_rom(make_rom(sha, "Moved", RomPlatform::GameBoy, dir / "oldhome" / "game.gb"));
+    lib.add_rom(make_rom(sha, "Moved SMS", RomPlatform::MasterSystem, dir / "oldhome" / "game.sms"));
     assert(lib.relocate_rom(sha, dir));
     assert(lib.find(sha)->rom_path == moved);
-    assert(!lib.relocate_rom("ffff", dir));  // unknown game
+    assert(!lib.relocate_rom("ffffffffffffffffffffffffffffffffffffffff", dir));  // unknown game
 }
 
 void test_cover_manager() {
@@ -137,6 +160,12 @@ void test_cover_manager() {
     assert(!CoverManager::is_image_file("rom.gba"));
     assert(!CoverManager::is_image_file("doc.txt"));
     assert(!CoverManager::is_image_file(""));
+
+    assert(CoverManager::is_valid_sha1(kShaCover1));
+    assert(CoverManager::is_valid_sha1(kShaAUpper));
+    assert(!CoverManager::is_valid_sha1("1234"));
+    assert(!CoverManager::is_valid_sha1("../../evil_escape_0000000000000000000000"));
+    assert(!CoverManager::is_valid_sha1("0123456789abcdef0123456789abcdef0123456g"));
 
     assert(CoverManager::get_system_name("nes") == "Nintendo - Nintendo Entertainment System");
     assert(CoverManager::get_system_name("snes") ==
@@ -173,16 +202,86 @@ void test_cover_manager() {
     std::ofstream(dummy_img) << "dummy png content";
 
     CoverManager mgr;
-    assert(!mgr.is_downloading("1234"));
-    auto assigned = mgr.assign_manual_cover("1234", dummy_img);
+    assert(!mgr.is_downloading(kShaCover1));
+    auto assigned = mgr.assign_manual_cover(kShaCover1, dummy_img);
     assert(!assigned.empty());
     assert(std::filesystem::exists(assigned));
-    mgr.invalidate("1234");
+    mgr.invalidate(kShaCover1);
+    mgr.pump_main_thread();
 
     // Invalid non-image file assignment must fail
     const auto dummy_rom = dir / "test.nes";
     std::ofstream(dummy_rom) << "dummy nes content";
-    assert(mgr.assign_manual_cover("5678", dummy_rom).empty());
+    assert(mgr.assign_manual_cover(kShaCover2, dummy_rom).empty());
+    mgr.shutdown();
+}
+
+void test_security_path_traversal() {
+    std::cout << "[Test] path traversal rejection in CoverManager and GameLibrary...\n";
+    const auto root = fresh_dir("dragon_lib_sec_t1");
+    const auto dummy_img = root / "valid.png";
+    std::ofstream(dummy_img) << "dummy image";
+
+    // 1. CoverManager rejects traversal / malformed SHA-1
+    CoverManager mgr;
+    assert(mgr.assign_manual_cover("../evil", dummy_img).empty());
+    assert(mgr.assign_manual_cover("..\\evil", dummy_img).empty());
+    assert(mgr.assign_manual_cover("../../0123456789abcdef0123456789abcdef01", dummy_img).empty());
+    assert(!std::filesystem::exists(CoverManager::covers_dir().parent_path() / "evil.png"));
+
+    GameEntry bad_entry;
+    bad_entry.sha1 = "../evil";
+    bad_entry.platform = "nes";
+    bad_entry.title = "Evil";
+    assert(!mgr.download_cover_async(bad_entry));
+    mgr.shutdown();
+
+    // 2. GameLibrary rejects non-hex SHA-1 in add_rom() and load(), and sanitizes add_manual_portable()
+    GameLibrary lib(root / "library.toml");
+    assert(lib.add_rom(make_rom("../evil", "Bad", RomPlatform::NES)) == nullptr);
+    assert(lib.add_rom(make_rom("short_hex", "Bad", RomPlatform::NES)) == nullptr);
+
+    auto* manual = lib.add_manual_portable("Safe Manual", "nes", root / "pkg", {}, {}, {},
+                                           "../../traversal_hint");
+    assert(manual != nullptr);
+    assert(CoverManager::is_valid_sha1(manual->sha1));
+
+    const auto poisoned_toml = root / "poisoned.toml";
+    std::ofstream(poisoned_toml)
+        << "[[game]]\nsha1 = \"../../outside\"\ntitle = \"Poison\"\nplatform = \"nes\"\n"
+        << "[[game]]\nsha1 = \"" << kShaC1 << "\"\ntitle = \"Clean\"\nplatform = \"nes\"\n";
+    GameLibrary poisoned_lib(poisoned_toml);
+    assert(poisoned_lib.load());
+    assert(poisoned_lib.entries().size() == 1U);
+    assert(poisoned_lib.entries()[0].sha1 == kShaC1);
+
+    // 3. scan_dir_for_executables (via inspect_portable_folder) rejects ../ escapes in run.sh & run.bat
+    const auto pkg_dir = root / "nested" / "portable_pkg";
+    std::filesystem::create_directories(pkg_dir);
+
+    const auto outside_elf = root / "nested" / "outside_evil";
+    {
+        std::ofstream out(outside_elf, std::ios::binary);
+        out << "#!/bin/sh\necho pwn\n";
+    }
+    const auto outside_exe = root / "nested" / "outside_evil.exe";
+    {
+        std::ofstream out(outside_exe, std::ios::binary);
+        out << "MZ evil\n";
+    }
+
+    {
+        std::ofstream sh(pkg_dir / "run.sh");
+        sh << "#!/usr/bin/env bash\n"
+           << "exec \"$SCRIPT_DIR/../outside_evil\" \"$@\"\n";
+        std::ofstream bat(pkg_dir / "run.bat", std::ios::binary);
+        bat << "@echo off\r\n"
+            << "start \"\" \"%SCRIPT_DIR%..\\outside_evil.exe\" %*\r\n";
+    }
+
+    const PortableInspection insp = GameLibrary::inspect_portable_folder(pkg_dir);
+    assert(insp.executable_linux.empty());
+    assert(insp.executable_windows.empty());
 }
 
 void test_portable_and_import() {
@@ -214,7 +313,7 @@ void test_portable_and_import() {
     opts.include_launcher_script = true;
     opts.include_desktop_entry = true;
     opts.bundle_sdl_library = false;
-    opts.bundle_standalone_cmake = false;
+    opts.bundle_standalone_cmake = true;
 
     PackageResult pkg_res = Packager::create_portable_package(opts);
     assert(pkg_res.success);
@@ -290,8 +389,10 @@ void test_portable_and_import() {
                   static_cast<std::streamsize>(ines.size()));
         out.close();
 
-        // Update LEEME.txt with the actual SHA-1 of the synthetic ROM so hinted_sha1 matches
+        // Update CMakeLists.txt, LEEME.txt, and README.txt with the actual SHA-1 of the synthetic
+        // ROM so hinted_sha1 matches
         const std::string actual_sha = dragon::sha1_hex(std::span<const uint8_t>(ines));
+        std::filesystem::remove(host_pkg_path / "CMakeLists.txt");
         std::ofstream(host_pkg_path / "roms" / "LEEME.txt")
             << "Este paquete NO incluye el ROM de \"Contra Test\".\n"
             << "  " << actual_sha << "\n";
@@ -311,13 +412,21 @@ void test_portable_and_import() {
 }  // namespace
 
 int main() {
+    const auto isolated_data = fresh_dir("dragon_lib_isolated_appdata");
+    set_env_var("DRAGON_STUDIO_DATA_DIR", isolated_data.string().c_str());
+
     test_add_find_remove();
     test_roundtrip();
     test_missing_and_corrupt();
     test_shelves_and_last_played();
     test_relocate_by_sha1();
     test_cover_manager();
+    test_security_path_traversal();
     test_portable_and_import();
+
+    set_env_var("DRAGON_STUDIO_DATA_DIR", "");
+    std::error_code ec;
+    std::filesystem::remove_all(isolated_data, ec);
     std::cout << "All library tests passed.\n";
     return 0;
 }

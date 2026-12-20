@@ -338,4 +338,79 @@ void Ps1BiosHle::handle_c_table(Ps1Runtime& rt, Ps1CpuState& cpu, uint32_t fn) {
     cpu.gpr[2] = 0U;
 }
 
+void Ps1BiosHle::save_state(dragon::StateWriter& w) const {
+    w.write_u32(static_cast<uint32_t>(events_.size()));
+    for (const auto& e : events_) {
+        w.write_u32(e.handle);
+        w.write_u32(e.cls);
+        w.write_u32(e.spec);
+        w.write_u32(e.mode);
+        w.write_u32(e.handler_pc);
+        w.write_bool(e.open);
+        w.write_bool(e.enabled);
+        w.write_bool(e.delivered);
+    }
+
+    w.write_u32(static_cast<uint32_t>(files_.size()));
+    for (const auto& f : files_) {
+        w.write_i32(f.fd);
+        w.write_bool(f.open);
+        w.write_u32(f.iso_lba);
+        w.write_u32(f.size);
+        w.write_u32(f.cursor);
+    }
+
+    w.write_u32(pad_buf1_addr_);
+    w.write_u32(pad_buf2_addr_);
+    w.write_bool(pad_started_);
+    w.write_u64(calls_handled_);
+    w.write_string(console_output_);
+}
+
+bool Ps1BiosHle::load_state(dragon::StateReader& r) {
+    uint32_t event_count = 0;
+    if (!r.read_u32(event_count))
+        return false;
+    std::vector<BiosEvent> events;
+    events.reserve(event_count);
+    for (uint32_t i = 0; i < event_count; ++i) {
+        BiosEvent e{};
+        if (!r.read_u32(e.handle) || !r.read_u32(e.cls) || !r.read_u32(e.spec) ||
+            !r.read_u32(e.mode) || !r.read_u32(e.handler_pc) || !r.read_bool(e.open) ||
+            !r.read_bool(e.enabled) || !r.read_bool(e.delivered))
+            return false;
+        events.push_back(e);
+    }
+
+    uint32_t file_count = 0;
+    if (!r.read_u32(file_count))
+        return false;
+    std::vector<BiosFile> files;
+    files.reserve(file_count);
+    for (uint32_t i = 0; i < file_count; ++i) {
+        BiosFile f{};
+        if (!r.read_i32(f.fd) || !r.read_bool(f.open) || !r.read_u32(f.iso_lba) ||
+            !r.read_u32(f.size) || !r.read_u32(f.cursor))
+            return false;
+        files.push_back(f);
+    }
+
+    uint32_t pad_buf1_addr = 0, pad_buf2_addr = 0;
+    bool pad_started = false;
+    uint64_t calls_handled = 0;
+    std::string console_output;
+    if (!r.read_u32(pad_buf1_addr) || !r.read_u32(pad_buf2_addr) || !r.read_bool(pad_started) ||
+        !r.read_u64(calls_handled) || !r.read_string(console_output))
+        return false;
+
+    events_ = std::move(events);
+    files_ = std::move(files);
+    pad_buf1_addr_ = pad_buf1_addr;
+    pad_buf2_addr_ = pad_buf2_addr;
+    pad_started_ = pad_started;
+    calls_handled_ = calls_handled;
+    console_output_ = std::move(console_output);
+    return true;
+}
+
 }  // namespace dragon::ps1

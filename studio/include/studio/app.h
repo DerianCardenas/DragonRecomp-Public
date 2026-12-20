@@ -45,6 +45,7 @@ public:
     void open_cover_file_dialog(const std::string& sha1);
     void queue_assign_cover(const std::string& sha1, const std::filesystem::path& cover_path);
     void set_export_directory(const std::string& path);
+    void queue_export_directory(const std::string& path);
     void open_pref_export_dir_dialog();
     void queue_pref_export_dir(const std::filesystem::path& path);
 
@@ -66,6 +67,7 @@ private:
 
     SDL_Window* window_ = nullptr;
     SDL_Renderer* renderer_ = nullptr;
+    bool initialized_ = false;
     bool running_ = false;
     float display_scale_ = 1.0f;
 
@@ -139,9 +141,12 @@ private:
     bool manual_import_copy_rom_ = true;
     std::string manual_import_error_;
 
-    // Asynchronous Preferences export directory dialog queue
+    // Asynchronous Preferences / Export modal directory dialog queues
     std::mutex pending_pref_dir_mutex_;
     std::filesystem::path pending_pref_export_dir_;
+    std::mutex pending_export_dir_mutex_;
+    std::string pending_export_dir_;
+    bool has_pending_export_dir_ = false;
 };
 
 }  // namespace dragon::studio

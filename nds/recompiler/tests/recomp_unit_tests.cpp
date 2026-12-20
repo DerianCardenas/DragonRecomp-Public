@@ -2,6 +2,8 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <vector>
 
 #include "nds/cartridge.h"
@@ -44,7 +46,19 @@ void test_nds_disassemble_and_emit() {
     wr32(rom, 0x4004, 0xE16F0F10U);
     wr32(rom, 0x4008, 0xE12FFF1EU);
     wr32(rom, 0x4010, 0xE3A0002AU);
-    wr32(rom, 0x4014, 0xE12FFF1EU);
+    wr32(rom, 0x4014, 0xE2801001U);  // ADD R1, R0, #1
+    wr32(rom, 0x4018, 0xE351002BU);  // CMP R1, #43
+    wr32(rom, 0x401C, 0xE5821004U);  // STR R1, [R2, #4]
+    wr32(rom, 0x4020, 0xE5924004U);  // LDR R4, [R2, #4]
+    wr32(rom, 0x4024, 0xE8B60003U);  // LDMIA R6!, {R0, R1}
+    wr32(rom, 0x4028, 0xE8A60003U);  // STMIA R6!, {R0, R1}
+    wr32(rom, 0x402C, 0xE1023051U);  // QADD R3, R1, R2
+    wr32(rom, 0x4030, 0xE1630182U);  // SMULBB R3, R2, R1
+    wr32(rom, 0x4034, 0xE0040291U);  // MUL R4, R1, R2
+    wr32(rom, 0x4038, 0xE0865291U);  // UMULL R5, R6, R1, R2
+    wr32(rom, 0x403C, 0xE1C200D0U);  // LDRD R0, [R2]
+    wr32(rom, 0x4040, 0xE1C200F0U);  // STRD R0, [R2]
+    wr32(rom, 0x4044, 0xE12FFF1EU);
 
     dragon::nds::Cartridge cart;
     std::string err;
@@ -65,6 +79,31 @@ void test_nds_disassemble_and_emit() {
     assert(std::filesystem::exists(out_dir / "recomp_funcs.h"));
     assert(std::filesystem::exists(out_dir / "recomp_funcs_0.c"));
     assert(std::filesystem::exists(out_dir / "recomp_dispatch.c"));
+    std::string generated;
+    {
+        // Close the stream before remove_all() below: on Windows, deleting a
+        // directory while a file inside it is still open fails with
+        // std::filesystem::filesystem_error ("used by another process").
+        std::ifstream emitted_file(out_dir / "recomp_funcs_0.c", std::ios::binary);
+        std::ostringstream emitted_text;
+        emitted_text << emitted_file.rdbuf();
+        generated = emitted_text.str();
+    }
+    assert(generated.find("nds_runtime_step(cpu)") == std::string::npos);
+    assert(generated.find("nds_add_flags(cpu") != std::string::npos);
+    assert(generated.find("nds_bus_write32(cpu") != std::string::npos);
+    assert(generated.find("nds_ldr32(cpu") != std::string::npos);
+    assert(generated.find("nds_bus_read32(cpu") != std::string::npos);
+    // ARMv5TE DSP extensions (QADD family, SMULxy, MUL/MLA, multiply-long,
+    // LDRD/STRD) must all be lifted to native C99, not fall back to the
+    // interpreter (the nds_runtime_step() absence check above already covers
+    // this, but assert the specific helper calls are present as evidence each
+    // family really went through its dedicated emitter, not a coincidental
+    // match of the generic ALU path).
+    assert(generated.find("nds_sat32(cpu") != std::string::npos);
+    assert(generated.find("int16_t _sx") != std::string::npos);
+    assert(generated.find("cpu->r[4] = _res") != std::string::npos);
+    assert(generated.find("_res >> 32U") != std::string::npos);
     std::filesystem::remove_all(out_dir);
     std::printf("  passed!\n");
 }

@@ -24,24 +24,28 @@ std::vector<uint8_t> read_binary_file(const std::filesystem::path& path) {
 }
 
 std::vector<uint8_t> try_read_binary_file(const std::filesystem::path& path) noexcept {
-    std::error_code ec;
-    if (!std::filesystem::exists(path, ec) || !std::filesystem::is_regular_file(path, ec)) {
+    try {
+        std::error_code ec;
+        if (!std::filesystem::exists(path, ec) || !std::filesystem::is_regular_file(path, ec)) {
+            return {};
+        }
+        std::ifstream file(path, std::ios::binary | std::ios::ate);
+        if (!file) {
+            return {};
+        }
+        const std::streamsize size = file.tellg();
+        if (size <= 0) {
+            return {};
+        }
+        std::vector<uint8_t> buffer(static_cast<size_t>(size));
+        file.seekg(0, std::ios::beg);
+        if (!file.read(reinterpret_cast<char*>(buffer.data()), size)) {
+            return {};
+        }
+        return buffer;
+    } catch (...) {
         return {};
     }
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
-    if (!file) {
-        return {};
-    }
-    const std::streamsize size = file.tellg();
-    if (size <= 0) {
-        return {};
-    }
-    std::vector<uint8_t> buffer(static_cast<size_t>(size));
-    file.seekg(0, std::ios::beg);
-    if (!file.read(reinterpret_cast<char*>(buffer.data()), size)) {
-        return {};
-    }
-    return buffer;
 }
 
 std::string read_text_file(const std::filesystem::path& path) {
@@ -84,22 +88,26 @@ void write_binary_file(const std::filesystem::path& path, std::span<const uint8_
 
 bool try_write_binary_file(const std::filesystem::path& path,
                            std::span<const uint8_t> data) noexcept {
-    std::error_code ec;
-    if (path.has_parent_path()) {
-        std::filesystem::create_directories(path.parent_path(), ec);
-        if (ec) {
+    try {
+        std::error_code ec;
+        if (path.has_parent_path()) {
+            std::filesystem::create_directories(path.parent_path(), ec);
+            if (ec) {
+                return false;
+            }
+        }
+        std::ofstream file(path, std::ios::binary | std::ios::trunc);
+        if (!file) {
             return false;
         }
-    }
-    std::ofstream file(path, std::ios::binary | std::ios::trunc);
-    if (!file) {
+        if (!data.empty() && !file.write(reinterpret_cast<const char*>(data.data()),
+                                         static_cast<std::streamsize>(data.size()))) {
+            return false;
+        }
+        return true;
+    } catch (...) {
         return false;
     }
-    if (!data.empty() && !file.write(reinterpret_cast<const char*>(data.data()),
-                                     static_cast<std::streamsize>(data.size()))) {
-        return false;
-    }
-    return true;
 }
 
 }  // namespace dragon

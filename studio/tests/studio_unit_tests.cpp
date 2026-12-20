@@ -7,6 +7,8 @@
 #include <iostream>
 
 #include "dragon/config.h"
+#include "dragon/process.h"
+#include "studio/library.h"
 #include "studio/packager.h"
 #include "studio/pipeline.h"
 #include "studio/rom_detector.h"
@@ -15,6 +17,25 @@
 using namespace dragon::studio;
 
 namespace {
+
+std::filesystem::path g_test_build_root = "build";
+
+std::string resolve_recomp_tool(const char* subdir, const char* tool_name) {
+#if defined(_WIN32)
+    const std::string bin = std::string(tool_name) + ".exe";
+#else
+    const std::string bin = tool_name;
+#endif
+    const auto cand1 = g_test_build_root / subdir / "recompiler" / bin;
+    if (std::filesystem::exists(cand1)) {
+        return cand1.string();
+    }
+    const auto cand2 = std::filesystem::path("build") / subdir / "recompiler" / bin;
+    if (std::filesystem::exists(cand2)) {
+        return cand2.string();
+    }
+    return (g_test_build_root / subdir / "recompiler" / tool_name).string();
+}
 
 void test_detect_rom_nes() {
     std::cout << "[Test] detect_rom NES...\n";
@@ -442,12 +463,11 @@ void test_pipeline_compile_nes() {
     const auto gen_dir = temp_dir / "generated";
     std::filesystem::create_directories(gen_dir);
 
-    // Run nesrecomp
-    std::string recomp_cmd = "./build/nes/recompiler/nesrecomp " + toml_path.string() + " --rom " +
-                             nes_path.string() + " --out " + gen_dir.string() +
-                             " --single-file > /dev/null 2>&1";
-    int ret = std::system(recomp_cmd.c_str());
-    assert(ret == 0);
+    // Run nesrecomp without invoking a shell
+    const dragon::ProcessResult recomp_res = dragon::run_process(
+        {resolve_recomp_tool("nes", "nesrecomp"), toml_path.string(), "--rom", nes_path.string(),
+         "--out", gen_dir.string(), "--single-file"});
+    assert(recomp_res.spawned && recomp_res.exit_code == 0);
 
     const auto out_bin = temp_dir / "game_bin";
     bool compiled = pipeline.compile_c_to_binary(info, gen_dir, out_bin);
@@ -481,12 +501,11 @@ void test_pipeline_compile_snes() {
     const auto gen_dir = temp_dir / "generated";
     std::filesystem::create_directories(gen_dir);
 
-    // Run snesrecomp
-    std::string recomp_cmd = "./build/snes/recompiler/snesrecomp " + toml_path.string() +
-                             " --rom " + snes_path.string() + " --out " + gen_dir.string() +
-                             " --single-file > /dev/null 2>&1";
-    int ret = std::system(recomp_cmd.c_str());
-    assert(ret == 0);
+    // Run snesrecomp without invoking a shell
+    const dragon::ProcessResult recomp_res = dragon::run_process(
+        {resolve_recomp_tool("snes", "snesrecomp"), toml_path.string(), "--rom", snes_path.string(),
+         "--out", gen_dir.string(), "--single-file"});
+    assert(recomp_res.spawned && recomp_res.exit_code == 0);
 
     const auto out_bin = temp_dir / "game_bin";
     bool compiled = pipeline.compile_c_to_binary(info, gen_dir, out_bin);
@@ -1312,9 +1331,257 @@ void test_pipeline_compile_ps1() {
     std::cout << "  PS1 native compilation passed!\n";
 }
 
+void test_diagnose_and_repair_regressions() {
+    std::cout << "[Test] diagnose_and_repair GBA FreezeOnBoot no-deadlock & GB WrongColors TOML...\n";
+    const auto temp_dir =
+        std::filesystem::temp_directory_path() / "dragon_studio_diag_regressions";
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+    std::filesystem::create_directories(temp_dir, ec);
+
+    // 1. GBA FreezeOnBoot with Learned_* entry points must NOT self-deadlock on Pipeline::mutex_
+    {
+        const auto gba_ws = temp_dir / "gba_ws";
+        std::filesystem::create_directories(gba_ws, ec);
+
+        RomInfo gba_rom{};
+        gba_rom.platform = RomPlatform::GameBoyAdvance;
+        gba_rom.clean_name = "GBA Freeze Test";
+        gba_rom.file_path = gba_ws / "missing_dummy.gba";
+        gba_rom.sha1 = "1111222233334444555566667777888899990000";
+        gba_rom.save_type_str = "SRAM 64K";
+
+        Pipeline pipeline;
+        assert(pipeline.generate_initial_toml(gba_rom, gba_ws / "game.toml"));
+        {
+            std::ofstream append_ep(gba_ws / "game.toml", std::ios::app);
+            append_ep << "[[entry_points]]\n"
+                      << "addr = 0x08000100\n"
+                      << "thumb = true\n"
+                      << "name = \"Learned_08000100_thumb\"\n\n";
+        }
+
+        pipeline.set_active_rom_for_testing(gba_rom, gba_ws);
+        const DiagnosticResult diag = pipeline.diagnose_and_repair(DiagnosticSymptom::FreezeOnBoot);
+        assert(!diag.summary.empty());
+        // Verify stats() returns by value safely while background worker may be active
+        const RecompStats snap = pipeline.stats();
+        (void)snap;
+        pipeline.cancel();
+
+        std::ifstream in(gba_ws / "game.toml");
+        const std::string after((std::istreambuf_iterator<char>(in)),
+                                std::istreambuf_iterator<char>());
+        assert(after.find("Learned_08000100_thumb") == std::string::npos);
+        const dragon::GameConfig parsed = dragon::load_game_config(gba_ws / "game.toml");
+        assert(parsed.platform == "gba");
+    }
+
+    // 2. GB WrongColors must insert `classic_palette = true` under [game] (accepted by load_game_config)
+    {
+        const auto gb_ws = temp_dir / "gb_ws";
+        std::filesystem::create_directories(gb_ws, ec);
+
+        RomInfo gb_rom{};
+        gb_rom.platform = RomPlatform::GameBoy;
+        gb_rom.clean_name = "Tetris Palette Test";
+        gb_rom.file_path = gb_ws / "missing_tetris.gb";
+        gb_rom.sha1 = "aaaabbbbccccddddeeeeffff0000111122223333";
+        gb_rom.mbc_type_str = "ROM ONLY";
+
+        Pipeline pipeline;
+        assert(pipeline.generate_initial_toml(gb_rom, gb_ws / "game.toml"));
+        pipeline.set_active_rom_for_testing(gb_rom, gb_ws);
+
+        const DiagnosticResult d1 = pipeline.diagnose_and_repair(DiagnosticSymptom::WrongColors);
+        assert(!d1.summary.empty());
+        pipeline.cancel();
+
+        const dragon::GameConfig cfg1 = dragon::load_game_config(gb_ws / "game.toml");
+        assert(cfg1.platform == "gb");
+        assert(cfg1.classic_palette == true);
+
+        // Wait for worker from first repair to settle by starting a fresh Pipeline instance for toggle
+        Pipeline pipeline2;
+        pipeline2.set_active_rom_for_testing(gb_rom, gb_ws);
+        const DiagnosticResult d2 = pipeline2.diagnose_and_repair(DiagnosticSymptom::WrongColors);
+        assert(!d2.summary.empty());
+        pipeline2.cancel();
+
+        const dragon::GameConfig cfg2 = dragon::load_game_config(gb_ws / "game.toml");
+        assert(cfg2.classic_palette == false);
+    }
+
+    std::filesystem::remove_all(temp_dir, ec);
+    std::cout << "  diagnose_and_repair deadlock & WrongColors regression tests passed!\n";
+}
+
+void test_packager_standalone_cmake_3d_and_escaping() {
+    std::cout << "[Test] Packager standalone CMake for NDS/PSP/PS1 & special character escaping...\n";
+    const auto temp_dir =
+        std::filesystem::temp_directory_path() / "dragon_studio_packager_3d_cmake";
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+    std::filesystem::create_directories(temp_dir, ec);
+
+    const auto dummy_bin = temp_dir / "dummy.exe";
+    {
+        std::ofstream out(dummy_bin, std::ios::binary);
+        out << "MZ dummy";
+    }
+
+    auto read_all = [](const std::filesystem::path& p) {
+        std::ifstream f(p);
+        return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    };
+
+    // 1. NDS standalone CMake: must bundle common/gpu3d + escape $, ;, ", \ in title/path
+    {
+        RomInfo nds{};
+        nds.platform = RomPlatform::NintendoDS;
+        nds.clean_name = "DS $Title; \"Special\" \\ Ed";
+        nds.file_path = "C:/roms/$nds;dir/\"game\".nds";
+        nds.sha1 = "0123456789abcdef0123456789abcdef01234567";
+        nds.file_size = 65536;
+
+        PackageOptions opts;
+        opts.source_binary = dummy_bin;
+        opts.rom_info = nds;
+        opts.output_directory = temp_dir / "nds_out";
+        opts.target_platform = TargetPlatform::Windows;
+        opts.bundle_standalone_cmake = true;
+
+        const PackageResult res = Packager::create_portable_package(opts);
+        assert(res.success);
+        assert(std::filesystem::exists(res.package_path / "include" / "dragon" / "gpu3d.h"));
+        assert(std::filesystem::exists(res.package_path / "src" / "gpu3d" / "soft_gpu3d.cpp"));
+        assert(std::filesystem::exists(res.package_path / "include" / "dragon" / "process.h"));
+        assert(std::filesystem::exists(res.package_path / "src" / "common" / "process.cpp"));
+
+        const std::string cmake = read_all(res.package_path / "CMakeLists.txt");
+        assert(cmake.find("\"src/gpu3d/*.cpp\"") != std::string::npos);
+        assert(cmake.find("\\$Title") != std::string::npos);
+        assert(cmake.find("\\\\;") != std::string::npos);
+        assert(cmake.find("\\\\\\\"Special\\\\\\\"") != std::string::npos);
+
+        // GameLibrary::inspect_portable_folder must round-trip the escaped title and SHA-1 cleanly
+        const PortableInspection insp = GameLibrary::inspect_portable_folder(res.package_path);
+        assert(insp.hinted_title == nds.clean_name);
+        assert(insp.hinted_sha1 == nds.sha1);
+    }
+
+    // 2. PSP standalone CMake: must bundle common/gpu3d, common/mips, and ZLIB support
+    {
+        RomInfo psp{};
+        psp.platform = RomPlatform::PSP;
+        psp.clean_name = "PSP_Test";
+        psp.file_path = "roms/psp/test.iso";
+        psp.sha1 = "89abcdef0123456789abcdef0123456789abcdef";
+        psp.file_size = 131072;
+
+        PackageOptions opts;
+        opts.source_binary = dummy_bin;
+        opts.rom_info = psp;
+        opts.output_directory = temp_dir / "psp_out";
+        opts.target_platform = TargetPlatform::Windows;
+        opts.bundle_standalone_cmake = true;
+
+        const PackageResult res = Packager::create_portable_package(opts);
+        assert(res.success);
+        assert(std::filesystem::exists(res.package_path / "include" / "dragon" / "gpu3d.h"));
+        assert(std::filesystem::exists(res.package_path / "src" / "gpu3d" / "soft_gpu3d.cpp"));
+        assert(std::filesystem::exists(res.package_path / "include" / "dragon" / "mips.h"));
+        assert(std::filesystem::exists(res.package_path / "src" / "mips" / "decoder.cpp"));
+
+        const std::string cmake = read_all(res.package_path / "CMakeLists.txt");
+        assert(cmake.find("find_package(ZLIB QUIET)") != std::string::npos);
+        assert(cmake.find("DRAGON_HAVE_ZLIB=1") != std::string::npos);
+        assert(cmake.find("ZLIB::ZLIB") != std::string::npos);
+        assert(cmake.find("\"src/gpu3d/*.cpp\"") != std::string::npos);
+        assert(cmake.find("\"src/mips/*.cpp\"") != std::string::npos);
+    }
+
+    // 3. PS1 standalone CMake: must bundle common/mips
+    {
+        RomInfo ps1{};
+        ps1.platform = RomPlatform::PS1;
+        ps1.clean_name = "PS1_Test";
+        ps1.file_path = "roms/ps1/test.cue";
+        ps1.sha1 = "fedcba9876543210fedcba9876543210fedcba98";
+        ps1.file_size = 131072;
+
+        PackageOptions opts;
+        opts.source_binary = dummy_bin;
+        opts.rom_info = ps1;
+        opts.output_directory = temp_dir / "ps1_out";
+        opts.target_platform = TargetPlatform::Windows;
+        opts.bundle_standalone_cmake = true;
+
+        const PackageResult res = Packager::create_portable_package(opts);
+        assert(res.success);
+        assert(std::filesystem::exists(res.package_path / "include" / "dragon" / "mips.h"));
+        assert(std::filesystem::exists(res.package_path / "src" / "mips" / "decoder.cpp"));
+
+        const std::string cmake = read_all(res.package_path / "CMakeLists.txt");
+        assert(cmake.find("\"src/mips/*.cpp\"") != std::string::npos);
+    }
+
+    std::filesystem::remove_all(temp_dir, ec);
+    std::cout << "  Packager standalone CMake 3D & escaping tests passed!\n";
+}
+
+void test_detect_rom_bounded_probe() {
+    std::cout << "[Test] detect_rom bounded probe on unrecognized .iso and .bin...\n";
+    const auto temp_dir = std::filesystem::temp_directory_path() / "dragon_studio_bounded_probe";
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+    std::filesystem::create_directories(temp_dir, ec);
+
+    const auto fake_iso = temp_dir / "unrecognized_data.iso";
+    {
+        std::vector<uint8_t> buf(128U * 1024U, 0x5AU);
+        std::ofstream out(fake_iso, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(buf.data()),
+                  static_cast<std::streamsize>(buf.size()));
+    }
+    assert(!detect_rom(fake_iso).is_valid());
+
+    const auto fake_bin = temp_dir / "raw_audio_track.bin";
+    {
+        std::vector<uint8_t> buf(256U * 1024U, 0x77U);
+        std::ofstream out(fake_bin, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(buf.data()),
+                  static_cast<std::streamsize>(buf.size()));
+    }
+    assert(!detect_rom(fake_bin).is_valid());
+
+    std::filesystem::remove_all(temp_dir, ec);
+    std::cout << "  detect_rom bounded probe test passed!\n";
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 0 && argv && argv[0]) {
+        std::error_code argv_ec;
+        const auto exe_p = std::filesystem::weakly_canonical(argv[0], argv_ec);
+        if (!argv_ec && exe_p.has_parent_path() && exe_p.parent_path().has_parent_path()) {
+            g_test_build_root = exe_p.parent_path().parent_path();
+        }
+    }
+    const auto isolated_dir =
+        std::filesystem::temp_directory_path() / "dragon_studio_unit_isolated_env";
+    std::error_code ec;
+    std::filesystem::remove_all(isolated_dir, ec);
+    std::filesystem::create_directories(isolated_dir, ec);
+#if defined(_WIN32)
+    _putenv_s("DRAGON_USER_KNOWLEDGE_DIR", (isolated_dir / "knowledge").string().c_str());
+    _putenv_s("DRAGON_STUDIO_DATA_DIR", (isolated_dir / "data").string().c_str());
+#else
+    setenv("DRAGON_USER_KNOWLEDGE_DIR", (isolated_dir / "knowledge").string().c_str(), 1);
+    setenv("DRAGON_STUDIO_DATA_DIR", (isolated_dir / "data").string().c_str(), 1);
+#endif
+
     test_detect_rom_nes();
     test_detect_rom_snes();
     test_detect_rom_gb_and_gbc();
@@ -1326,8 +1593,10 @@ int main() {
     test_detect_rom_psp();
     test_detect_rom_ps1();
     test_detect_rom_invalid();
+    test_detect_rom_bounded_probe();
     test_packager();
     test_packager_windows();
+    test_packager_standalone_cmake_3d_and_escaping();
     test_pipeline_toml_generation();
     test_pipeline_compile_settings();
     test_studio_settings();
@@ -1342,6 +1611,9 @@ int main() {
     test_pipeline_compile_psp();
     test_pipeline_compile_ps1();
     test_diagnose_and_repair();
+    test_diagnose_and_repair_regressions();
+
+    std::filesystem::remove_all(isolated_dir, ec);
     std::cout << "All studio unit tests passed!\n";
     return 0;
 }

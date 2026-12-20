@@ -2,13 +2,18 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <string>
 
 #include "ps1/cpu_state.h"
 
 namespace dragon::ps1 {
 
 struct RunnerOptions {
+    std::string window_title;
+    std::string expected_sha1;
     std::filesystem::path rom_path;
+    std::filesystem::path save_state_path;
+    std::filesystem::path load_state_path;
     std::filesystem::path dump_ppm_path;
     int headless_frames = 0;
     int scale = 3;  // Default 960x720 (4:3)

@@ -18,6 +18,7 @@ enum class RunMode {
 };
 
 struct RunnerOptions {
+    std::string window_title;
     std::filesystem::path rom_path;
     std::string expected_sha1;
     std::filesystem::path save_path;

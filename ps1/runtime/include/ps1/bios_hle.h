@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 
+#include "dragon/state_io.h"
 #include "ps1/cpu_state.h"
 
 namespace dragon::ps1 {
@@ -26,6 +27,11 @@ public:
 
     uint64_t calls_handled() const noexcept { return calls_handled_; }
     const std::string& console_output() const noexcept { return console_output_; }
+
+    // Save State v2 peripheral serialization: registered events, open BIOS
+    // files and pad-polling bookkeeping.
+    void save_state(dragon::StateWriter& w) const;
+    bool load_state(dragon::StateReader& r);
 
 private:
     struct BiosEvent {

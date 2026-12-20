@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <vector>
 
 #include "psp/interpreter.h"
@@ -138,6 +139,105 @@ void test_save_state_roundtrip() {
     std::filesystem::remove(path, ec);
 }
 
+void test_save_state_truncated_and_corrupt_load_is_non_destructive() {
+    PspRuntime rt;
+    rt.cpu().gpr[4] = 0xCAFEBABEU;
+    rt.bus().write32(0x08810000U, 0x12345678U);
+    const auto path = std::filesystem::temp_directory_path() / "dragon_psp_test_trunc.drst";
+    CHECK(rt.save_state(path));
+
+    // Truncated file: load must fail and must not touch live state.
+    {
+        std::vector<uint8_t> bytes;
+        {
+            std::ifstream in(path, std::ios::binary);
+            bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+        const auto trunc_path = std::filesystem::temp_directory_path() / "dragon_psp_test_trunc_half.drst";
+        {
+            std::ofstream out(trunc_path, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(bytes.data()),
+                      static_cast<std::streamsize>(bytes.size() / 2U));
+        }
+        PspRuntime victim;
+        victim.cpu().gpr[4] = 0x11111111U;
+        CHECK(!victim.load_state(trunc_path));
+        CHECK(victim.cpu().gpr[4] == 0x11111111U);  // unchanged: load was rejected before commit
+        std::error_code ec;
+        std::filesystem::remove(trunc_path, ec);
+    }
+
+    // Corrupted payload (checksum mismatch): load must fail and must not touch live state.
+    {
+        std::vector<uint8_t> bytes;
+        {
+            std::ifstream in(path, std::ios::binary);
+            bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+        CHECK(bytes.size() > 20U);
+        bytes[20] ^= 0xFFU;  // flip a byte inside the CPU state payload, after the header
+        const auto corrupt_path = std::filesystem::temp_directory_path() / "dragon_psp_test_corrupt.drst";
+        {
+            std::ofstream out(corrupt_path, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(bytes.data()),
+                      static_cast<std::streamsize>(bytes.size()));
+        }
+        PspRuntime victim;
+        victim.cpu().gpr[4] = 0x22222222U;
+        CHECK(!victim.load_state(corrupt_path));
+        CHECK(victim.cpu().gpr[4] == 0x22222222U);  // unchanged: checksum mismatch rejected
+        std::error_code ec;
+        std::filesystem::remove(corrupt_path, ec);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+void test_save_state_v2_peripherals_roundtrip() {
+    PspRuntime rt;
+    rt.hle().init_main_thread(rt.cpu(), 0x08804000U, 0x09FFF000U, 0U);
+    rt.hle().on_vblank(rt.cpu());
+    rt.hle().on_vblank(rt.cpu());
+    rt.hle().on_vblank(rt.cpu());
+    PspInputState input{};
+    input.buttons = kPspCtrlCross | kPspCtrlStart;
+    input.lx = 200;
+    input.ly = 10;
+    rt.hle().set_input(input);
+
+    rt.ge().set_display_framebuf(0x04044000U, 512U, 3U);
+
+    const int16_t pcm[4] = {100, -100, 200, -200};
+    CHECK(rt.audio().reserve_channel(3, 1024, 0) == 3);
+    CHECK(rt.audio().output_samples(3, 0x7000, 0x7000, pcm, 2) == 2);
+
+    const auto path = std::filesystem::temp_directory_path() / "dragon_psp_test_v2.drst";
+    CHECK(rt.save_state(path));
+
+    PspRuntime rt2;
+    CHECK(rt2.load_state(path));
+
+    // HLE: vblank counter and the current thread's scheduler bookkeeping.
+    CHECK(rt2.hle().vblank_count() == rt.hle().vblank_count());
+    CHECK(rt2.hle().module_started() == rt.hle().module_started());
+    CHECK(rt2.hle().input().buttons == (kPspCtrlCross | kPspCtrlStart));
+    CHECK(rt2.hle().input().lx == 200);
+    CHECK(rt2.hle().input().ly == 10);
+
+    // GE: display registers survive the round trip.
+    CHECK(rt2.ge().display_top_addr() == 0x04044000U);
+    CHECK(rt2.ge().display_buf_width() == 512U);
+    CHECK(rt2.ge().display_pixel_format() == 3U);
+
+    // Audio: reserved channel configuration survives the round trip (the
+    // mixed-output ring buffer itself is intentionally not restored).
+    CHECK(rt2.audio().get_channel_rest_len(3) >= 0);
+
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -145,6 +245,8 @@ int main() {
     test_delay_slot_and_branch_likely();
     test_unaligned_and_fpu();
     test_save_state_roundtrip();
+    test_save_state_truncated_and_corrupt_load_is_non_destructive();
+    test_save_state_v2_peripherals_roundtrip();
     if (g_failures == 0) {
         std::printf("psp_cpu_unit_tests: ALL PASSED\n");
         return 0;

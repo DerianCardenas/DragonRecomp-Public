@@ -378,9 +378,12 @@ int run_nds_app(const RunnerOptions& opts, const NdsRecompFuncEntry* recomp_tabl
             std::fprintf(stderr, "nds_runtime: SDL_Init failed: %s\n", SDL_GetError());
             return 1;
         }
-        const std::string title = "DragonRecomp NDS — " + (bus.cartridge().header().title.empty()
-                                                               ? opts.rom_path.stem().string()
-                                                               : bus.cartridge().header().title);
+        const std::string title =
+            !opts.window_title.empty()
+                ? opts.window_title
+                : ("DragonRecomp NDS — " + (bus.cartridge().header().title.empty()
+                                                ? opts.rom_path.stem().string()
+                                                : bus.cartridge().header().title));
         const int w = static_cast<int>(Bus::kScreenWidth) * opts.scale;
         const int h = static_cast<int>(Bus::kScreenHeight) * opts.scale;
         ctx.window = SDL_CreateWindow(title.c_str(), w, h, SDL_WINDOW_RESIZABLE);

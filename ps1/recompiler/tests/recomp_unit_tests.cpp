@@ -80,6 +80,7 @@ void test_psx_exe_disasm_and_c99_emit() {
     //   addu $v0, $a0, $a1
     //   jr $ra
     //   nop
+    // loop (0x80010030): self branch with a NOP delay slot
     const std::vector<uint32_t> code = {
         enc_i(0x09, 29, 29, static_cast<uint16_t>(-16)),  // +0x00
         enc_i(0x2B, 29, 31, 12),                          // +0x04
@@ -92,6 +93,9 @@ void test_psx_exe_disasm_and_c99_emit() {
         enc_r(0x00, 4, 5, 2, 0, 0x21),                    // +0x20
         enc_r(0x00, 31, 0, 0, 0, 0x08),                   // +0x24
         0U,                                               // +0x28
+        0U,                                               // +0x2C
+        enc_i(0x04, 0, 0, 0xFFFFU),                       // +0x30: beq zero, zero, self
+        0U,                                               // +0x34: delay slot
     };
 
     const auto exe = build_synthetic_psx_exe(base, base, code);
@@ -108,15 +112,17 @@ void test_psx_exe_disasm_and_c99_emit() {
 
     // Disassemble & emit C99
     dragon::GameConfig cfg_in{};
+    cfg_in.entry_points.push_back({base + 0x30U, -1, "loop", false, false});
     const auto cfg = disassemble_ps1(img, cfg_in);
     CHECK(cfg.functions.count(base) == 1U);
     CHECK(cfg.functions.count(helper) == 1U);
+    CHECK(cfg.functions.count(base + 0x30U) == 1U);
 
     const auto out_dir = std::filesystem::temp_directory_path() / "dragon_ps1_recomp_test_out";
     std::error_code ec;
     std::filesystem::remove_all(out_dir, ec);
     const auto res = emit_ps1_c99(cfg, cfg_in, out_dir, img.sha1_hex, "test.psexe");
-    CHECK(res.functions_emitted == 2U);
+    CHECK(res.functions_emitted == 3U);
     CHECK(res.files_written == 3U);
     CHECK(std::filesystem::exists(out_dir / "ps1_recomp.h"));
     CHECK(std::filesystem::exists(out_dir / "ps1_funcs_00.c"));
@@ -127,6 +133,8 @@ void test_psx_exe_disasm_and_c99_emit() {
     CHECK(text.find("void func_80010000(Ps1CpuState* cpu)") != std::string::npos);
     CHECK(text.find("void func_80010020(Ps1CpuState* cpu)") != std::string::npos);
     CHECK(text.find("func_80010020(cpu);") != std::string::npos);
+    CHECK(text.find("_cycle_slice_start") != std::string::npos);
+    CHECK(text.find("cpu->cycles - _cycle_slice_start >= 500ULL") != std::string::npos);
 
     std::filesystem::remove_all(out_dir, ec);
 }

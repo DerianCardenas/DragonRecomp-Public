@@ -1,6 +1,9 @@
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <vector>
 
+#include "ps1/loader.h"
 #include "ps1/runtime.h"
 
 namespace {
@@ -95,11 +98,56 @@ void test_bios_hle_events_and_pad() {
     CHECK(cpu.gpr[2] == 1U);
 }
 
+void test_cue_path_traversal_rejected() {
+    const auto root = std::filesystem::temp_directory_path() / "dragon_ps1_cue_traversal_test";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const auto sub = root / "disc_dir";
+    std::filesystem::create_directories(sub, ec);
+
+    // Create a file outside `disc_dir` that a malicious .cue attempts to reference.
+    const auto outside_bin = root / "outside_track.bin";
+    {
+        std::vector<uint8_t> dummy(18U * 2048U, 0U);
+        std::ofstream out(outside_bin, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(dummy.data()),
+                  static_cast<std::streamsize>(dummy.size()));
+    }
+
+    const char* bad_files[] = {
+        "../outside_track.bin",
+        "..\\outside_track.bin",
+        "/etc/passwd",
+        "C:\\Windows\\win.ini",
+    };
+
+    for (size_t i = 0; i < 4U; ++i) {
+        const auto cue_path = sub / ("bad_" + std::to_string(i) + ".cue");
+        {
+            std::ofstream cue(cue_path);
+            cue << "FILE \"" << bad_files[i] << "\" BINARY\n"
+                << "  TRACK 01 MODE1/2048\n"
+                << "    INDEX 01 00:00:00\n";
+        }
+        LoadedPs1Image img;
+        std::string err;
+        CHECK(!load_ps1_image(cue_path, img, err));
+
+        std::string title;
+        std::string boot_id;
+        std::string sha1;
+        CHECK(!probe_ps1_image(cue_path, title, boot_id, sha1));
+    }
+
+    std::filesystem::remove_all(root, ec);
+}
+
 }  // namespace
 
 int main() {
     test_spu_adpcm_voice();
     test_bios_hle_events_and_pad();
+    test_cue_path_traversal_rejected();
     if (g_failures == 0) {
         std::printf("ps1_spu_bios_unit_tests: ALL PASSED\n");
         return 0;

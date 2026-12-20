@@ -255,6 +255,10 @@ void emit_non_branch_stmt(std::ostringstream& os, const dragon::mips::DecodedMip
             break;
 
         default:
+            // Delegate unsupported opcodes to the interpreter rather than silently treating
+            // them as NOPs (which would corrupt register state on real code).
+            os << indent << "cpu->pc = " << hex32(d.pc) << "; ps1_interp_step(cpu);\n";
+            os << indent << "if (cpu->halted || cpu->vblank_yield) return;\n";
             break;
     }
 }
@@ -287,6 +291,7 @@ std::string branch_cond_expr(const dragon::mips::DecodedMips& d) {
 void emit_function(std::ostringstream& os, const Ps1Function& fn, const Ps1Cfg& cfg) {
     using dragon::mips::MipsOp;
     os << "void " << func_symbol(fn.entry_addr) << "(Ps1CpuState* cpu) {\n";
+    os << "    uint64_t _cycle_slice_start = cpu->cycles;\n";
 
     std::set<uint32_t> skip_ds;
     for (auto it = fn.instructions.begin(); it != fn.instructions.end(); ++it) {
@@ -355,6 +360,13 @@ void emit_function(std::ostringstream& os, const Ps1Function& fn, const Ps1Cfg& 
                        fn.instructions.count(d.target) != 0U) {
                 char lbl[32];
                 std::snprintf(lbl, sizeof(lbl), "L_%08X", d.target);
+                if (d.target <= pc) {
+                    os << "    if (cpu->cycles - _cycle_slice_start >= 500ULL) { cpu->pc = "
+                       << hex32(d.target)
+                       << "; cpu->npc = cpu->pc + 4U; cpu->vblank_yield = 1U; return; }\n";
+                }
+                os << "    if (cpu->vblank_yield) { cpu->pc = " << hex32(d.target)
+                   << "; return; }\n";
                 os << "    goto " << lbl << ";\n";
             } else if (cfg.functions.count(d.target) != 0U) {
                 os << "    " << func_symbol(d.target) << "(cpu); return;\n";
@@ -367,16 +379,46 @@ void emit_function(std::ostringstream& os, const Ps1Function& fn, const Ps1Cfg& 
                 (fn.local_labels.count(d.target) != 0U && fn.instructions.count(d.target) != 0U);
             char lbl[32];
             std::snprintf(lbl, sizeof(lbl), "L_%08X", d.target);
-            if (d.is_call)
-                os << "    cpu->gpr[31] = " << hex32(pc + 8U) << ";\n";
-            os << "    { int _c = (" << cond << ");\n";
-            if (has_ds)
-                emit_non_branch_stmt(os, ds_it->second, "      ");
-            if (is_local)
-                os << "      if (_c) goto " << lbl << "; }\n";
-            else
-                os << "      if (_c) { ps1_runtime_dispatch(cpu, " << hex32(d.target)
-                   << "); return; } }\n";
+            if (d.is_call) {
+                // BLTZAL/BGEZAL: evaluate condition BEFORE writing $ra
+                // (handles rs == $ra where condition reads the old LR value)
+                os << "    { int _c = (" << cond << ");\n";
+                os << "      cpu->gpr[31] = " << hex32(pc + 8U) << ";\n";
+                if (has_ds)
+                    emit_non_branch_stmt(os, ds_it->second, "      ");
+                if (is_local) {
+                    if (d.target <= pc) {
+                        os << "      if (_c && cpu->cycles - _cycle_slice_start >= 500ULL) { cpu->pc = "
+                           << hex32(d.target)
+                           << "; cpu->npc = cpu->pc + 4U; cpu->vblank_yield = 1U; return; }\n";
+                    }
+                    os << "      if (_c) goto " << lbl << "; }\n";
+                } else {
+                    os << "      if (_c) {\n";
+                    os << "          ps1_runtime_dispatch(cpu, " << hex32(d.target) << ");\n";
+                    os << "          if (cpu->halted || cpu->vblank_yield) { cpu->pc = "
+                       << hex32(pc + 8U) << "; cpu->npc = " << hex32(pc + 12U) << "; return; }\n";
+                    os << "      }\n";
+                    os << "    }\n";
+                }
+            } else {
+                os << "    { int _c = (" << cond << ");\n";
+                if (has_ds)
+                    emit_non_branch_stmt(os, ds_it->second, "      ");
+                if (is_local) {
+                    os << "      if (_c) {\n";
+                    if (d.target <= pc) {
+                        os << "          if (cpu->cycles - _cycle_slice_start >= 500ULL) { cpu->pc = "
+                           << hex32(d.target)
+                           << "; cpu->npc = cpu->pc + 4U; cpu->vblank_yield = 1U; return; }\n";
+                    }
+                    os << "          if (cpu->vblank_yield) { cpu->pc = " << hex32(d.target)
+                       << "; return; }\n";
+                    os << "          goto " << lbl << "; } }\n";
+                } else
+                    os << "      if (_c) { ps1_runtime_dispatch(cpu, " << hex32(d.target)
+                       << "); return; } }\n";
+            }
         }
     }
 

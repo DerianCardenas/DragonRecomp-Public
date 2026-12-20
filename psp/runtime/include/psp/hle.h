@@ -8,6 +8,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "dragon/state_io.h"
 #include "psp/cpu_state.h"
 
 namespace dragon::psp {
@@ -82,6 +83,16 @@ public:
     // Resolve a known PSP user-mode NID to its canonical name (or nullptr).
     static const char* nid_name(uint32_t nid) noexcept;
 
+    // Save State v2 peripheral serialization: threads (incl. saved register
+    // context), sync primitives (semas/evflags/mutexes/fpls), alarms/vtimers,
+    // scheduler bookkeeping and vblank/input counters. Open file/directory
+    // handles are NOT reconstructed on load (see tasks.md Spec 007 item 1):
+    // their accounting fields are preserved for inspection, but the host
+    // fstream is left closed after a load_state(), same as a freshly booted
+    // runtime would have it before the guest reopens the file.
+    void save_state(dragon::StateWriter& w) const;
+    bool load_state(dragon::StateReader& r);
+
 private:
     enum class ThreadState : uint8_t {
         Dormant = 0,
@@ -152,6 +163,24 @@ private:
         bool active = false;
     };
 
+    struct HleFpl {
+        int uid = 0;
+        std::string name;
+        uint32_t base_addr = 0;
+        uint32_t block_size = 0;
+        uint32_t block_stride = 0;
+        std::vector<bool> allocated;
+        bool active = false;
+    };
+
+    struct HleAlarm {
+        int uid = 0;
+        int thread_uid = 0;
+        int resume_thread_uid = 0;
+        uint64_t deadline_us = 0;
+        bool active = false;
+    };
+
     struct HleFile {
         int fd = 0;
         bool open = false;
@@ -192,6 +221,8 @@ private:
     std::vector<HleSema> semas_;
     std::vector<HleEventFlag> evflags_;
     std::vector<HleMutex> mutexes_;
+    std::vector<HleFpl> fpls_;
+    std::vector<HleAlarm> alarms_;
     std::vector<HleVTimer> vtimers_;
     std::vector<std::unique_ptr<HleFile>> files_;
     std::vector<HleDir> dirs_;

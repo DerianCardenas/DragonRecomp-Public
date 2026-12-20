@@ -9,7 +9,11 @@
 namespace dragon::psp {
 
 struct RunnerOptions {
+    std::string window_title;
+    std::string expected_sha1;
     std::filesystem::path rom_path;
+    std::filesystem::path save_state_path;
+    std::filesystem::path load_state_path;
     std::filesystem::path dump_ppm_path;
     int headless_frames = 0;
     int scale = 2;  // Default 960x544 window

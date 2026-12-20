@@ -1,9 +1,15 @@
+#include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
+#include "dragon/mips.h"
 #include "psp/loader.h"
+#include "psp/runtime.h"
 
 namespace {
 
@@ -289,12 +295,173 @@ void test_prx_relocations_multi_hi16_and_dedup() {
     }
 }
 
+std::filesystem::path write_temp(const std::string& name, const std::vector<uint8_t>& bytes) {
+    const auto path = std::filesystem::temp_directory_path() / name;
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    return path;
+}
+
+void dump_mips_window(const PspRuntime& runtime, uint32_t center) {
+    for (int32_t offset = -12; offset <= 8; offset += 4) {
+        const uint32_t pc = static_cast<uint32_t>(center + offset);
+        const uint32_t raw = runtime.bus().read32(pc);
+        const auto insn = dragon::mips::decode_mips(raw, pc, dragon::mips::MipsProfile::Allegrex);
+        std::fprintf(stderr, "  %08X: %08X  %s\n", pc, raw,
+                     dragon::mips::format_mips(insn).c_str());
+    }
+}
+
+void test_unterminated_elf_section_name_is_bounded() {
+    auto prx = make_prx(false);
+    const uint32_t shstr_off = vfile(kShstrVa);
+    const uint32_t shstr_size = static_cast<uint32_t>(1 + 10 + 22);
+    prx[shstr_off + shstr_size - 1U] = 'X';
+    LoadedPspImage img{};
+    std::string err;
+    CHECK(load_psp_elf_buffer(prx.data(), prx.size(), img, err));
+    CHECK(img.module_info_addr == 0U);
+}
+
+void test_malformed_cso_headers_rejected_before_allocation() {
+    auto check_rejected = [](uint64_t total_bytes, uint32_t block_size) {
+        std::vector<uint8_t> cso(40U, 0U);
+        std::memcpy(cso.data(), "CISO", 4U);
+        w32(cso, 4U, 24U);
+        for (uint32_t i = 0; i < 8U; ++i)
+            cso[8U + i] = static_cast<uint8_t>(total_bytes >> (i * 8U));
+        w32(cso, 16U, block_size);
+        const auto path = write_temp("dragon_bad_psp_loader_test.cso", cso);
+        LoadedPspImage img{};
+        std::string err;
+        CHECK(!load_psp_image(path, img, err));
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    };
+
+    check_rejected(4096U, 0U);                              // zero block size
+    check_rejected(0xFFFFFFFFFFFFFFFFULL, 2048U);          // disc-size overflow / cap
+    check_rejected(2ULL * 1024ULL * 1024ULL * 1024ULL + 1U, 2048U); // > 2 GiB cap
+    check_rejected(2048ULL * 1024ULL, 1U);                 // unreasonable block count
+
+    std::vector<uint8_t> cso(10000U, 0U);
+    std::memcpy(cso.data(), "CISO", 4U);
+    w32(cso, 4U, 24U);
+    const uint64_t total_bytes = 17ULL * 2048ULL;
+    for (uint32_t i = 0; i < 8U; ++i)
+        cso[8U + i] = static_cast<uint8_t>(total_bytes >> (i * 8U));
+    w32(cso, 16U, 2048U);
+    w32(cso, 24U + 16U * 4U, 0x80000064U);
+    w32(cso, 24U + 17U * 4U, 0x80001388U);  // Oversized final block span.
+    const auto path = write_temp("dragon_bad_psp_loader_chunk.cso", cso);
+    LoadedPspImage img{};
+    std::string err;
+    CHECK(!load_psp_image(path, img, err));
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+void test_optional_real_psp_rom() {
+    const char* rom = std::getenv("DRAGON_TEST_PSP_ROM");
+    if (!rom || !*rom)
+        return;
+    PspRuntime runtime;
+    std::string err;
+    CHECK(runtime.load_file(rom, err));
+    if (runtime.image().segments.empty()) {
+        std::fprintf(stderr, "PSP ROM smoke test load error: %s\n", err.c_str());
+        return;
+    }
+    for (const auto& imp : runtime.image().imports) {
+        if (imp.stub_addr == 0x08C6ED5CU || imp.stub_addr == 0x08C6ED70U ||
+            imp.stub_addr == 0x08C6ED48U || imp.stub_addr == 0x08C6EF60U ||
+            imp.stub_addr == 0x08C6EEE8U || imp.stub_addr == 0x08C6ED78U) {
+            std::fprintf(stderr, "PSP import stub=0x%08X nid=0x%08X module=%s\n",
+                         imp.stub_addr, imp.nid, imp.module_name.c_str());
+        }
+    }
+    if (const char* save_dir = std::getenv("DRAGON_TEST_PSP_SAVE_DIR"); save_dir && *save_dir)
+        runtime.hle().set_save_dir(save_dir);
+    if (runtime.image().disc_total_bytes > 0U) {
+        constexpr uint32_t kDevicePath = 0x0BFFF000U;
+        constexpr uint32_t kUmdPresentReady = 0x22U;
+        const char path[] = "umd0:";
+        runtime.bus().write_bytes(kDevicePath, path, sizeof(path));
+        runtime.cpu().gpr[4] = kDevicePath;
+        runtime.cpu().gpr[5] = 1U;  // read-only
+        runtime.cpu().gpr[6] = 0U;
+        CHECK(runtime.hle().dispatch_nid(runtime, runtime.cpu(), 0x109F50BCU));
+        const uint32_t umd_fd = runtime.cpu().gpr[2];
+        CHECK(static_cast<int32_t>(umd_fd) >= 3);
+        runtime.cpu().gpr[4] = umd_fd;
+        CHECK(runtime.hle().dispatch_nid(runtime, runtime.cpu(), 0x810C4BC3U));
+        CHECK(runtime.cpu().gpr[2] == 0U);
+        CHECK(runtime.hle().dispatch_nid(runtime, runtime.cpu(), 0x6B4A146CU));
+        CHECK(runtime.cpu().gpr[2] == kUmdPresentReady);
+    }
+    if (const char* trace_path = std::getenv("DRAGON_PSP_TRACE_FILE"); trace_path && *trace_path) {
+        if (FILE* trace = std::fopen(trace_path, "a")) {
+            std::fprintf(trace, "preframe seed=%08X slot0=%08X\n",
+                         runtime.bus().read32(0x08CE0FA0U),
+                         runtime.bus().read32(0x08DB8DC0U));
+            for (const auto& segment : runtime.image().segments) {
+                if (0x08DB8DC0U >= segment.vaddr &&
+                    0x08DB8DC4U <= segment.vaddr + segment.memsz) {
+                    const size_t offset = 0x08DB8DC0U - segment.vaddr;
+                    uint32_t initial = 0U;
+                    for (uint32_t byte = 0; byte < 4U && offset + byte < segment.data.size();
+                         ++byte)
+                        initial |= static_cast<uint32_t>(segment.data[offset + byte]) << (byte * 8U);
+                    std::fprintf(trace,
+                                 "segment vaddr=%08X memsz=%08X slot0_offset=%08X "
+                                 "slot0_image=%08X\n",
+                                 segment.vaddr, segment.memsz,
+                                 static_cast<uint32_t>(offset), initial);
+                    break;
+                }
+            }
+            std::fflush(trace);
+            std::fclose(trace);
+        }
+    }
+    uint32_t frame_count = 1U;
+    if (const char* frames = std::getenv("DRAGON_TEST_PSP_FRAMES"); frames && *frames)
+        frame_count = std::clamp(static_cast<uint32_t>(std::strtoul(frames, nullptr, 10)), 1U,
+                                 6000U);
+    for (uint32_t i = 0; i < frame_count && !runtime.hle().exit_requested(); ++i)
+        runtime.run_frame();
+    std::fprintf(stderr,
+                 "PSP smoke trace: frames=%llu/%u pc=0x%08X cycles=%llu halted=%u "
+                 "vblank=%u recomp_calls=%llu interp_fallbacks=%llu ge_commands=%u "
+                 "ge_triangles=%u has_ge_drawn=%u\n",
+                 static_cast<unsigned long long>(runtime.frames_executed()), frame_count,
+                 runtime.cpu().pc, static_cast<unsigned long long>(runtime.cpu().cycles),
+                 runtime.cpu().halted, runtime.cpu().vblank_yield,
+                 static_cast<unsigned long long>(runtime.recomp_calls()),
+                 static_cast<unsigned long long>(runtime.interp_fallbacks()),
+                 runtime.ge().commands_executed(), runtime.ge().triangles_submitted(),
+                 runtime.ge().has_ge_drawn() ? 1U : 0U);
+    dump_mips_window(runtime, runtime.cpu().pc);
+    dump_mips_window(runtime, 0x08BBDA24U);
+    dump_mips_window(runtime, 0x08BBDA40U);
+    dump_mips_window(runtime, 0x08BBDA60U);
+    dump_mips_window(runtime, 0x088FBDC4U);
+    dump_mips_window(runtime, 0x08AEB284U);
+    dump_mips_window(runtime, 0x08AEBA78U);
+    dump_mips_window(runtime, 0x08AEBA8CU);
+    dump_mips_window(runtime, 0x08BBE188U);
+    CHECK(runtime.frames_executed() == frame_count);
+}
+
 }  // namespace
 
 int main() {
     test_module_export_resolves_start();
     test_missing_export_falls_back_to_elf_entry();
     test_prx_relocations_multi_hi16_and_dedup();
+    test_unterminated_elf_section_name_is_bounded();
+    test_malformed_cso_headers_rejected_before_allocation();
+    test_optional_real_psp_rom();
     if (g_failures == 0) {
         std::printf("psp_loader_unit_tests: ALL PASSED\n");
         return 0;

@@ -1,8 +1,11 @@
 #include "dragon/sha1.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <system_error>
 
 namespace dragon {
 
@@ -12,7 +15,7 @@ constexpr uint32_t rotl32(uint32_t value, unsigned int count) {
     return (value << count) | (value >> (32U - count));
 }
 
-void process_block(const uint8_t block[64], uint32_t state[5]) {
+void process_block(const uint8_t block[64], uint32_t state[5]) noexcept {
     uint32_t w[80];
     for (int i = 0; i < 16; ++i) {
         w[i] = (static_cast<uint32_t>(block[i * 4 + 0]) << 24U) |
@@ -63,42 +66,123 @@ void process_block(const uint8_t block[64], uint32_t state[5]) {
 
 }  // namespace
 
-std::string sha1_hex(std::span<const uint8_t> data) {
-    uint32_t state[5] = {
-        0x67452301U, 0xEFCDAB89U, 0x98BADCFEU, 0x10325476U, 0xC3D2E1F0U,
-    };
+Sha1Hasher::Sha1Hasher() noexcept {
+    reset();
+}
 
-    const size_t total_bytes = data.size();
-    size_t offset = 0;
-    while (offset + 64 <= total_bytes) {
-        process_block(data.data() + offset, state);
-        offset += 64;
+void Sha1Hasher::reset() noexcept {
+    state_[0] = 0x67452301U;
+    state_[1] = 0xEFCDAB89U;
+    state_[2] = 0x98BADCFEU;
+    state_[3] = 0x10325476U;
+    state_[4] = 0xC3D2E1F0U;
+    std::memset(buffer_, 0, sizeof(buffer_));
+    buffer_len_ = 0;
+    total_bytes_ = 0;
+}
+
+void Sha1Hasher::update(const uint8_t* data, size_t len) noexcept {
+    if (!data || len == 0U) {
+        return;
     }
+    total_bytes_ += static_cast<uint64_t>(len);
+    size_t offset = 0;
+
+    if (buffer_len_ > 0U) {
+        const size_t take = std::min<size_t>(64U - buffer_len_, len);
+        std::memcpy(buffer_ + buffer_len_, data, take);
+        buffer_len_ += take;
+        offset += take;
+        if (buffer_len_ == 64U) {
+            process_block(buffer_, state_);
+            buffer_len_ = 0;
+        }
+    }
+
+    while (offset + 64U <= len) {
+        process_block(data + offset, state_);
+        offset += 64U;
+    }
+
+    const size_t rem = len - offset;
+    if (rem > 0U) {
+        std::memcpy(buffer_, data + offset, rem);
+        buffer_len_ = rem;
+    }
+}
+
+std::string Sha1Hasher::finalize_hex() const {
+    uint32_t final_state[5] = {
+        state_[0], state_[1], state_[2], state_[3], state_[4],
+    };
 
     uint8_t tail[128];
     std::memset(tail, 0, sizeof(tail));
-    const size_t rem = total_bytes - offset;
-    if (rem > 0) {
-        std::memcpy(tail, data.data() + offset, rem);
+    if (buffer_len_ > 0U) {
+        std::memcpy(tail, buffer_, buffer_len_);
     }
-    tail[rem] = 0x80U;
+    tail[buffer_len_] = 0x80U;
 
-    const size_t pad_blocks = (rem >= 56) ? 2 : 1;
-    const uint64_t bit_len = static_cast<uint64_t>(total_bytes) * 8ULL;
-    const size_t len_offset = pad_blocks * 64 - 8;
+    const size_t pad_blocks = (buffer_len_ >= 56U) ? 2U : 1U;
+    const uint64_t bit_len = total_bytes_ * 8ULL;
+    const size_t len_offset = pad_blocks * 64U - 8U;
     for (int i = 0; i < 8; ++i) {
-        tail[len_offset + i] = static_cast<uint8_t>((bit_len >> ((7 - i) * 8)) & 0xFFU);
+        tail[len_offset + static_cast<size_t>(i)] =
+            static_cast<uint8_t>((bit_len >> ((7 - i) * 8)) & 0xFFU);
     }
 
-    process_block(tail, state);
-    if (pad_blocks == 2) {
-        process_block(tail + 64, state);
+    process_block(tail, final_state);
+    if (pad_blocks == 2U) {
+        process_block(tail + 64, final_state);
     }
 
     char hex[41];
-    std::snprintf(hex, sizeof(hex), "%08x%08x%08x%08x%08x", state[0], state[1], state[2], state[3],
-                  state[4]);
+    std::snprintf(hex, sizeof(hex), "%08x%08x%08x%08x%08x", final_state[0], final_state[1],
+                  final_state[2], final_state[3], final_state[4]);
     return std::string(hex, 40);
+}
+
+std::string sha1_hex(std::span<const uint8_t> data) {
+    Sha1Hasher hasher;
+    hasher.update(data);
+    return hasher.finalize_hex();
+}
+
+std::string sha1_file_hex(const std::filesystem::path& path, uint64_t skip_offset) {
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec) || !std::filesystem::is_regular_file(path, ec) || ec) {
+        return {};
+    }
+    const uint64_t fsize = std::filesystem::file_size(path, ec);
+    if (ec || skip_offset > fsize) {
+        return {};
+    }
+
+    std::ifstream file(path, std::ios::binary);
+    if (!file) {
+        return {};
+    }
+    if (skip_offset > 0U) {
+        file.seekg(static_cast<std::streamoff>(skip_offset), std::ios::beg);
+        if (!file) {
+            return {};
+        }
+    }
+
+    static constexpr size_t kChunkSize = 64U * 1024U;
+    std::array<uint8_t, kChunkSize> chunk{};
+    Sha1Hasher hasher;
+    while (file) {
+        file.read(reinterpret_cast<char*>(chunk.data()), static_cast<std::streamsize>(chunk.size()));
+        const std::streamsize got = file.gcount();
+        if (got > 0) {
+            hasher.update(chunk.data(), static_cast<size_t>(got));
+        }
+    }
+    if (!file.eof() && file.bad()) {
+        return {};
+    }
+    return hasher.finalize_hex();
 }
 
 }  // namespace dragon

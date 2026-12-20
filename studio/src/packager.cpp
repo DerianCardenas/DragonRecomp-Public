@@ -52,6 +52,41 @@ std::string sanitize_name(const std::string& name) {
     return safe_name;
 }
 
+// Encodes `MACRO_NAME="<value>"` as a safe CMake double-quoted argument for
+// target_compile_definitions():
+//   1) Escapes `\` and `"` inside `value` to form a valid C99/C++20 string literal.
+//   2) Escapes `\`, `"`, `$` (preventing ${VAR} expansion), and `;` (preventing CMake
+//      COMPILE_DEFINITIONS list splitting) inside the outer CMake quoted argument.
+std::string cmake_quoted_c_def(std::string_view macro_name, std::string_view value) {
+    std::string c_lit = "\"";
+    for (char ch : value) {
+        if (ch == '\r' || ch == '\n') {
+            c_lit.push_back(' ');
+        } else if (ch == '\\' || ch == '"') {
+            c_lit.push_back('\\');
+            c_lit.push_back(ch);
+        } else {
+            c_lit.push_back(ch);
+        }
+    }
+    c_lit.push_back('"');
+
+    const std::string def = std::string(macro_name) + "=" + c_lit;
+    std::string cmake_q = "\"";
+    for (char ch : def) {
+        if (ch == '\\' || ch == '"' || ch == '$') {
+            cmake_q.push_back('\\');
+            cmake_q.push_back(ch);
+        } else if (ch == ';') {
+            cmake_q += "\\\\;";
+        } else {
+            cmake_q.push_back(ch);
+        }
+    }
+    cmake_q.push_back('"');
+    return cmake_q;
+}
+
 }  // namespace
 
 bool Packager::find_system_sdl3_library(std::filesystem::path& out_path) {
@@ -275,6 +310,12 @@ bool Packager::create_standalone_cmake(const std::filesystem::path& path,
         return false;
     }
 
+    const RomPlatform plat = options.rom_info.platform;
+    const bool needs_gpu3d = (plat == RomPlatform::NintendoDS || plat == RomPlatform::PSP);
+    const bool needs_mips = (plat == RomPlatform::PSP || plat == RomPlatform::PS1);
+    const bool needs_zlib = (plat == RomPlatform::PSP);
+    const bool needs_sms_psg = (plat == RomPlatform::Genesis);
+
     out << "cmake_minimum_required(VERSION 3.25)\n"
         << "project(" << safe_name << " LANGUAGES C CXX)\n\n"
         << "set(CMAKE_C_STANDARD 99)\n"
@@ -292,9 +333,26 @@ bool Packager::create_standalone_cmake(const std::filesystem::path& path,
         << "find_package(SDL3 CONFIG QUIET)\n"
         << "if(NOT SDL3_FOUND)\n"
         << "  find_package(SDL3 REQUIRED)\n"
-        << "endif()\n\n"
-        << "file(GLOB RECOMP_SOURCES \"src/*.c\")\n"
-        << "file(GLOB RUNTIME_SOURCES \"src/runtime/*.cpp\" \"src/common/*.cpp\")\n\n"
+        << "endif()\n\n";
+
+    if (needs_zlib) {
+        out << "find_package(ZLIB QUIET)\n\n";
+    }
+
+    out << "file(GLOB RECOMP_SOURCES \"src/*.c\")\n"
+        << "file(GLOB RUNTIME_SOURCES\n"
+        << "  \"src/runtime/*.cpp\"\n"
+        << "  \"src/common/*.cpp\"\n";
+    if (needs_gpu3d) {
+        out << "  \"src/gpu3d/*.cpp\"\n";
+    }
+    if (needs_mips) {
+        out << "  \"src/mips/*.cpp\"\n";
+    }
+    if (needs_sms_psg) {
+        out << "  \"src/extra/*.cpp\"\n";
+    }
+    out << ")\n\n"
         << "add_executable(" << safe_name << "\n"
         << "  \"src/game_main.cpp\"\n"
         << "  ${RECOMP_SOURCES}\n"
@@ -306,13 +364,25 @@ bool Packager::create_standalone_cmake(const std::filesystem::path& path,
         << "  \"third_party/tomlplusplus\"\n"
         << ")\n\n"
         << "target_compile_definitions(" << safe_name << " PRIVATE\n"
-        << "  DRAGON_GAME_TITLE=\"" << options.rom_info.clean_name << "\"\n"
-        << "  DRAGON_DEFAULT_ROM_PATH=\"" << options.rom_info.file_path.generic_string() << "\"\n"
-        << "  DRAGON_DEFAULT_ROM_SHA1=\"" << options.rom_info.sha1 << "\"\n"
+        << "  " << cmake_quoted_c_def("DRAGON_GAME_TITLE", options.rom_info.clean_name) << "\n"
+        << "  "
+        << cmake_quoted_c_def("DRAGON_DEFAULT_ROM_PATH",
+                              options.rom_info.file_path.generic_string())
+        << "\n"
+        << "  " << cmake_quoted_c_def("DRAGON_DEFAULT_ROM_SHA1", options.rom_info.sha1) << "\n"
         << "  DRAGON_HAVE_SDL3=1\n"
         << ")\n\n"
-        << "target_link_libraries(" << safe_name << " PRIVATE SDL3::SDL3)\n"
-        << "if(WIN32)\n"
+        << "target_link_libraries(" << safe_name << " PRIVATE SDL3::SDL3)\n";
+
+    if (needs_zlib) {
+        out << "if(ZLIB_FOUND)\n"
+            << "  target_compile_definitions(" << safe_name << " PRIVATE DRAGON_HAVE_ZLIB=1)\n"
+            << "  target_link_libraries(" << safe_name << " PRIVATE ZLIB::ZLIB)\n"
+            << "endif()\n";
+    }
+
+    out << "if(WIN32)\n"
+        << "  target_link_libraries(" << safe_name << " PRIVATE shell32)\n"
         << "  set_target_properties(" << safe_name
         << " PROPERTIES WIN32_EXECUTABLE TRUE SUFFIX \".exe\")\n"
         << "endif()\n";
@@ -516,6 +586,76 @@ bool Packager::bundle_runtime_sources(const std::filesystem::path& dest_dir,
                                        std::filesystem::copy_options::overwrite_existing);
         }
 
+        // Copy shared 3D rasterizer (common/gpu3d) when required by NDS or PSP
+        if (options.rom_info.platform == RomPlatform::NintendoDS ||
+            options.rom_info.platform == RomPlatform::PSP) {
+            std::filesystem::create_directories(dest_dir / "src" / "gpu3d");
+            const auto gpu3d_inc = repo / "common" / "gpu3d" / "include" / "dragon";
+            if (std::filesystem::exists(gpu3d_inc)) {
+                for (const auto& entry : std::filesystem::directory_iterator(gpu3d_inc)) {
+                    if (entry.is_regular_file()) {
+                        std::filesystem::copy_file(
+                            entry.path(),
+                            dest_dir / "include" / "dragon" / entry.path().filename(),
+                            std::filesystem::copy_options::overwrite_existing);
+                    }
+                }
+            }
+            const auto gpu3d_src = repo / "common" / "gpu3d" / "src";
+            if (std::filesystem::exists(gpu3d_src)) {
+                for (const auto& entry : std::filesystem::directory_iterator(gpu3d_src)) {
+                    if (entry.is_regular_file() && entry.path().extension() == ".cpp") {
+                        std::filesystem::copy_file(
+                            entry.path(), dest_dir / "src" / "gpu3d" / entry.path().filename(),
+                            std::filesystem::copy_options::overwrite_existing);
+                    }
+                }
+            }
+        }
+
+        // Copy shared MIPS decoder (common/mips) when required by PSP or PS1
+        if (options.rom_info.platform == RomPlatform::PSP ||
+            options.rom_info.platform == RomPlatform::PS1) {
+            std::filesystem::create_directories(dest_dir / "src" / "mips");
+            const auto mips_inc = repo / "common" / "mips" / "include" / "dragon";
+            if (std::filesystem::exists(mips_inc)) {
+                for (const auto& entry : std::filesystem::directory_iterator(mips_inc)) {
+                    if (entry.is_regular_file()) {
+                        std::filesystem::copy_file(
+                            entry.path(),
+                            dest_dir / "include" / "dragon" / entry.path().filename(),
+                            std::filesystem::copy_options::overwrite_existing);
+                    }
+                }
+            }
+            const auto mips_src = repo / "common" / "mips" / "src";
+            if (std::filesystem::exists(mips_src)) {
+                for (const auto& entry : std::filesystem::directory_iterator(mips_src)) {
+                    if (entry.is_regular_file() && entry.path().extension() == ".cpp") {
+                        std::filesystem::copy_file(
+                            entry.path(), dest_dir / "src" / "mips" / entry.path().filename(),
+                            std::filesystem::copy_options::overwrite_existing);
+                    }
+                }
+            }
+        }
+
+        // Copy SN76489 PSG from sms/runtime when required by Genesis / Mega Drive
+        if (options.rom_info.platform == RomPlatform::Genesis) {
+            std::filesystem::create_directories(dest_dir / "include" / "sms");
+            std::filesystem::create_directories(dest_dir / "src" / "extra");
+            const auto sms_psg_h = repo / "sms" / "runtime" / "include" / "sms" / "psg.h";
+            const auto sms_psg_cpp = repo / "sms" / "runtime" / "src" / "psg.cpp";
+            if (std::filesystem::exists(sms_psg_h)) {
+                std::filesystem::copy_file(sms_psg_h, dest_dir / "include" / "sms" / "psg.h",
+                                           std::filesystem::copy_options::overwrite_existing);
+            }
+            if (std::filesystem::exists(sms_psg_cpp)) {
+                std::filesystem::copy_file(sms_psg_cpp, dest_dir / "src" / "extra" / "sms_psg.cpp",
+                                           std::filesystem::copy_options::overwrite_existing);
+            }
+        }
+
         // Copy platform runtime headers & sources
         const auto runtime_inc = repo / platform_str / "runtime" / "include" / platform_str;
         if (std::filesystem::exists(runtime_inc)) {
@@ -591,7 +731,10 @@ bool Packager::bundle_runtime_sources(const std::filesystem::path& dest_dir,
                 gen_src_dir = candidate;
             }
         }
-        if (gen_src_dir.empty()) {
+        if (gen_src_dir.empty() && !options.rom_info.sha1.empty() &&
+            options.rom_info.sha1.find("..") == std::string::npos &&
+            options.rom_info.sha1.find('/') == std::string::npos &&
+            options.rom_info.sha1.find('\\') == std::string::npos) {
             const auto candidate =
                 repo / "build" / "studio_cache" / options.rom_info.sha1 / "generated";
             if (std::filesystem::exists(candidate)) {

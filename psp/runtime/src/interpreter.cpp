@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "dragon/mips.h"
@@ -550,6 +552,21 @@ void exec_non_branch(PspRuntime& rt, PspCpuState& cpu,
         case MipsOp::Sw: {
             const uint32_t addr =
                 cpu.gpr[d.rs] + static_cast<uint32_t>(static_cast<int32_t>(d.simm));
+            if (addr == 0x08DB8DC0U || addr == 0x08CE0FA0U) {
+                if (const char* trace_path = std::getenv("DRAGON_PSP_TRACE_FILE");
+                    trace_path && *trace_path) {
+                    if (FILE* trace = std::fopen(trace_path, "a")) {
+                        std::fprintf(trace,
+                                     "store pc=%08X addr=%08X value=%08X rt=%u ra=%08X "
+                                     "a0=%08X a1=%08X a2=%08X s7=%08X s5=%08X\n",
+                                     cpu.pc, addr, cpu.gpr[d.rt], d.rt, cpu.gpr[31],
+                                     cpu.gpr[4], cpu.gpr[5], cpu.gpr[6], cpu.gpr[23],
+                                     cpu.gpr[21]);
+                        std::fflush(trace);
+                        std::fclose(trace);
+                    }
+                }
+            }
             bus.write32(addr, cpu.gpr[d.rt]);
             break;
         }
@@ -707,6 +724,56 @@ void PspInterpreter::exec_single_non_branch(PspRuntime& rt, PspCpuState& cpu, ui
 void PspInterpreter::step(PspRuntime& rt, PspCpuState& cpu) noexcept {
     using dragon::mips::MipsOp;
     const uint32_t pc = cpu.pc;
+    if ((pc >= 0x08C6BBD0U && pc <= 0x08C6BBF0U) ||
+        (pc >= 0x08BB3080U && pc <= 0x08BB30E0U) ||
+        (pc >= 0x08BBE188U && pc <= 0x08BBE260U) ||
+        pc == 0x088FBDBCU || pc == 0x08BBDA24U || pc == 0x08BBDA50U ||
+        pc == 0x08BBCAA0U || pc == 0x08BBD468U || pc == 0x08BBD5D4U ||
+        pc == 0x08BBD10CU || pc == 0x08BBDA6CU) {
+        if (const char* trace_path = std::getenv("DRAGON_PSP_TRACE_FILE");
+            trace_path && *trace_path) {
+            if (FILE* trace = std::fopen(trace_path, "a")) {
+                std::fprintf(trace,
+                             "step pc=%08X a0=%08X a1=%08X a2=%08X a3=%08X v0=%08X "
+                             "s0=%08X s1=%08X s2=%08X s3=%08X s4=%08X s5=%08X "
+                             "s6=%08X s7=%08X t0=%08X t1=%08X t2=%08X t3=%08X "
+                             "ra=%08X\n",
+                             pc, cpu.gpr[4], cpu.gpr[5], cpu.gpr[6], cpu.gpr[7], cpu.gpr[2],
+                             cpu.gpr[16], cpu.gpr[17], cpu.gpr[18], cpu.gpr[19], cpu.gpr[20],
+                             cpu.gpr[21], cpu.gpr[22], cpu.gpr[23], cpu.gpr[8], cpu.gpr[9],
+                             cpu.gpr[10], cpu.gpr[11], cpu.gpr[31]);
+                if ((pc >= 0x08C6BBD0U && pc <= 0x08C6BBF0U) ||
+                    (pc >= 0x08BBE188U && pc <= 0x08BBE260U) ||
+                    (pc >= 0x08BB3080U && pc <= 0x08BB30E0U)) {
+                    std::fprintf(trace, "trace_insn=%08X raw=%08X\n", pc,
+                                 rt.bus().read32(pc));
+                }
+                if (pc == 0x08BBD10CU) {
+                    const uint32_t table_seed = rt.bus().read32(0x08CE0FA0U);
+                    const uint32_t table_index = table_seed & 0x3FU;
+                    const uint32_t slot_addr = 0x08DB8DC0U + table_index * 4U;
+                    std::fprintf(trace,
+                                 "lookup seed_addr=08CE0FA0 seed=%08X index=%u "
+                                 "slot_addr=%08X slot=%08X\n",
+                                 table_seed, table_index, slot_addr, rt.bus().read32(slot_addr));
+                }
+                if (pc == 0x08BBDA6CU) {
+                    const uint32_t next_off = cpu.gpr[6] ? 20U : 16U;
+                    uint32_t node = rt.bus().read32(cpu.gpr[4] + (cpu.gpr[6] ? 36U : 32U));
+                    std::fprintf(trace, "callee_first=%08X next_off=%u\n", node, next_off);
+                    for (uint32_t i = 0; i < 8U && node != 0U; ++i) {
+                        const uint32_t key = rt.bus().read32(node + 4U);
+                        const uint32_t next = rt.bus().read32(node + next_off);
+                        std::fprintf(trace, "callee_node[%u]=%08X key=%08X next=%08X\n", i,
+                                     node, key, next);
+                        node = next;
+                    }
+                }
+                std::fflush(trace);
+                std::fclose(trace);
+            }
+        }
+    }
     const uint32_t raw = rt.bus().read32(pc);
     const auto d = dragon::mips::decode_mips(raw, pc, dragon::mips::MipsProfile::Allegrex);
 
@@ -825,12 +892,27 @@ void PspInterpreter::step(PspRuntime& rt, PspCpuState& cpu) noexcept {
 uint64_t PspInterpreter::run_slice(PspRuntime& rt, PspCpuState& cpu,
                                    uint64_t max_instructions) noexcept {
     uint64_t executed = 0;
+    static uint32_t s7_trace_events = 0U;
     while (executed < max_instructions && !cpu.halted && !cpu.vblank_yield) {
         if (cpu.pc == 0x08800000U || cpu.pc == 0U) {
             cpu.halted = 1U;
             break;
         }
+        const uint32_t instr_pc = cpu.pc;
+        const uint32_t old_s7 = cpu.gpr[23];
         step(rt, cpu);
+        if (old_s7 != cpu.gpr[23] && s7_trace_events < 50000U) {
+            if (const char* trace_path = std::getenv("DRAGON_PSP_TRACE_FILE");
+                trace_path && *trace_path) {
+                if (FILE* trace = std::fopen(trace_path, "a")) {
+                    std::fprintf(trace, "s7change pc=%08X old=%08X new=%08X nextpc=%08X ra=%08X\n",
+                                 instr_pc, old_s7, cpu.gpr[23], cpu.pc, cpu.gpr[31]);
+                    std::fflush(trace);
+                    std::fclose(trace);
+                }
+            }
+            ++s7_trace_events;
+        }
         ++executed;
     }
     return executed;

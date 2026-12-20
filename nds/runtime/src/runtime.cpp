@@ -62,6 +62,8 @@ uint32_t nds_cp15_read(NdsCpuState* cpu, uint32_t cn, uint32_t cm, uint32_t cp) 
 }
 
 void nds_cp15_write(NdsCpuState* cpu, uint32_t cn, uint32_t cm, uint32_t cp, uint32_t value) {
+    constexpr uint64_t kMaxDtcmSize = 16ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kMaxItcmSize = 32ULL * 1024ULL * 1024ULL;
     if (cn == 1U && cm == 0U && cp == 0U) {
         cpu->cp15_ctrl = (cpu->cp15_ctrl & ~0x000FF085U) | (value & 0x000FF085U);
     } else if (cn == 7U && cm == 0U && cp == 4U) {
@@ -71,11 +73,21 @@ void nds_cp15_write(NdsCpuState* cpu, uint32_t cn, uint32_t cm, uint32_t cp, uin
         cpu->cp15_dtcm_reg = value;
         cpu->dtcm_base = value & 0xFFFFF000U;
         const uint32_t shift = (value >> 1U) & 0x1FU;
-        cpu->dtcm_size = (shift >= 3U) ? (512U << shift) : 0x4000U;
+        const uint64_t size = 512ULL << shift;
+        if (shift < 3U) {
+            cpu->dtcm_size = 0x4000U;
+        } else if (size <= kMaxDtcmSize) {
+            cpu->dtcm_size = static_cast<uint32_t>(size);
+        }
     } else if (cn == 9U && cm == 1U && cp == 1U) {
         cpu->cp15_itcm_reg = value;
         const uint32_t shift = (value >> 1U) & 0x1FU;
-        cpu->itcm_size = (shift >= 3U) ? (512U << shift) : 0x8000U;
+        const uint64_t size = 512ULL << shift;
+        if (shift < 3U) {
+            cpu->itcm_size = 0x8000U;
+        } else if (size <= kMaxItcmSize) {
+            cpu->itcm_size = static_cast<uint32_t>(size);
+        }
     }
 }
 
@@ -118,10 +130,14 @@ uint32_t nds_runtime_step(NdsCpuState* cpu) {
 }
 
 void nds_runtime_dispatch(NdsCpuState* cpu, uint32_t target, uint32_t from_pc) {
-    (void)from_pc;
     auto* bus = static_cast<dragon::nds::Bus*>(cpu->bus);
-    cpu->thumb = static_cast<uint8_t>(target & 1U);
-    cpu->r[15] = cpu->thumb ? (target & ~1U) : (target & ~3U);
+    const bool caller_thumb = cpu->thumb != 0U;
+    const uint32_t caller_lr = cpu->r[14];
+    const uint32_t caller_lr_pc = caller_lr & ~1U;
+    const bool caller_lr_thumb = (caller_lr & 1U) != 0U;
+    const bool target_thumb = (target & 1U) != 0U;
+    cpu->thumb = static_cast<uint8_t>(target_thumb);
+    cpu->r[15] = target_thumb ? (target & ~1U) : (target & ~3U);
 
     if (bus->recomp_mode()) {
         if (NdsRecompFunc fn = bus->lookup_recomp_function(cpu->r[15], cpu->thumb != 0U)) {
@@ -129,8 +145,46 @@ void nds_runtime_dispatch(NdsCpuState* cpu, uint32_t target, uint32_t from_pc) {
             return;
         }
     }
-    // Target is in dynamically modified RAM (BLZ decompressed / overlay / ITCM):
-    // leave cpu->r[15] at target and return so run_frame() executes it cleanly.
+
+    // Identify calls so dynamic code can be interpreted through its return.
+    // BL/BLX immediate, BLX register, and Thumb BL/BLX use LR as the return token.
+    bool is_call = false;
+    if (caller_thumb) {
+        const uint16_t first = bus->arm9_read16(from_pc, cpu);
+        const uint16_t second = bus->arm9_read16(from_pc + 2U, cpu);
+        is_call = (first & 0xF800U) == 0xF000U &&
+                  ((second & 0xF800U) == 0xF800U || (second & 0xF800U) == 0xE800U);
+    } else {
+        const uint32_t insn = bus->arm9_read32(from_pc, cpu);
+        const uint32_t cond = insn >> 28U;
+        is_call = ((cond != 0xFU) && ((insn & 0x0E000000U) == 0x0A000000U) &&
+                   ((insn & 0x01000000U) != 0U)) ||
+                  ((cond == 0xFU) && ((insn & 0xFE000000U) == 0xFA000000U)) ||
+                  ((insn & 0x0FFFFFF0U) == 0x012FFF30U);
+    }
+    // Target not compiled (overlay, ITCM, BLZ-decompressed code): interpret it
+    // until the call's LR token is reached, the CPU halts, or execution hands
+    // back to another compiled entry point.
+    constexpr int kMaxSteps = 2000000;
+    for (int i = 0; i < kMaxSteps && cpu->halted != 2U && !cpu->halted; ++i) {
+        if (is_call && cpu->r[15] == caller_lr_pc && (cpu->thumb != 0U) == caller_lr_thumb)
+            return;
+        // Poll event queue periodically
+        if ((i & 0x3FF) == 0U)
+            bus->sync_arm9_cycles(cpu->cycles, *cpu);
+        dragon::nds::cpu_step(*cpu, *bus);
+        // If we have arrived at a compiled function, hand off to it
+        if (bus->recomp_mode()) {
+            if (NdsRecompFunc fn = bus->lookup_recomp_function(cpu->r[15], cpu->thumb != 0U)) {
+                fn(cpu);
+                if (is_call && cpu->r[15] == caller_lr_pc &&
+                    (cpu->thumb != 0U) == caller_lr_thumb)
+                    return;
+                if (!is_call)
+                    return;
+            }
+        }
+    }
 }
 
 }  // extern "C"

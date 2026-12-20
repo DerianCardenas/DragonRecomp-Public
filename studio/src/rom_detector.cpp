@@ -1,8 +1,11 @@
 #include "studio/rom_detector.h"
 
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <cstring>
 #include <fstream>
+#include <system_error>
 #include <vector>
 
 #include "dragon/file_io.h"
@@ -47,24 +50,31 @@ RomInfo detect_rom(const std::filesystem::path& path) {
     RomInfo info;
     info.file_path = std::filesystem::absolute(path);
 
-    if (!std::filesystem::exists(path) || !std::filesystem::is_regular_file(path)) {
+    std::error_code fs_ec;
+    if (!std::filesystem::exists(path, fs_ec) || !std::filesystem::is_regular_file(path, fs_ec) ||
+        fs_ec) {
         return info;
     }
+    const uint64_t raw_file_size = std::filesystem::file_size(path, fs_ec);
+    if (fs_ec || raw_file_size == 0ULL) {
+        return info;
+    }
+
+    std::string ext_low = path.extension().string();
+    std::transform(ext_low.begin(), ext_low.end(), ext_low.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 
     // 0. Check PlayStation 1 (.cue / .bin / .iso / .psexe / .psx / .exe) and
     //    PlayStation Portable (.iso / .cso / .pbp / .elf / .prx) via streaming probes
     //    so multi-hundred-MB CD/UMD images are detected instantly without loading into RAM.
     {
-        std::string ext_low = path.extension().string();
-        std::transform(ext_low.begin(), ext_low.end(), ext_low.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         if (ext_low == ".cue" || ext_low == ".bin" || ext_low == ".iso" || ext_low == ".psexe" ||
             ext_low == ".psx" || ext_low == ".exe") {
             std::string ps1_title, ps1_boot, ps1_sha1;
             if (dragon::ps1::probe_ps1_image(path, ps1_title, ps1_boot, ps1_sha1)) {
                 info.platform = RomPlatform::PS1;
-                info.file_size = static_cast<size_t>(std::filesystem::file_size(path));
-                info.rom_size_kb = info.file_size / 1024U;
+                info.file_size = static_cast<size_t>(raw_file_size);
+                info.rom_size_kb = static_cast<size_t>(raw_file_size / 1024ULL);
                 info.internal_title = ps1_title.empty() ? clean_title_from_path(path) : ps1_title;
                 info.clean_name = clean_title_from_path(path);
                 info.game_code = ps1_boot;
@@ -79,8 +89,8 @@ RomInfo detect_rom(const std::filesystem::path& path) {
             const bool loaded = dragon::psp::load_psp_image(path, psp_img, psp_err);
             if (loaded || psp_img.encrypted_eboot) {
                 info.platform = RomPlatform::PSP;
-                info.file_size = static_cast<size_t>(std::filesystem::file_size(path));
-                info.rom_size_kb = info.file_size / 1024U;
+                info.file_size = static_cast<size_t>(raw_file_size);
+                info.rom_size_kb = static_cast<size_t>(raw_file_size / 1024ULL);
                 info.internal_title =
                     psp_img.title.empty() ? clean_title_from_path(path) : psp_img.title;
                 info.clean_name = clean_title_from_path(path);
@@ -89,9 +99,141 @@ RomInfo detect_rom(const std::filesystem::path& path) {
                 return info;
             }
         }
+
+        // Disc/executable formats that failed PS1/PSP streaming probes cannot be 8/16/32-bit
+        // cartridges: return immediately instead of reading potentially gigabyte-sized files.
+        if (ext_low == ".iso" || ext_low == ".cso" || ext_low == ".cue" || ext_low == ".pbp" ||
+            ext_low == ".psexe" || ext_low == ".psx" || ext_low == ".elf" || ext_low == ".prx" ||
+            ext_low == ".exe") {
+            return info;
+        }
     }
 
-    const auto data = dragon::read_binary_file(path);
+    // 0.5. Streaming header probe for Nintendo DS (.nds up to 512 MiB) so large NDS images
+    //      are hashed in 64 KiB chunks without loading hundreds of megabytes into RAM.
+    if (ext_low == ".nds" && raw_file_size >= 0x200ULL) {
+        std::array<uint8_t, 0x200> nds_hdr{};
+        std::ifstream nds_in(path, std::ios::binary);
+        if (nds_in &&
+            nds_in.read(reinterpret_cast<char*>(nds_hdr.data()),
+                        static_cast<std::streamsize>(nds_hdr.size()))) {
+            auto rd32 = [&](size_t o) -> uint32_t {
+                return static_cast<uint32_t>(nds_hdr[o]) |
+                       (static_cast<uint32_t>(nds_hdr[o + 1]) << 8U) |
+                       (static_cast<uint32_t>(nds_hdr[o + 2]) << 16U) |
+                       (static_cast<uint32_t>(nds_hdr[o + 3]) << 24U);
+            };
+            const uint32_t arm9_off = rd32(0x020);
+            const uint32_t arm9_sz = rd32(0x02C);
+            const uint32_t arm7_off = rd32(0x030);
+            const uint32_t arm7_sz = rd32(0x03C);
+            if (arm9_sz > 0U && arm7_sz > 0U &&
+                static_cast<uint64_t>(arm9_off) + arm9_sz <= raw_file_size &&
+                static_cast<uint64_t>(arm7_off) + arm7_sz <= raw_file_size) {
+                info.platform = RomPlatform::NintendoDS;
+                info.file_size = static_cast<size_t>(raw_file_size);
+                info.rom_size_kb = static_cast<size_t>(raw_file_size / 1024ULL);
+                info.internal_title = sanitize_internal_title(
+                    std::string_view(reinterpret_cast<const char*>(nds_hdr.data()), 12));
+                info.game_code = sanitize_internal_title(
+                    std::string_view(reinterpret_cast<const char*>(nds_hdr.data() + 0x0C), 4));
+                if (info.internal_title.empty()) {
+                    info.internal_title = clean_title_from_path(path);
+                }
+                info.clean_name = clean_title_from_path(path);
+                info.sha1 = dragon::sha1_file_hex(path);
+                return info;
+            }
+        }
+        return info;
+    }
+
+    // Hard cap full-buffer cartridge reads at 64 MiB (max GBA cart is 32 MiB, max Genesis is 16
+    // MiB) to prevent OOM on unrecognized large files.
+    static constexpr uint64_t kMaxCartridgeBytes = 64ULL * 1024ULL * 1024ULL;
+    if (raw_file_size > kMaxCartridgeBytes) {
+        return info;
+    }
+
+    // For ambiguous `.bin` or unknown extensions, inspect a bounded 128 KiB header probe first
+    // before reading multi-megabyte files on the UI thread.
+    const bool is_known_cart_ext =
+        (ext_low == ".nes" || ext_low == ".sms" || ext_low == ".gg" || ext_low == ".pce" ||
+         ext_low == ".sgx" || ext_low == ".md" || ext_low == ".gen" || ext_low == ".smd" ||
+         ext_low == ".sfc" || ext_low == ".smc" || ext_low == ".gba" || ext_low == ".agb" ||
+         ext_low == ".gb" || ext_low == ".gbc");
+    if (!is_known_cart_ext) {
+        static constexpr size_t kProbeSize = 128U * 1024U;
+        const size_t to_probe =
+            static_cast<size_t>(std::min<uint64_t>(raw_file_size, kProbeSize));
+        std::vector<uint8_t> probe(to_probe);
+        std::ifstream pin(path, std::ios::binary);
+        if (!pin || !pin.read(reinterpret_cast<char*>(probe.data()),
+                              static_cast<std::streamsize>(to_probe))) {
+            return info;
+        }
+
+        bool looks_like_cart = false;
+        if (probe.size() >= 16U && probe[0] == 'N' && probe[1] == 'E' && probe[2] == 'S' &&
+            probe[3] == 0x1AU) {
+            looks_like_cart = true;
+        }
+        // Genesis flat ("SEGA" at $100) or SMD interleaved (max 16 MiB)
+        if (raw_file_size <= 16ULL * 1024ULL * 1024ULL) {
+            if (probe.size() >= 0x200U && std::memcmp(probe.data() + 0x100, "SEGA", 4) == 0) {
+                looks_like_cart = true;
+            } else if (raw_file_size >= 512ULL + 16384ULL &&
+                       ((raw_file_size - 512ULL) % 16384ULL) == 0ULL && probe.size() >= 10U &&
+                       probe[8] == 0xAAU && probe[9] == 0xBBU) {
+                looks_like_cart = true;
+            }
+        }
+        // SMS/GG "TMR SEGA"
+        const size_t sms_off =
+            (raw_file_size > 512ULL && (raw_file_size % 16384ULL) == 512ULL) ? 512U : 0U;
+        for (size_t off : {size_t{0x7FF0U}, size_t{0x3FF0U}, size_t{0x1FF0U}}) {
+            if (sms_off + off + 8U <= probe.size() &&
+                std::memcmp(probe.data() + sms_off + off, "TMR SEGA", 8) == 0) {
+                looks_like_cart = true;
+            }
+        }
+        // GBA magic + header checksum
+        if (probe.size() >= 0xC0U && probe[0xB2] == 0x96U && probe[0x03] == 0xEAU) {
+            uint8_t chk = 0;
+            for (size_t i = 0xA0; i <= 0xBC; ++i) {
+                chk = static_cast<uint8_t>(chk - probe[i]);
+            }
+            if (static_cast<uint8_t>(chk - 0x19U) == probe[0xBD]) {
+                looks_like_cart = true;
+            }
+        }
+        // GB/GBC Nintendo logo prefix
+        if (probe.size() >= 0x0150U && probe[0x0104] == 0xCEU && probe[0x0105] == 0xEDU &&
+            probe[0x0106] == 0x66U && probe[0x0107] == 0x66U) {
+            looks_like_cart = true;
+        }
+        // SNES LoROM / HiROM checksum complement within first 64 KiB
+        const size_t snes_smc = ((raw_file_size % 1024ULL) == 512ULL) ? 512U : 0U;
+        for (size_t off : {size_t{0x7FC0U}, size_t{0xFFC0U}}) {
+            if (snes_smc + off + 0x20U <= probe.size()) {
+                const uint16_t csum =
+                    static_cast<uint16_t>(probe[snes_smc + off + 0x1E]) |
+                    (static_cast<uint16_t>(probe[snes_smc + off + 0x1F]) << 8U);
+                const uint16_t comp =
+                    static_cast<uint16_t>(probe[snes_smc + off + 0x1C]) |
+                    (static_cast<uint16_t>(probe[snes_smc + off + 0x1D]) << 8U);
+                if (static_cast<uint16_t>(csum ^ comp) == 0xFFFFU && csum != 0U) {
+                    looks_like_cart = true;
+                }
+            }
+        }
+
+        if (!looks_like_cart) {
+            return info;
+        }
+    }
+
+    const auto data = dragon::try_read_binary_file(path);
     if (data.empty()) {
         return info;
     }

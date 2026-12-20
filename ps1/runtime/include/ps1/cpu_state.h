@@ -67,6 +67,9 @@ void ps1_syscall(Ps1CpuState* cpu, uint32_t code);
 void ps1_bios_call(Ps1CpuState* cpu, uint32_t vector_addr);
 void ps1_runtime_dispatch(Ps1CpuState* cpu, uint32_t target_pc);
 
+/* Execute a single instruction at cpu->pc (used as fallback for unhandled opcodes). */
+void ps1_interp_step(Ps1CpuState* cpu);
+
 #ifdef __cplusplus
 }
 #endif

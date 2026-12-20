@@ -33,8 +33,8 @@ int main(int argc, char** argv) {
 
     // See nes_recomp_game_main.cpp for why this resolves instead of trusting
     // DRAGON_DEFAULT_ROM_PATH directly.
-    const std::filesystem::path resolved_rom =
-        dragon::resolve_rom_path(opts.rom_path, opts.expected_sha1);
+    const std::filesystem::path resolved_rom = dragon::resolve_rom_path(
+        opts.rom_path, opts.expected_sha1, "DRAGON_ROM_DIR", {".gb", ".gbc"});
     if (resolved_rom.empty()) {
         std::fprintf(stderr,
                      "No se encontro el ROM original.\n"

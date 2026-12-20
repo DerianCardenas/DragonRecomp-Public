@@ -2,11 +2,9 @@
 
 #include <algorithm>
 #include <cctype>
-#include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <sstream>
-#include <thread>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -16,6 +14,8 @@
 #include <windows.h>
 #include <wininet.h>
 #endif
+
+#include "dragon/process.h"
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_NO_STDIO
@@ -33,6 +33,31 @@
 namespace dragon::studio {
 
 namespace {
+
+std::string normalize_sha1(std::string_view s) {
+    std::string out(s);
+    std::transform(out.begin(), out.end(), out.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return out;
+}
+
+bool is_https_url(std::string_view url) noexcept {
+    if (url.size() <= 8U) {
+        return false;
+    }
+    const char prefix[9] = "https://";
+    for (size_t i = 0; i < 8U; ++i) {
+        if (std::tolower(static_cast<unsigned char>(url[i])) != prefix[i]) {
+            return false;
+        }
+    }
+    for (char c : url) {
+        if (c == '\0' || c == '\r' || c == '\n' || c == ' ' || c == '\t') {
+            return false;
+        }
+    }
+    return true;
+}
 
 std::string url_encode(std::string_view s) {
     std::ostringstream escaped;
@@ -62,13 +87,77 @@ std::string url_encode(std::string_view s) {
 CoverManager::CoverManager() = default;
 
 CoverManager::~CoverManager() {
+    shutdown();
+}
+
+bool CoverManager::is_valid_sha1(std::string_view sha1) noexcept {
+    if (sha1.size() != 40U) {
+        return false;
+    }
+    for (char c : sha1) {
+        if (!std::isxdigit(static_cast<unsigned char>(c))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void CoverManager::shutdown() {
+    cancel_requested_.store(true);
+    std::thread to_join;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stop_worker_ = true;
+        request_queue_.clear();
+        if (worker_thread_.joinable()) {
+            to_join = std::move(worker_thread_);
+        }
+        worker_started_ = false;
+    }
+    cv_.notify_all();
+    if (to_join.joinable()) {
+        to_join.join();
+    }
+
     std::lock_guard<std::mutex> lock(mutex_);
+    completed_queue_.clear();
+    pending_invalidations_.clear();
+    downloading_.clear();
     for (auto& [sha, tex] : textures_) {
         if (tex) {
             SDL_DestroyTexture(tex);
         }
     }
     textures_.clear();
+}
+
+void CoverManager::drain_invalidations_locked() {
+    for (const auto& sha : pending_invalidations_) {
+        auto it = textures_.find(sha);
+        if (it != textures_.end()) {
+            if (it->second) {
+                SDL_DestroyTexture(it->second);
+            }
+            textures_.erase(it);
+        }
+    }
+    pending_invalidations_.clear();
+}
+
+void CoverManager::pump_main_thread() {
+    std::vector<CompletedDownload> done;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        drain_invalidations_locked();
+        if (!completed_queue_.empty()) {
+            done.swap(completed_queue_);
+        }
+    }
+    for (auto& item : done) {
+        if (item.on_complete) {
+            item.on_complete(item.success, item.path);
+        }
+    }
 }
 
 std::filesystem::path CoverManager::covers_dir() {
@@ -201,6 +290,9 @@ std::vector<std::string> CoverManager::get_candidate_names(const GameEntry& entr
 
 bool CoverManager::download_http_to_file(const std::string& url,
                                          const std::filesystem::path& dest) {
+    if (!is_https_url(url)) {
+        return false;
+    }
     std::error_code ec;
     std::filesystem::create_directories(dest.parent_path(), ec);
 
@@ -209,52 +301,49 @@ bool CoverManager::download_http_to_file(const std::string& url,
     std::wstring wide_dest = dest.wstring();
     DeleteUrlCacheEntryW(wide_url.c_str());
 
-    HRESULT hr = URLDownloadToFileW(NULL, wide_url.c_str(), wide_dest.c_str(), 0, NULL);
+    HRESULT hr = URLDownloadToFileW(nullptr, wide_url.c_str(), wide_dest.c_str(), 0, nullptr);
     if (SUCCEEDED(hr)) {
-        if (std::filesystem::exists(dest) && std::filesystem::file_size(dest, ec) > 0) {
+        if (std::filesystem::exists(dest, ec) && std::filesystem::file_size(dest, ec) > 0) {
             return true;
         }
     }
-    // Fallback to curl.exe
-    std::string cmd = "curl.exe -s -f -L -o \"" + dest.string() + "\" \"" + url + "\"";
-    int ret = std::system(cmd.c_str());
-    return (ret == 0) && std::filesystem::exists(dest) &&
-           (std::filesystem::file_size(dest, ec) > 0);
-#else
-    std::string cmd = "curl -s -f -L -o \"" + dest.string() + "\" \"" + url + "\" >/dev/null 2>&1";
-    int ret = std::system(cmd.c_str());
-    return (ret == 0) && std::filesystem::exists(dest) &&
-           (std::filesystem::file_size(dest, ec) > 0);
 #endif
+    return dragon::download_url_to_file(url, dest);
 }
 
-bool CoverManager::download_cover_async(
-    const GameEntry& entry,
-    std::function<void(bool success, const std::filesystem::path& path)> on_complete) {
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (downloading_.count(entry.sha1) > 0) {
-            return false;
+void CoverManager::worker_loop() {
+    while (true) {
+        DownloadRequest req;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            cv_.wait(lock, [this]() { return stop_worker_ || !request_queue_.empty(); });
+            if (stop_worker_ || cancel_requested_.load()) {
+                return;
+            }
+            req = std::move(request_queue_.front());
+            request_queue_.pop_front();
         }
-        downloading_.insert(entry.sha1);
-    }
 
-    std::thread([this, entry, on_complete]() {
-        const std::string system = get_system_name(entry.platform);
+        const std::string sha = normalize_sha1(req.entry.sha1);
+        const std::string system = get_system_name(req.entry.platform);
         if (system.empty()) {
             std::lock_guard<std::mutex> lock(mutex_);
-            downloading_.erase(entry.sha1);
-            if (on_complete)
-                on_complete(false, {});
-            return;
+            downloading_.erase(sha);
+            if (!stop_worker_ && req.on_complete) {
+                completed_queue_.push_back(CompletedDownload{false, {}, std::move(req.on_complete)});
+            }
+            continue;
         }
 
-        const auto candidates = get_candidate_names(entry);
-        const auto target_file = covers_dir() / (entry.sha1 + ".png");
+        const auto candidates = get_candidate_names(req.entry);
+        const auto target_file = covers_dir() / (sha + ".png");
 
         bool success = false;
         for (const auto& cand : candidates) {
-            std::string url =
+            if (cancel_requested_.load()) {
+                break;
+            }
+            const std::string url =
                 "https://raw.githubusercontent.com/libretro/libretro-thumbnails/master/" +
                 url_encode(system) + "/Named_Boxarts/" + url_encode(cand) + ".png";
             if (download_http_to_file(url, target_file)) {
@@ -265,39 +354,69 @@ bool CoverManager::download_cover_async(
 
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            downloading_.erase(entry.sha1);
+            downloading_.erase(sha);
+            if (stop_worker_ || cancel_requested_.load()) {
+                return;
+            }
             if (success) {
-                auto it = textures_.find(entry.sha1);
-                if (it != textures_.end()) {
-                    if (it->second) {
-                        SDL_DestroyTexture(it->second);
-                    }
-                    textures_.erase(it);
-                }
+                pending_invalidations_.insert(sha);
+            }
+            if (req.on_complete) {
+                completed_queue_.push_back(CompletedDownload{
+                    success, success ? target_file : std::filesystem::path{},
+                    std::move(req.on_complete)});
             }
         }
+    }
+}
 
-        if (on_complete) {
-            on_complete(success, success ? target_file : std::filesystem::path{});
+bool CoverManager::download_cover_async(
+    const GameEntry& entry,
+    std::function<void(bool success, const std::filesystem::path& path)> on_complete) {
+    if (!is_valid_sha1(entry.sha1)) {
+        return false;
+    }
+    const std::string sha = normalize_sha1(entry.sha1);
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (stop_worker_ || cancel_requested_.load() || downloading_.count(sha) > 0) {
+            return false;
         }
-    }).detach();
-
+        downloading_.insert(sha);
+        GameEntry norm_entry = entry;
+        norm_entry.sha1 = sha;
+        request_queue_.push_back(DownloadRequest{std::move(norm_entry), std::move(on_complete)});
+        if (!worker_started_) {
+            worker_thread_ = std::thread(&CoverManager::worker_loop, this);
+            worker_started_ = true;
+        }
+    }
+    cv_.notify_one();
     return true;
 }
 
 std::filesystem::path CoverManager::assign_manual_cover(const std::string& sha1,
                                                         const std::filesystem::path& source_path) {
-    if (!std::filesystem::exists(source_path) || !is_image_file(source_path)) {
+    if (!is_valid_sha1(sha1)) {
+        return {};
+    }
+    const std::string sha = normalize_sha1(sha1);
+    std::error_code ec;
+    if (!std::filesystem::exists(source_path, ec) || !is_image_file(source_path)) {
         return {};
     }
     const auto dir = covers_dir();
-    std::error_code ec;
     std::filesystem::create_directories(dir, ec);
 
     std::string ext = source_path.extension().string();
-    if (ext.empty())
+    for (char& c : ext) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    if (ext.empty()) {
         ext = ".png";
-    const auto target = dir / (sha1 + ext);
+    }
+    const auto target = dir / (sha + ext);
 
     std::filesystem::copy_file(source_path, target,
                                std::filesystem::copy_options::overwrite_existing, ec);
@@ -305,31 +424,38 @@ std::filesystem::path CoverManager::assign_manual_cover(const std::string& sha1,
         return {};
     }
 
-    invalidate(sha1);
+    invalidate(sha);
     return target;
 }
 
 void CoverManager::invalidate(const std::string& sha1) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto it = textures_.find(sha1);
-    if (it != textures_.end()) {
-        if (it->second) {
-            SDL_DestroyTexture(it->second);
-        }
-        textures_.erase(it);
+    if (!is_valid_sha1(sha1)) {
+        return;
     }
+    const std::string sha = normalize_sha1(sha1);
+    std::lock_guard<std::mutex> lock(mutex_);
+    pending_invalidations_.insert(sha);
 }
 
 bool CoverManager::is_downloading(const std::string& sha1) const {
+    if (!is_valid_sha1(sha1)) {
+        return false;
+    }
+    const std::string sha = normalize_sha1(sha1);
     std::lock_guard<std::mutex> lock(mutex_);
-    return downloading_.count(sha1) > 0;
+    return downloading_.count(sha) > 0;
 }
 
 SDL_Texture* CoverManager::get_texture(SDL_Renderer* renderer, const std::string& sha1,
                                        const std::filesystem::path& cover_path) {
+    if (!renderer || !is_valid_sha1(sha1)) {
+        return nullptr;
+    }
+    const std::string sha = normalize_sha1(sha1);
     std::lock_guard<std::mutex> lock(mutex_);
+    drain_invalidations_locked();
 
-    auto it = textures_.find(sha1);
+    auto it = textures_.find(sha);
     if (it != textures_.end()) {
         return it->second;
     }
@@ -342,7 +468,7 @@ SDL_Texture* CoverManager::get_texture(SDL_Renderer* renderer, const std::string
         const auto cdir = covers_dir();
         const std::string exts[] = {".png", ".jpg", ".jpeg", ".bmp", ".webp"};
         for (const auto& ext : exts) {
-            const auto candidate = cdir / (sha1 + ext);
+            const auto candidate = cdir / (sha + ext);
             if (std::filesystem::exists(candidate, ec)) {
                 file_to_load = candidate;
                 break;
@@ -351,24 +477,24 @@ SDL_Texture* CoverManager::get_texture(SDL_Renderer* renderer, const std::string
     }
 
     if (file_to_load.empty()) {
-        textures_[sha1] = nullptr;
+        textures_[sha] = nullptr;
         return nullptr;
     }
 
     std::ifstream stream(file_to_load, std::ios::binary | std::ios::ate);
     if (!stream) {
-        textures_[sha1] = nullptr;
+        textures_[sha] = nullptr;
         return nullptr;
     }
     const std::streamsize size = stream.tellg();
     if (size <= 0) {
-        textures_[sha1] = nullptr;
+        textures_[sha] = nullptr;
         return nullptr;
     }
     stream.seekg(0, std::ios::beg);
     std::vector<uint8_t> buffer(static_cast<size_t>(size));
     if (!stream.read(reinterpret_cast<char*>(buffer.data()), size)) {
-        textures_[sha1] = nullptr;
+        textures_[sha] = nullptr;
         return nullptr;
     }
 
@@ -376,7 +502,7 @@ SDL_Texture* CoverManager::get_texture(SDL_Renderer* renderer, const std::string
     unsigned char* pixels =
         stbi_load_from_memory(buffer.data(), static_cast<int>(buffer.size()), &w, &h, &channels, 4);
     if (!pixels) {
-        textures_[sha1] = nullptr;
+        textures_[sha] = nullptr;
         return nullptr;
     }
 
@@ -388,7 +514,7 @@ SDL_Texture* CoverManager::get_texture(SDL_Renderer* renderer, const std::string
     }
     stbi_image_free(pixels);
 
-    textures_[sha1] = tex;
+    textures_[sha] = tex;
     return tex;
 }
 

@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <string>
 
 #include "nds/bus.h"
 #include "nds/cpu_state.h"
@@ -9,6 +10,8 @@
 namespace dragon::nds {
 
 struct RunnerOptions {
+    std::string window_title;
+    std::string expected_sha1;
     std::filesystem::path rom_path;
     std::filesystem::path save_path;
     std::filesystem::path load_state_path;

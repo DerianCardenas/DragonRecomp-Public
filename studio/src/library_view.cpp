@@ -21,6 +21,7 @@
 #endif
 
 #include "dragon/config.h"
+#include "dragon/process.h"
 #include "imgui.h"
 #include "studio/app.h"
 #include "studio/cover_manager.h"
@@ -168,18 +169,7 @@ void draw_pill(ImDrawList* dl, ImVec2 pos, const char* text, ImU32 bg, ImU32 fg)
 }
 
 void open_dir_in_os(const std::filesystem::path& folder) {
-    if (folder.empty() || !std::filesystem::exists(folder)) {
-        return;
-    }
-#if defined(_WIN32)
-    std::string cmd = "explorer \"" + folder.string() + "\"";
-    int ret = std::system(cmd.c_str());
-    (void)ret;
-#else
-    std::string cmd = "xdg-open \"" + folder.string() + "\" >/dev/null 2>&1 &";
-    int ret = std::system(cmd.c_str());
-    (void)ret;
-#endif
+    (void)dragon::open_in_file_manager(folder);
 }
 
 struct CardAction {
