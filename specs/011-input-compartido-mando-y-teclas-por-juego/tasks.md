@@ -146,6 +146,26 @@
   - **Verificado:** paquete reconstruido y reanudando el `autosave.state` real del
     usuario — antes salía en el acto con código 0, ahora sigue corriendo (y registra
     `1 gamepad(s) connected`).
+- [ ] **6.6 Reportado: el selector de controles solo funcionó en SNES** *(2026-12-24)*
+  - **Reporte del usuario**, textual: «el selector de controles solo funciono en snes».
+    Queda **documentado, sin corregir**, por decisión suya.
+  - **Qué sí está hecho:** las 10 consolas están migradas a `HostInput` (T04) y el overlay
+    es código compartido, no por consola. Lo que no se ha comprobado en pantalla es si
+    abre y responde en las otras 9.
+  - **Por dónde empezar cuando se retome**, de más a menos probable:
+    1. **El bucle no llama a `handle_event` o a `render`.** SNES fue la primera migrada y
+       la única probada a mano; las otras nueve recibieron el mismo patrón de ~8 puntos
+       de contacto sin verificación en pantalla. Un `continue` ausente antes del resto del
+       `switch` de eventos deja al overlay sin teclado; un `render()` ausente lo deja
+       invisible aunque funcione.
+    2. **`ensure()` no llega a ejecutarse** en consolas cuyo bucle no pasa por donde se
+       insertó, o se llama con `headless` activo.
+    3. **El `console_id` no coincide** con ninguna entrada de `console_buttons()`, que
+       entonces devuelve `nullptr` y deja el mapa sin botones. Las pruebas cubren los 10
+       identificadores, así que esto es lo menos probable.
+  - **Nota:** `dragon_frontend` y el modelo del overlay sí tienen pruebas
+    (`test_overlay_model`, las 7 de `InputMap`), pero ninguna puede ver la ventana: esto
+    es justo lo que la tarea 6.2 dejó en manos del usuario.
 
 ---
 
