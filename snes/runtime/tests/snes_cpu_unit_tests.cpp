@@ -559,6 +559,47 @@ void test_snes_battery_ram_persistence() {
     std::filesystem::remove(sav_path);
 }
 
+void test_snes_state_does_not_carry_the_quit_flag() {
+    // On this runtime cpu.halted is the frontend's quit flag, not guest state: Escape,
+    // the window's close button and the frame limit all set it, and the shutdown
+    // autosave is written after the main loop has already done so. If the state recorded
+    // it, the next launch would restore "already quitting" and close before drawing a
+    // frame -- exactly what made Studio's "Jugar ahora" appear to do nothing.
+    Bus bus;
+    CpuState cpu{};
+    cpu_init(cpu, &bus);
+
+    cpu.pc = 0x81AC;
+    cpu.pb = 0x03;
+    cpu.waiting = 1U;  // WAI is real guest state and must survive
+    cpu.halted = 1U;   // ...the quit flag must not
+
+    const std::filesystem::path state_path =
+        std::filesystem::temp_directory_path() / "dragon_snes_quitflag.state";
+    std::filesystem::remove(state_path);
+    assert(bus.save_state(cpu, state_path));
+
+    CpuState resumed{};
+    cpu_init(resumed, &bus);
+    resumed.halted = 0U;
+    assert(bus.load_state(resumed, state_path));
+
+    assert(resumed.pc == 0x81AC);
+    assert(resumed.pb == 0x03);
+    assert(resumed.waiting == 1U);
+    assert(resumed.halted == 0U);
+
+    // And a state written while running must not somehow halt the resumed machine.
+    cpu.halted = 0U;
+    assert(bus.save_state(cpu, state_path));
+    CpuState again{};
+    cpu_init(again, &bus);
+    assert(bus.load_state(again, state_path));
+    assert(again.halted == 0U);
+
+    std::filesystem::remove(state_path);
+}
+
 void test_snes_save_state() {
     Bus bus;
     CpuState cpu{};
@@ -730,6 +771,7 @@ int main() {
     test_snes_battery_ram_persistence();
     test_snes_save_state();
     test_snes_cli_args();
+    test_snes_state_does_not_carry_the_quit_flag();
     test_joypad_serial_state_after_automatic_read();
     test_non_power_of_two_rom_mirroring();
     std::printf("snes_cpu_unit_tests: all unit tests passed\n");

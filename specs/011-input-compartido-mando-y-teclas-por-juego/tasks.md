@@ -127,6 +127,25 @@
   - **Prueba de regresión:** `test_packager_standalone_cmake_3d_and_escaping` comprueba
     los seis archivos y la línea del glob. **Se vio fallar** con la copia neutralizada:
     `Assertion 'exists(... / "src" / "frontend" / "host_input.cpp")' failed`.
+- [x] **6.5 El estado guardaba el flag de salida, así que el juego se cerraba al reanudar**
+      *(2026-12-24)*
+  - **Síntoma:** desde Studio el juego «se lanza y se cierra de inmediato», ya sin aviso
+    de error, porque ahora salía con código 0. Lanzado a mano sin `--load-state` iba bien.
+  - **Causa raíz:** en el runtime de SNES `cpu.halted` no es estado del invitado sino el
+    **flag de salida** del frontend (Escape, cerrar la ventana y el límite de frames lo
+    ponen a 1), y el autoguardado de cierre se escribe *después* de que el bucle
+    principal ya lo haya puesto. El estado lo serializaba, así que el arranque siguiente
+    restauraba «ya estoy saliendo» y cerraba antes de dibujar un frame. GB no se ve
+    afectado: usa un `should_quit` aparte, y su `halted` sí es el HALT real.
+  - **Corrección:** `save_state` nunca graba el flag, y `load_state` tampoco se fía del
+    que venga en el archivo, lo que además **repara los autoguardados ya escritos** por
+    las versiones anteriores.
+  - **Prueba de regresión:** `test_snes_state_does_not_carry_the_quit_flag`, que además
+    comprueba que `waiting` (WAI, estado real del invitado) sí sobrevive. **Se vio
+    fallar** con el arreglo deshecho: `Assertion 'resumed.halted == 0U' failed`.
+  - **Verificado:** paquete reconstruido y reanudando el `autosave.state` real del
+    usuario — antes salía en el acto con código 0, ahora sigue corriendo (y registra
+    `1 gamepad(s) connected`).
 
 ---
 

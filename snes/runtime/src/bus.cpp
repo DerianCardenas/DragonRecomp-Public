@@ -962,7 +962,15 @@ bool Bus::save_state(const CpuState& cpu, const std::filesystem::path& path) con
     payload.z = cpu.z;
     payload.master_cycles = cpu.master_cycles;
     payload.next_event = cpu.next_event;
-    payload.halted = cpu.halted;
+    // Never record `halted`. On this runtime it is not guest state but the frontend's
+    // quit flag: Escape, the window's close button and the frame limit all set it, and
+    // the shutdown autosave is written after the main loop has already done so. Saving a
+    // 1 meant the next launch restored "already quitting" and closed before drawing a
+    // frame, which is what made Studio's "Jugar ahora" look like it did nothing at all.
+    // The guest's own STP also lands here, but a stopped 65816 is not a state worth
+    // resuming into either. (GB keeps a separate should_quit flag, so its `halted` is
+    // the real HALT and is saved.)
+    payload.halted = 0U;
     payload.waiting = cpu.waiting;
 
     payload.wram = wram_;
@@ -1044,7 +1052,10 @@ bool Bus::load_state(CpuState& cpu, const std::filesystem::path& path) noexcept 
         cpu.z = payload.z;
         cpu.master_cycles = payload.master_cycles;
         cpu.next_event = payload.next_event;
-        cpu.halted = payload.halted;
+        // Ignore whatever the file says: see save_state(). Forcing it here also
+        // repairs an autosave written by an earlier build, which recorded a 1 and so
+        // closed the game the moment it was resumed.
+        cpu.halted = 0U;
         cpu.waiting = payload.waiting;
 
         wram_ = payload.wram;
@@ -1108,7 +1119,10 @@ bool Bus::load_state(CpuState& cpu, const std::filesystem::path& path) noexcept 
         cpu.z = payload.z;
         cpu.master_cycles = payload.master_cycles;
         cpu.next_event = payload.next_event;
-        cpu.halted = payload.halted;
+        // Ignore whatever the file says: see save_state(). Forcing it here also
+        // repairs an autosave written by an earlier build, which recorded a 1 and so
+        // closed the game the moment it was resumed.
+        cpu.halted = 0U;
         cpu.waiting = payload.waiting;
 
         wram_ = payload.wram;
