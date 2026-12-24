@@ -525,14 +525,21 @@ int run_snes_app(const RunnerOptions& opts) {
 
     if (opts.mode == RunMode::Recompiled && opts.dispatch_count > 0U) {
         const uint8_t mflags = cpu_mode_flags(&cpu);
-        RecompFunc entry_fn = bus.lookup_function(cpu.pb, cpu.pc, mflags);
-        if (!entry_fn) {
+        if (RecompFunc entry_fn = bus.lookup_function(cpu.pb, cpu.pc, mflags)) {
+            entry_fn(&cpu);
+        } else {
+            // Loading a state on launch (--load-state, which is how Studio restores its
+            // autosave) drops the CPU wherever the game happened to be, and only entry
+            // points have a compiled function of their own. runtime_dispatch() below
+            // interprets from there and returns to compiled code at the first address
+            // that has one, so this is a slower start, not a failure. Bailing out here
+            // was what made a packaged game exit with code 1 as soon as there was an
+            // autosave to resume.
             std::fprintf(stderr,
-                         "error: no compiled function for RESET vector $%02X:%04X (mode %02X)\n",
+                         "[DragonRecomp] No compiled function at $%02X:%04X (mode %02X); "
+                         "starting in the interpreter\n",
                          cpu.pb, cpu.pc, mflags);
-            return 1;
         }
-        entry_fn(&cpu);
         while (!cpu.halted) {
             runtime_dispatch(&cpu, cpu.pb, cpu.pc, snes_addr24(cpu.pb, cpu.pc));
         }

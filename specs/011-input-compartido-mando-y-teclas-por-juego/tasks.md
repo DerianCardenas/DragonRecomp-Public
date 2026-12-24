@@ -100,8 +100,33 @@
 - [x] **6.1 `ctest` 65/65 (100%), build completo sin warnings en Clang; en GCC solo los
       dos `-Wformat-truncation` que ya venían de `psp/recompiler/src/emitter.cpp` y
       `ps1/recompiler/src/emitter.cpp`, que esta spec no toca** *(2026-12-24)*
-- [ ] **6.2 Prueba manual con el paquete portable de SMAS** — pendiente del usuario: solo
-      él puede comprobar en pantalla el overlay, el mando y que F5/F7 ya se recuperan.
+- [x] **6.2 Prueba con el paquete portable de SMAS** *(2026-12-24)* — reprodujo **dos
+      regresiones que introdujo esta misma spec**, ambas corregidas en 6.3 y 6.4.
+      Queda pendiente del usuario lo que solo se ve en pantalla: el overlay dibujado y un
+      mando físico.
+- [x] **6.3 Reanudar desde un estado no puede abortar el arranque** *(2026-12-24)*
+  - **Síntoma:** Studio mostraba «El ejecutable portable termino con error (codigo 1).
+    Verifica que la ROM este en la carpeta 'roms/' del paquete», y el juego no abría.
+  - **Causa raíz:** al pasar Studio `--load-state` (tarea 1.1), el estado deja la CPU
+    donde estuviera el juego — aquí `$03:81AC` — y solo los puntos de entrada tienen
+    función compilada propia. El arranque en modo recompilado hacía `return 1` si no la
+    encontraba. Nada que ver con la ROM: el mensaje de Studio culpaba a `roms/` ante
+    cualquier salida distinta de cero.
+  - **Corrección:** `runtime_dispatch()` ya interpreta cuando no hay función compilada y
+    vuelve al código compilado en la primera dirección que sí la tiene, así que el
+    arranque ahora avisa y entra al bucle en vez de abortar. El aviso de Studio ya no
+    acusa a la ROM.
+  - **Verificado:** paquete real reconstruido con las fuentes corregidas, reanudando su
+    `autosave.state` de 272 452 bytes — antes salida 1, ahora salida 0 tras 240 frames.
+- [x] **6.4 El paquete portable no llevaba las fuentes del frontend compartido** *(2026-12-24)*
+  - **Causa raíz:** el empaquetador copia `common/src/*.cpp` pero se creó con
+    `common/frontend/` sin existir, así que un paquete recién generado no podía
+    compilarse solo: su `frontend.cpp` incluye `dragon/frontend/host_input.h`.
+  - **Corrección:** copia `common/frontend/{src,include}` y añade `src/frontend/*.cpp` al
+    `CMakeLists.txt` que genera.
+  - **Prueba de regresión:** `test_packager_standalone_cmake_3d_and_escaping` comprueba
+    los seis archivos y la línea del glob. **Se vio fallar** con la copia neutralizada:
+    `Assertion 'exists(... / "src" / "frontend" / "host_input.cpp")' failed`.
 
 ---
 

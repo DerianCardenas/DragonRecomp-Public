@@ -356,9 +356,13 @@ void StudioApp::track_library_state() {
             library_.touch_played(portable_game_sha1_, elapsed, now);
             library_.save();
             if (r > 0 && WIFEXITED(status) && WEXITSTATUS(status) != 0 && elapsed < 3) {
-                library_notice_ = "El ejecutable portable termino con error (codigo " +
-                                  std::to_string(WEXITSTATUS(status)) +
-                                  "). Verifica que la ROM este en la carpeta 'roms/' del paquete.";
+                // Don't blame the ROM for every non-zero exit: that sent us hunting in
+                // roms/ for what was really the runtime refusing to resume a save state.
+                library_notice_ =
+                    "El ejecutable portable termino con error (codigo " +
+                    std::to_string(WEXITSTATUS(status)) +
+                    "). Ejecutalo desde una terminal para ver el motivo; si falta la ROM, "
+                    "copiala a la carpeta 'roms/' del paquete.";
             }
             portable_game_pid_ = -1;
             portable_game_sha1_.clear();

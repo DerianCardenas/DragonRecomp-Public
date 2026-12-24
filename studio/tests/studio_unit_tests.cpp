@@ -1837,7 +1837,20 @@ void test_packager_standalone_cmake_3d_and_escaping() {
         assert(std::filesystem::exists(res.package_path / "include" / "dragon" / "process.h"));
         assert(std::filesystem::exists(res.package_path / "src" / "common" / "process.cpp"));
 
+        // Spec 011: every runtime's frontend.cpp now includes dragon/frontend/host_input.h,
+        // so a package that does not ship the shared frontend cannot build itself.
+        assert(std::filesystem::exists(res.package_path / "include" / "dragon" / "frontend" /
+                                       "host_input.h"));
+        assert(std::filesystem::exists(res.package_path / "include" / "dragon" / "frontend" /
+                                       "gamepad.h"));
+        assert(std::filesystem::exists(res.package_path / "include" / "dragon" / "frontend" /
+                                       "overlay.h"));
+        assert(std::filesystem::exists(res.package_path / "src" / "frontend" / "host_input.cpp"));
+        assert(std::filesystem::exists(res.package_path / "src" / "frontend" / "gamepad.cpp"));
+        assert(std::filesystem::exists(res.package_path / "src" / "frontend" / "overlay.cpp"));
+
         const std::string cmake = read_all(res.package_path / "CMakeLists.txt");
+        assert(cmake.find("\"src/frontend/*.cpp\"") != std::string::npos);
         assert(cmake.find("\"src/gpu3d/*.cpp\"") != std::string::npos);
         assert(cmake.find("\\$Title") != std::string::npos);
         assert(cmake.find("\\\\;") != std::string::npos);

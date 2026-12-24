@@ -396,7 +396,8 @@ bool Packager::create_standalone_cmake(const std::filesystem::path& path,
     out << "file(GLOB RECOMP_SOURCES \"src/*.c\")\n"
         << "file(GLOB RUNTIME_SOURCES\n"
         << "  \"src/runtime/*.cpp\"\n"
-        << "  \"src/common/*.cpp\"\n";
+        << "  \"src/common/*.cpp\"\n"
+        << "  \"src/frontend/*.cpp\"\n";
     if (needs_gpu3d) {
         out << "  \"src/gpu3d/*.cpp\"\n";
     }
@@ -585,6 +586,8 @@ bool Packager::bundle_runtime_sources(const std::filesystem::path& dest_dir,
     try {
         std::filesystem::create_directories(dest_dir / "src" / "runtime");
         std::filesystem::create_directories(dest_dir / "src" / "common");
+        std::filesystem::create_directories(dest_dir / "src" / "frontend");
+        std::filesystem::create_directories(dest_dir / "include" / "dragon" / "frontend");
         std::filesystem::create_directories(dest_dir / "include" / platform_str);
         std::filesystem::create_directories(dest_dir / "include" / "dragon");
         std::filesystem::create_directories(dest_dir / "third_party" / "tomlplusplus");
@@ -607,6 +610,32 @@ bool Packager::bundle_runtime_sources(const std::filesystem::path& dest_dir,
                 if (entry.is_regular_file() && entry.path().extension() == ".cpp") {
                     std::filesystem::copy_file(
                         entry.path(), dest_dir / "src" / "common" / entry.path().filename(),
+                        std::filesystem::copy_options::overwrite_existing);
+                }
+            }
+        }
+
+        // Spec 011: the shared gamepad handling and the F1 control overlay. Without
+        // these the package's own CMake build cannot resolve dragon/frontend/host_input.h,
+        // which every runtime's frontend.cpp now includes.
+        const auto frontend_inc = repo / "common" / "frontend" / "include" / "dragon" / "frontend";
+        if (std::filesystem::exists(frontend_inc)) {
+            for (const auto& entry : std::filesystem::directory_iterator(frontend_inc)) {
+                if (entry.is_regular_file()) {
+                    std::filesystem::copy_file(
+                        entry.path(),
+                        dest_dir / "include" / "dragon" / "frontend" / entry.path().filename(),
+                        std::filesystem::copy_options::overwrite_existing);
+                }
+            }
+        }
+
+        const auto frontend_src = repo / "common" / "frontend" / "src";
+        if (std::filesystem::exists(frontend_src)) {
+            for (const auto& entry : std::filesystem::directory_iterator(frontend_src)) {
+                if (entry.is_regular_file() && entry.path().extension() == ".cpp") {
+                    std::filesystem::copy_file(
+                        entry.path(), dest_dir / "src" / "frontend" / entry.path().filename(),
                         std::filesystem::copy_options::overwrite_existing);
                 }
             }
