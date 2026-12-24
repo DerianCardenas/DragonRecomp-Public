@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -62,9 +63,9 @@ std::pair<void*, NdsRecompFn> build_and_load(const char* test_name, uint32_t ent
     std::memcpy(&rom[0x000], "DRAGON_NDS", 10);
     std::memcpy(&rom[0x00C], "DRGE", 4);
     std::memcpy(&rom[0x010], "01", 2);
-    wr32(rom, 0x020, 0x4000U);    // arm9 rom offset
-    wr32(rom, 0x024, entry);      // arm9 ram addr
-    wr32(rom, 0x028, entry);      // arm9 entry
+    wr32(rom, 0x020, 0x4000U);  // arm9 rom offset
+    wr32(rom, 0x024, entry);    // arm9 ram addr
+    wr32(rom, 0x028, entry);    // arm9 entry
     wr32(rom, 0x02C, static_cast<uint32_t>(code.size() * 4U));
     // Minimal ARM7 binary (unused by this test, but required by the header).
     wr32(rom, 0x030, 0x5000U);
@@ -95,8 +96,8 @@ std::pair<void*, NdsRecompFn> build_and_load(const char* test_name, uint32_t ent
         std::filesystem::path(DRAGON_BINARY_DIR) / "nds_diff_test_gen" / test_name;
     std::error_code ec;
     std::filesystem::remove_all(out_dir, ec);
-    const auto res = emit_nds_c99(cfg, cfg_in, out_dir, "0000000000000000000000000000000000000000",
-                                  "test.nds");
+    const auto res =
+        emit_nds_c99(cfg, cfg_in, out_dir, "0000000000000000000000000000000000000000", "test.nds");
     CHECK(res.files_written >= 3U);
 
     const std::filesystem::path so_path = out_dir / "libtest_nds_recomp.so";
@@ -180,7 +181,13 @@ void test_armv5te_dsp_extensions_match_interpreter() {
         cpu.r[6] = 0x00000007U;  // +7 in low halfword
     };
 
-    Bus interp_bus;
+    // Both buses live at once (the final CHECKs compare them), and an NDS Bus
+    // is ~1.6 MiB of guest memory by value. Two on the stack is 3.1 MiB, which
+    // overflows the 2 MiB stack MinGW gives a Windows executable by default and
+    // crashed this test on the windows-mingw CI job while Linux's 8 MiB hid it.
+    // Keep them on the heap; every other NDS test has only one live at a time.
+    const auto interp_bus_owner = std::make_unique<Bus>();
+    Bus& interp_bus = *interp_bus_owner;
     NdsCpuState interp_cpu{};
     NdsCpuState arm7_dummy{};
     interp_bus.reset(interp_cpu, arm7_dummy);
@@ -195,7 +202,8 @@ void test_armv5te_dsp_extensions_match_interpreter() {
         cpu_step(interp_cpu, interp_bus);
     }
 
-    Bus rec_bus;
+    const auto rec_bus_owner = std::make_unique<Bus>();
+    Bus& rec_bus = *rec_bus_owner;
     NdsCpuState rec_cpu{};
     rec_bus.reset(rec_cpu, arm7_dummy);
     setup(rec_cpu, rec_bus);

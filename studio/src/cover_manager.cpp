@@ -16,6 +16,7 @@
 #endif
 
 #include "dragon/process.h"
+#include "studio/platform_registry.h"
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_NO_STDIO
@@ -174,31 +175,10 @@ bool CoverManager::is_image_file(const std::filesystem::path& path) {
 }
 
 std::string CoverManager::get_system_name(const std::string& platform_key) {
-    if (platform_key == "nes")
-        return "Nintendo - Nintendo Entertainment System";
-    if (platform_key == "snes")
-        return "Nintendo - Super Nintendo Entertainment System";
-    if (platform_key == "gb")
-        return "Nintendo - Game Boy";
-    if (platform_key == "gbc")
-        return "Nintendo - Game Boy Color";
-    if (platform_key == "gba")
-        return "Nintendo - Game Boy Advance";
-    if (platform_key == "sms")
-        return "Sega - Master System - Mark III";
-    if (platform_key == "gg")
-        return "Sega - Game Gear";
-    if (platform_key == "pce")
-        return "NEC - PC Engine - TurboGrafx 16";
-    if (platform_key == "genesis")
-        return "Sega - Mega Drive - Genesis";
-    if (platform_key == "nds")
-        return "Nintendo - Nintendo DS";
-    if (platform_key == "psp")
-        return "Sony - PlayStation Portable";
-    if (platform_key == "ps1")
-        return "Sony - PlayStation";
-    return "";
+    // libretro-thumbnails system name, from `platform_registry()` (Spec 008,
+    // task 1.1).
+    const auto* d = find_platform(platform_key);
+    return d != nullptr ? std::string(d->cover_system) : std::string();
 }
 
 std::vector<std::string> CoverManager::get_candidate_names(const GameEntry& entry) {
@@ -330,7 +310,8 @@ void CoverManager::worker_loop() {
             std::lock_guard<std::mutex> lock(mutex_);
             downloading_.erase(sha);
             if (!stop_worker_ && req.on_complete) {
-                completed_queue_.push_back(CompletedDownload{false, {}, std::move(req.on_complete)});
+                completed_queue_.push_back(
+                    CompletedDownload{false, {}, std::move(req.on_complete)});
             }
             continue;
         }
@@ -362,9 +343,9 @@ void CoverManager::worker_loop() {
                 pending_invalidations_.insert(sha);
             }
             if (req.on_complete) {
-                completed_queue_.push_back(CompletedDownload{
-                    success, success ? target_file : std::filesystem::path{},
-                    std::move(req.on_complete)});
+                completed_queue_.push_back(
+                    CompletedDownload{success, success ? target_file : std::filesystem::path{},
+                                      std::move(req.on_complete)});
             }
         }
     }

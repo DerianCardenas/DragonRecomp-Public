@@ -5,12 +5,16 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <sstream>
+#include <string>
 
 #include "dragon/config.h"
 #include "dragon/process.h"
+#include "studio/cover_manager.h"
 #include "studio/library.h"
 #include "studio/packager.h"
 #include "studio/pipeline.h"
+#include "studio/platform_registry.h"
 #include "studio/rom_detector.h"
 #include "studio/settings.h"
 
@@ -35,6 +39,278 @@ std::string resolve_recomp_tool(const char* subdir, const char* tool_name) {
         return cand2.string();
     }
     return (g_test_build_root / subdir / "recompiler" / tool_name).string();
+}
+
+// ---------------------------------------------------------------------------
+// Spec 008, task 1.1 — PlatformDescriptor / PlatformRegistry
+// ---------------------------------------------------------------------------
+
+void test_platform_registry_covers_every_platform() {
+    std::cout << "[Test] platform_registry covers every RomPlatform...\n";
+    const auto& reg = platform_registry();
+    assert(reg.size() == 12);
+
+    // Every enumerator except Unknown must have exactly one row. Unknown must
+    // have none, so callers get nullptr instead of silently getting NES.
+    const RomPlatform all[] = {
+        RomPlatform::NES,
+        RomPlatform::SNES,
+        RomPlatform::GameBoy,
+        RomPlatform::GameBoyColor,
+        RomPlatform::GameBoyAdvance,
+        RomPlatform::MasterSystem,
+        RomPlatform::GameGear,
+        RomPlatform::PCEngine,
+        RomPlatform::Genesis,
+        RomPlatform::NintendoDS,
+        RomPlatform::PSP,
+        RomPlatform::PS1,
+    };
+    for (RomPlatform p : all) {
+        const auto* d = find_platform(p);
+        assert(d != nullptr);
+        assert(d->platform == p);
+        // No row may be left with a placeholder in a field that is always used.
+        assert(!d->key.empty());
+        assert(std::strcmp(d->short_name, "?") != 0);
+        assert(std::strcmp(d->full_name, "Desconocida") != 0);
+        assert(std::strcmp(d->detail_name, "Desconocida") != 0);
+        assert(d->combo_label[0] != '\0');
+        assert(d->system_dir[0] != '\0');
+        assert(d->recomp_tool[0] != '\0');
+        assert(d->runtime_lib[0] != '\0');
+        assert(d->game_main[0] != '\0');
+        assert(d->cover_system[0] != '\0');
+        // Round-trip through the string key.
+        assert(find_platform(d->key) == d);
+    }
+    assert(find_platform(RomPlatform::Unknown) == nullptr);
+    assert(find_platform(std::string_view("")) == nullptr);
+    assert(find_platform(std::string_view("megadrive")) == nullptr);
+
+    // Keys are unique and the combo index is the row index.
+    for (size_t i = 0; i < reg.size(); ++i) {
+        assert(reg[i].manual_import_index == static_cast<int>(i));
+        for (size_t j = i + 1; j < reg.size(); ++j) {
+            assert(reg[i].key != reg[j].key);
+            assert(reg[i].platform != reg[j].platform);
+        }
+    }
+    std::cout << "  OK (12 platforms, unique keys, index == row)\n";
+}
+
+void test_platform_registry_console_tabs() {
+    std::cout << "[Test] platform_registry console tabs...\n";
+    // 12 platforms share 10 tabs: gb+gbc and sms+gg are grouped.
+    assert(platform_console_tab_count() == 10);
+    assert(find_platform(RomPlatform::GameBoy)->console_tab ==
+           find_platform(RomPlatform::GameBoyColor)->console_tab);
+    assert(find_platform(RomPlatform::MasterSystem)->console_tab ==
+           find_platform(RomPlatform::GameGear)->console_tab);
+
+    // Every tab index in [0, count) must be claimed by at least one platform,
+    // otherwise the library would draw an empty tab.
+    for (int tab = 0; tab < platform_console_tab_count(); ++tab) {
+        bool found = false;
+        for (const auto& d : platform_registry()) {
+            if (d.console_tab == tab) {
+                found = true;
+                break;
+            }
+        }
+        assert(found);
+    }
+
+    // The regression this table fixes: NDS/PSP/PS1 used to land on the NES tab
+    // and render with the grey "?" badge.
+    assert(find_platform(RomPlatform::NintendoDS)->console_tab == 7);
+    assert(find_platform(RomPlatform::PSP)->console_tab == 8);
+    assert(find_platform(RomPlatform::PS1)->console_tab == 9);
+    assert(std::strcmp(platform_short_name("nds"), "NDS") == 0);
+    assert(std::strcmp(platform_short_name("psp"), "PSP") == 0);
+    assert(std::strcmp(platform_short_name("ps1"), "PS1") == 0);
+    assert(std::strcmp(platform_short_name("desconocido"), "?") == 0);
+    assert(std::strcmp(platform_full_name("desconocido"), "Desconocida") == 0);
+    std::cout << "  OK (10 tabs, NDS/PSP/PS1 no longer fall back to NES)\n";
+}
+
+void test_platform_registry_toolchain_fields() {
+    std::cout << "[Test] platform_registry toolchain fields...\n";
+    // The library/UI key and the repository subdirectory differ for Genesis;
+    // both must be what the rest of the tree already uses.
+    const auto* md = find_platform(RomPlatform::Genesis);
+    assert(md->key == "genesis");
+    assert(std::strcmp(md->system_dir, "md") == 0);
+    assert(std::strcmp(md->recomp_tool, "mdrecomp") == 0);
+    assert(md->needs_sms_psg);
+
+    // gb/gbc and sms/gg share one runtime and one recompiler.
+    assert(std::strcmp(find_platform(RomPlatform::GameBoyColor)->system_dir, "gb") == 0);
+    assert(std::strcmp(find_platform(RomPlatform::GameGear)->recomp_tool, "smsrecomp") == 0);
+
+    // `runtime_lib` and `game_main` must match `system_dir` for every row;
+    // these three strings used to be set by three separate if/else chains.
+    for (const auto& d : platform_registry()) {
+        assert(d.runtime_lib == std::string("lib") + d.system_dir + "_runtime.a");
+        assert(d.game_main == std::string(d.system_dir) + "_recomp_game_main.cpp");
+    }
+
+    // Build switches: only the four platforms that genuinely need them.
+    assert(find_platform(RomPlatform::NintendoDS)->needs_gpu3d);
+    assert(find_platform(RomPlatform::PSP)->needs_gpu3d);
+    assert(!find_platform(RomPlatform::PS1)->needs_gpu3d);  // own software GPU
+    assert(find_platform(RomPlatform::PSP)->needs_mips);
+    assert(find_platform(RomPlatform::PS1)->needs_mips);
+    assert(find_platform(RomPlatform::PSP)->needs_zlib);
+    assert(!find_platform(RomPlatform::PS1)->needs_zlib);
+
+    // `--single-file` is passed to everything except GBA/NDS/PSP/PS1.
+    for (const auto& d : platform_registry()) {
+        const bool expect_single = d.platform != RomPlatform::GameBoyAdvance &&
+                                   d.platform != RomPlatform::NintendoDS &&
+                                   d.platform != RomPlatform::PSP && d.platform != RomPlatform::PS1;
+        assert(d.single_file_recomp == expect_single);
+    }
+    std::cout << "  OK (dirs, tools, archives and build switches consistent)\n";
+}
+
+void test_platform_registry_matches_library_and_rominfo() {
+    std::cout << "[Test] platform_registry agrees with platform_key/platform_name...\n";
+    // `platform_key()` (library.cpp) and `RomInfo::platform_name()` now read the
+    // registry; check they still produce the values stored in library.toml.
+    assert(platform_key(RomPlatform::NES) == "nes");
+    assert(platform_key(RomPlatform::Genesis) == "genesis");
+    assert(platform_key(RomPlatform::PS1) == "ps1");
+    assert(platform_key(RomPlatform::Unknown) == "unknown");
+    for (const auto& d : platform_registry()) {
+        assert(platform_key(d.platform) == std::string(d.key));
+        RomInfo info;
+        info.platform = d.platform;
+        assert(info.platform_name() == std::string(d.detail_name));
+    }
+    RomInfo unknown;
+    assert(unknown.platform_name() == "Desconocida");
+
+    // Cover system names feed libretro-thumbnails URLs.
+    assert(CoverManager::get_system_name("ps1") == "Sony - PlayStation");
+    assert(CoverManager::get_system_name("genesis") == "Sega - Mega Drive - Genesis");
+    assert(CoverManager::get_system_name("desconocido").empty());
+    std::cout << "  OK (library keys, detail names and cover systems unchanged)\n";
+}
+
+void test_platform_controls_every_console() {
+    std::cout << "[Test] platform_controls for every console...\n";
+    // Every platform must have a scheme with a d-pad row and at least one
+    // action button; Genesis, NDS and PSP used to be missing entirely and the
+    // exported README printed the NES/SNES layout for all of them.
+    for (const auto& d : platform_registry()) {
+        const auto rows = platform_controls(d.platform);
+        assert(rows.size() >= 3);
+        bool has_dpad = false;
+        for (const auto& r : rows) {
+            assert(r.action != nullptr && r.action[0] != '\0');
+            assert(r.keys != nullptr && r.keys[0] != '\0');
+            if (std::strstr(r.action, "Cruceta") != nullptr) {
+                has_dpad = true;
+            }
+        }
+        assert(has_dpad);
+    }
+
+    // Schemes are actually per console, not one shared default.
+    const auto ps1 = platform_controls(RomPlatform::PS1);
+    const auto nes = platform_controls(RomPlatform::NES);
+    assert(ps1.size() != nes.size() || std::strcmp(ps1[1].action, nes[1].action) != 0);
+    // PS1/PSP get shoulder buttons, NDS gets the touch screen, Genesis gets
+    // its 6-button row.
+    const auto has_action = [](std::span<const PlatformControl> rows, const char* needle) {
+        for (const auto& r : rows) {
+            if (std::strstr(r.action, needle) != nullptr) {
+                return true;
+            }
+        }
+        return false;
+    };
+    assert(has_action(ps1, "Gatillos L2"));
+    assert(has_action(platform_controls(RomPlatform::PSP), "Stick"));
+    assert(has_action(platform_controls(RomPlatform::NintendoDS), "Tactil"));
+    assert(has_action(platform_controls(RomPlatform::Genesis), "X / Y / Z"));
+    assert(!has_action(platform_controls(RomPlatform::NES), "Gatillos"));
+
+    // gb/gbc share a scheme, as they share a runtime.
+    assert(platform_controls(RomPlatform::GameBoy).data() ==
+           platform_controls(RomPlatform::GameBoyColor).data());
+    // Unknown falls back to the short generic scheme rather than nothing.
+    assert(platform_controls(RomPlatform::Unknown).size() == 3);
+    std::cout << "  OK (12 schemes, each with its own buttons)\n";
+}
+
+void test_platform_interpreter_only_support() {
+    std::cout << "[Test] honours_interpreter_only matches the recompilers...\n";
+    // Studio's auto-repair writes `interpreter_only` only where the flag has an
+    // effect. NDS/PSP/PS1 do not read it yet (Spec 008, task 2.4).
+    for (const auto& d : platform_registry()) {
+        const bool expected = d.platform != RomPlatform::NintendoDS &&
+                              d.platform != RomPlatform::PSP && d.platform != RomPlatform::PS1;
+        assert(d.honours_interpreter_only == expected);
+    }
+    // SMS/GG, PCE and Genesis were excluded before even though they honour it.
+    assert(find_platform(RomPlatform::MasterSystem)->honours_interpreter_only);
+    assert(find_platform(RomPlatform::GameGear)->honours_interpreter_only);
+    assert(find_platform(RomPlatform::PCEngine)->honours_interpreter_only);
+    assert(find_platform(RomPlatform::Genesis)->honours_interpreter_only);
+    std::cout << "  OK (7 platforms eligible for the interpreter fallback)\n";
+}
+
+void test_portable_binary_rejects_roms() {
+    std::cout << "[Test] portable executable detection rejects ROM extensions...\n";
+    // A ROM is never the portable game binary. PSP .elf/.prx are real ELF
+    // files, so without the extension check they passed the magic test and
+    // were imported as the executable (Spec 008, task 1.2).
+    namespace fs = std::filesystem;
+    const auto dir = fs::temp_directory_path() / "dragon_portable_exts_test";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+
+    const auto write_elf = [](const fs::path& p) {
+        std::ofstream out(p, std::ios::binary);
+        const unsigned char elf[] = {0x7F, 'E', 'L', 'F', 2, 1, 1, 0};
+        out.write(reinterpret_cast<const char*>(elf), sizeof(elf));
+    };
+
+    // A PSP package: the real binary has no extension, and the ISO/PRX next to
+    // it are ROMs. Only the binary may be reported as the executable.
+    write_elf(dir / "mi-juego");
+    write_elf(dir / "EBOOT.PRX");
+    write_elf(dir / "game.iso");
+    PortableInspection insp = GameLibrary::inspect_portable_folder(dir);
+    assert(insp.executable_linux.filename() == "mi-juego");
+
+    // With only ROMs present, nothing may be reported as the executable.
+    fs::remove(dir / "mi-juego", ec);
+    insp = GameLibrary::inspect_portable_folder(dir);
+    if (!insp.executable_linux.empty()) {
+        std::cerr << "  FAIL: " << insp.executable_linux.filename().string()
+                  << " was taken for the portable executable\n";
+        assert(false);
+    }
+
+    // Same for every other console's ROM extensions, ELF magic or not.
+    for (const char* rom : {"game.nes", "game.sfc", "game.gb", "game.gba", "game.sms", "game.gg",
+                            "game.pce", "game.md", "game.bin", "game.nds", "game.cso", "game.pbp",
+                            "game.elf", "game.cue", "game.psexe"}) {
+        write_elf(dir / rom);
+    }
+    insp = GameLibrary::inspect_portable_folder(dir);
+    if (!insp.executable_linux.empty()) {
+        std::cerr << "  FAIL: " << insp.executable_linux.filename().string()
+                  << " was taken for the portable executable\n";
+        assert(false);
+    }
+
+    fs::remove_all(dir, ec);
+    std::cout << "  OK (ROMs never taken for the executable; the real binary still is)\n";
 }
 
 void test_detect_rom_nes() {
@@ -245,6 +521,34 @@ void test_packager() {
         std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         assert(content.find("cd \"$SCRIPT_DIR\"") != std::string::npos);
         assert(content.find("export LD_LIBRARY_PATH=\"$SCRIPT_DIR/lib\"") != std::string::npos);
+    }
+
+    // Spec 008, task 1.2: the README documents THIS console's controls. It used
+    // to print the same NES/SNES list for every platform.
+    {
+        std::ifstream in(res.package_path / "README.txt");
+        const std::string readme((std::istreambuf_iterator<char>(in)),
+                                 std::istreambuf_iterator<char>());
+        assert(readme.find("NES (6502)") != std::string::npos);
+        assert(readme.find("Boton A") != std::string::npos);
+        // No SNES-only bindings in a NES package.
+        assert(readme.find("Boton Y (SNES)") == std::string::npos);
+        assert(readme.find("Gatillos") == std::string::npos);
+
+        // Re-package the same binary as a PSP title and check the README
+        // follows the console rather than the hardcoded list.
+        PackageOptions psp_opts = opts;
+        psp_opts.rom_info.platform = RomPlatform::PSP;
+        psp_opts.output_directory = temp_dir / "exported_psp";
+        const PackageResult psp_res = Packager::create_portable_package(psp_opts);
+        assert(psp_res.success);
+        std::ifstream psp_in(psp_res.package_path / "README.txt");
+        const std::string psp_readme((std::istreambuf_iterator<char>(psp_in)),
+                                     std::istreambuf_iterator<char>());
+        assert(psp_readme.find("PlayStation Portable (Allegrex)") != std::string::npos);
+        assert(psp_readme.find("Stick Analogico") != std::string::npos);
+        assert(psp_readme.find("Gatillos L / R") != std::string::npos);
+        assert(psp_readme.find("Boton A") == std::string::npos);
     }
 
     // Verify .desktop contents (absolute Exec and Path)
@@ -464,9 +768,9 @@ void test_pipeline_compile_nes() {
     std::filesystem::create_directories(gen_dir);
 
     // Run nesrecomp without invoking a shell
-    const dragon::ProcessResult recomp_res = dragon::run_process(
-        {resolve_recomp_tool("nes", "nesrecomp"), toml_path.string(), "--rom", nes_path.string(),
-         "--out", gen_dir.string(), "--single-file"});
+    const dragon::ProcessResult recomp_res =
+        dragon::run_process({resolve_recomp_tool("nes", "nesrecomp"), toml_path.string(), "--rom",
+                             nes_path.string(), "--out", gen_dir.string(), "--single-file"});
     assert(recomp_res.spawned && recomp_res.exit_code == 0);
 
     const auto out_bin = temp_dir / "game_bin";
@@ -502,9 +806,9 @@ void test_pipeline_compile_snes() {
     std::filesystem::create_directories(gen_dir);
 
     // Run snesrecomp without invoking a shell
-    const dragon::ProcessResult recomp_res = dragon::run_process(
-        {resolve_recomp_tool("snes", "snesrecomp"), toml_path.string(), "--rom", snes_path.string(),
-         "--out", gen_dir.string(), "--single-file"});
+    const dragon::ProcessResult recomp_res =
+        dragon::run_process({resolve_recomp_tool("snes", "snesrecomp"), toml_path.string(), "--rom",
+                             snes_path.string(), "--out", gen_dir.string(), "--single-file"});
     assert(recomp_res.spawned && recomp_res.exit_code == 0);
 
     const auto out_bin = temp_dir / "game_bin";
@@ -745,6 +1049,12 @@ void test_studio_settings() {
     assert(def.auto_save_state == true);
     assert(def.default_crt_filter == false);
     assert(!def.export_directory.empty());
+    // Spec 008 task 1.3: Studio opens maximized, never forced fullscreen, and
+    // with no stored size it falls back to the one main() asks for (width 0).
+    assert(def.window_maximized == true);
+    assert(def.window_fullscreen == false);
+    assert(def.window_width == 0);
+    assert(def.window_height == 0);
 
     assert(std::string(opt_level_flag(CompileOptLevel::None)) == "-O0");
     assert(std::string(opt_level_flag(CompileOptLevel::Fast)) == "-O1");
@@ -766,6 +1076,10 @@ void test_studio_settings() {
     custom.accent_color = AccentColor::Purple;
     custom.auto_save_state = false;
     custom.default_crt_filter = true;
+    custom.window_width = 1600;
+    custom.window_height = 900;
+    custom.window_maximized = false;
+    custom.window_fullscreen = true;
 
     assert(SettingsStore::save(custom, cfg_path));
     assert(std::filesystem::exists(cfg_path));
@@ -779,9 +1093,71 @@ void test_studio_settings() {
     assert(loaded.accent_color == AccentColor::Purple);
     assert(loaded.auto_save_state == false);
     assert(loaded.default_crt_filter == true);
+    assert(loaded.window_width == 1600);
+    assert(loaded.window_height == 900);
+    assert(loaded.window_maximized == false);
+    assert(loaded.window_fullscreen == true);
 
     std::filesystem::remove_all(temp_dir);
     std::cout << "  Studio settings test passed!\n";
+}
+
+void test_studio_window_settings() {
+    std::cout << "[Test] Studio window mode restored from settings.toml...\n";
+    const auto temp_dir = std::filesystem::temp_directory_path() / "dragon_test_window_settings";
+    std::filesystem::remove_all(temp_dir);
+    std::filesystem::create_directories(temp_dir);
+    const auto cfg_path = temp_dir / "settings.toml";
+
+    // An absent settings.toml must still yield the maximized, non-fullscreen
+    // default: before Spec 008 task 1.3 StudioApp::init() called
+    // SDL_SetWindowFullscreen(window_, true) unconditionally, so Studio always
+    // grabbed the whole screen whatever the user had chosen last time.
+    StudioSettings fresh;
+    assert(SettingsStore::load(fresh, cfg_path));
+    assert(fresh.window_maximized == true);
+    assert(fresh.window_fullscreen == false);
+    assert(fresh.window_width == 0 && fresh.window_height == 0);
+
+    // A windowed geometry survives a save/load round trip, including the
+    // [window] table landing in the file as TOML (not as a stray key).
+    StudioSettings windowed = SettingsStore::defaults();
+    windowed.window_width = 1280;
+    windowed.window_height = 720;
+    windowed.window_maximized = false;
+    windowed.window_fullscreen = false;
+    assert(SettingsStore::save(windowed, cfg_path));
+
+    std::ifstream in(cfg_path, std::ios::binary);
+    assert(in.is_open());
+    std::stringstream buf;
+    buf << in.rdbuf();
+    const std::string text = buf.str();
+    assert(text.find("[window]") != std::string::npos);
+    assert(text.find("width") != std::string::npos);
+    assert(text.find("fullscreen") != std::string::npos);
+
+    StudioSettings restored;
+    assert(SettingsStore::load(restored, cfg_path));
+    assert(restored.window_width == 1280);
+    assert(restored.window_height == 720);
+    assert(restored.window_maximized == false);
+    assert(restored.window_fullscreen == false);
+
+    // A hostile or corrupt size is clamped instead of reaching SDL_CreateWindow.
+    {
+        std::ofstream out(cfg_path, std::ios::binary | std::ios::trunc);
+        assert(out.is_open());
+        out << "[window]\nwidth = 99999999\nheight = -4096\nmaximized = false\n"
+            << "fullscreen = false\n";
+    }
+    StudioSettings clamped;
+    assert(SettingsStore::load(clamped, cfg_path));
+    assert(clamped.window_width == 16384);
+    assert(clamped.window_height == 0);
+
+    std::filesystem::remove_all(temp_dir);
+    std::cout << "  Studio window settings test passed!\n";
 }
 
 void test_detect_rom_sms_and_gg() {
@@ -1332,9 +1708,9 @@ void test_pipeline_compile_ps1() {
 }
 
 void test_diagnose_and_repair_regressions() {
-    std::cout << "[Test] diagnose_and_repair GBA FreezeOnBoot no-deadlock & GB WrongColors TOML...\n";
-    const auto temp_dir =
-        std::filesystem::temp_directory_path() / "dragon_studio_diag_regressions";
+    std::cout
+        << "[Test] diagnose_and_repair GBA FreezeOnBoot no-deadlock & GB WrongColors TOML...\n";
+    const auto temp_dir = std::filesystem::temp_directory_path() / "dragon_studio_diag_regressions";
     std::error_code ec;
     std::filesystem::remove_all(temp_dir, ec);
     std::filesystem::create_directories(temp_dir, ec);
@@ -1377,7 +1753,8 @@ void test_diagnose_and_repair_regressions() {
         assert(parsed.platform == "gba");
     }
 
-    // 2. GB WrongColors must insert `classic_palette = true` under [game] (accepted by load_game_config)
+    // 2. GB WrongColors must insert `classic_palette = true` under [game] (accepted by
+    // load_game_config)
     {
         const auto gb_ws = temp_dir / "gb_ws";
         std::filesystem::create_directories(gb_ws, ec);
@@ -1401,7 +1778,8 @@ void test_diagnose_and_repair_regressions() {
         assert(cfg1.platform == "gb");
         assert(cfg1.classic_palette == true);
 
-        // Wait for worker from first repair to settle by starting a fresh Pipeline instance for toggle
+        // Wait for worker from first repair to settle by starting a fresh Pipeline instance for
+        // toggle
         Pipeline pipeline2;
         pipeline2.set_active_rom_for_testing(gb_rom, gb_ws);
         const DiagnosticResult d2 = pipeline2.diagnose_and_repair(DiagnosticSymptom::WrongColors);
@@ -1417,7 +1795,8 @@ void test_diagnose_and_repair_regressions() {
 }
 
 void test_packager_standalone_cmake_3d_and_escaping() {
-    std::cout << "[Test] Packager standalone CMake for NDS/PSP/PS1 & special character escaping...\n";
+    std::cout
+        << "[Test] Packager standalone CMake for NDS/PSP/PS1 & special character escaping...\n";
     const auto temp_dir =
         std::filesystem::temp_directory_path() / "dragon_studio_packager_3d_cmake";
     std::error_code ec;
@@ -1582,6 +1961,13 @@ int main(int argc, char** argv) {
     setenv("DRAGON_STUDIO_DATA_DIR", (isolated_dir / "data").string().c_str(), 1);
 #endif
 
+    test_platform_registry_covers_every_platform();
+    test_platform_registry_console_tabs();
+    test_platform_registry_toolchain_fields();
+    test_platform_registry_matches_library_and_rominfo();
+    test_platform_controls_every_console();
+    test_platform_interpreter_only_support();
+    test_portable_binary_rejects_roms();
     test_detect_rom_nes();
     test_detect_rom_snes();
     test_detect_rom_gb_and_gbc();
@@ -1600,6 +1986,7 @@ int main(int argc, char** argv) {
     test_pipeline_toml_generation();
     test_pipeline_compile_settings();
     test_studio_settings();
+    test_studio_window_settings();
     test_pipeline_compile_nes();
     test_pipeline_compile_snes();
     test_pipeline_compile_gb();

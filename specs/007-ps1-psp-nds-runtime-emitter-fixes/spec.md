@@ -1,6 +1,10 @@
 # Spec 007: Fixes Críticos de Emisor/Runtime PS1, PSP, NDS y Endurecimiento CSO/ELF/Save States (Fase 1 — Bloque B / P0)
 
-> **Estado:** PENDIENTE (planificada tras auditoría `2026-12-14`, base `daeabce`)
+> **Estado:** COMPLETADA (2026-12-19 en `feats-and-fixes-2026`, mergeada a `main` vía PR #4 `4b881d5`;
+> commits `fd1ab4a`, `fabd9e3`, `2ca6627`, `05006cd`, `0c5ea98`, `e93c514`, `5171dbd`, `16d496b`).
+> Fases B1/B2/B3 cerradas y los 5 criterios de aceptación verificados con `ctest` **64/64 (100%)**.
+> Único punto abierto fuera de alcance: desbloqueo visual de *FIFA 06* (PSP), documentado con
+> evidencia en [`tasks.md`](tasks.md) y recogido en §5.
 > **Prioridad:** P0 (Crítico — segundo bloque de ejecución en `feats-and-fixes-2026`)
 > **Auditoría origen:** [`docs/audits/2026-12-14-code-review.md`](../../docs/audits/2026-12-14-code-review.md) (§2.1 ítems 5–7, 11–12)
 > **Dependencias:** Independiente de Spec 006 (puede ejecutarse en paralelo o inmediatamente después); prerequisito de Spec 008 (PS1 E2E y `--verify`).
@@ -40,11 +44,11 @@ Aunque los tests unitarios de PS1, PSP y NDS pasan en `main` (`daeabce`) y el PR
 - [x] **PS1 base:** intérprete R3000A + GTE COP2, GPU software, SPU ADPCM, `psxrecomp` CFG/emisor inicial y suites unitarias (`ps1_cpu_gte_unit_tests`, `ps1_gpu_unit_tests`, `ps1_spu_bios_unit_tests`, `ps1_recomp_unit_tests`).
 - [x] **NDS base:** intérprete ARM946E-S + ARM7TDMI, 2D A/B, GX3D sobre `SoftGpu3d`, `ndsrecomp` CFG inicial y suites unitarias (`nds_*_unit_tests`).
 
-### Pendiente (alcance de esta spec)
-- [ ] Corregir `Ps1Runtime::run_frame()` y los 4 bugs P0 de `ps1/recompiler/src/emitter.cpp`.
-- [ ] Corregir los 3 bugs P0 de `psp/recompiler/src/emitter.cpp`.
-- [ ] Endurecer parser CSO/ELF en PSP y reescribir save states atómicos y completos para PSP y PS1.
-- [ ] Corregir `nds_runtime_dispatch()` + overflow CP15 y reemplazar el wrapper de `nds/recompiler/src/emitter.cpp` por lifting C99 real ARMv5TE/Thumb.
+### Cerrado por esta spec (2026-12-19)
+- [x] Corregir `Ps1Runtime::run_frame()` y los 4 bugs P0 de `ps1/recompiler/src/emitter.cpp`. *(Bucle presupuestado por chunks de 500 ciclos con CD-ROM/timers/IRQ intercalados; `BLTZAL`/`BGEZAL` con la condición evaluada antes de escribir `$ra`; PC preservado en el fallback del intérprete; poll de ciclos/VBlank en back-edges — tareas 2.1/2.2.)*
+- [x] Corregir los 3 bugs P0 de `psp/recompiler/src/emitter.cpp`. *(Condición en variable `_c` para la familia `B*ZAL*`, poll de presupuesto de ciclos en back-edges y chequeo `halted || vblank_yield` tras `Syscall` inline — tarea 1.1.)*
+- [x] Endurecer parser CSO/ELF en PSP y reescribir save states atómicos y completos para PSP y PS1. *(`block_size`/`disc_total_bytes`/`chunk_len` acotados y `.shstrtab` vía `memchr`/`memcmp`; Save State v2 con checksum FNV-1a32, buffers de staging y commit atómico, serializando además `PspHle`/`PspGe`/`PspAudio` y `Ps1Cdrom`/`Ps1Bus`/`Ps1BiosHle` — tareas 1.2/1.3/2.3.)*
+- [x] Corregir `nds_runtime_dispatch()` + overflow CP15 y reemplazar el wrapper de `nds/recompiler/src/emitter.cpp` por lifting C99 real ARMv5TE/Thumb. *(Overflow `512U << shift` con aritmética de 64 bits; dispatch que preserva `from_pc` y el modo Thumb del llamador; lifting ALU/barrel shifter/load-store/branches, `CLZ`, `BLX`/`BL`, `LDM`/`STM`, familia `QADD`, `SMULxy`/`SMLAxy`/`SMLALxy`, `MUL`/`MLA`, multiply-long y `LDRD`/`STRD` — tareas 3.1/3.2.)*
 
 ---
 
@@ -102,3 +106,38 @@ Aunque los tests unitarios de PS1, PSP y NDS pasan en `main` (`daeabce`) y el PR
    - Test de llamada desde función compilada a callee dinámico en RAM/ITCM vía `nds_runtime_dispatch` ejecuta completamente el callee y retorna al punto esperado.
    - Test de CP15 con `shift >= 23` no produce overflow a `0`.
 5. **Build limpio:** 0 warnings y 100% CTests en verde.
+
+---
+
+## 5. Verificación de Cierre (2026-12-19)
+
+Los 5 criterios de §4 se consideran cumplidos con la siguiente evidencia:
+
+| Criterio | Evidencia |
+| --- | --- |
+| 1 (PS1) | `ps1_recomp_unit_tests` + nuevo `ps1/recompiler/tests/recomp_diff_tests.cpp` (compila a `.so`, `dlopen` y compara contra el intérprete). |
+| 2 (PSP) | `psp_recomp_unit_tests` + nuevo `psp/recompiler/tests/recomp_diff_tests.cpp`; fuzz CSO/ELF en `psp_loader_unit_tests`. |
+| 3 (Save States) | Round-trip, carga truncada y carga corrupta no destructiva en PSP y PS1 (`kPspSaveVersion` → 2, `kPs1SaveVersion` → 3, checksum FNV-1a32 validado antes del commit atómico). |
+| 4 (NDS) | `test_nds_disassemble_and_emit` (ausencia de `nds_runtime_step` en los grupos levantados), test de `nds_runtime_dispatch` hacia callee dinámico y test de CP15 con `shift >= 23`. |
+| 5 (Build) | `cmake --build build` sin warnings y `ctest --test-dir build` **64/64 (100%)**, por encima de la referencia de 61/61 de la línea base `daeabce`. |
+
+**Corrección posterior al cierre (2026-12-22).** La evidencia del criterio 5 era de
+Linux. En el CI, el job `windows-mingw` quedó en rojo desde el merge del PR #4
+(62 tests, 1 fallo): `nds_recomp_diff_tests`, el test agregado por el criterio 4,
+abortaba con SEGFAULT. Causa raíz: el test mantiene dos `dragon::nds::Bus` vivos a
+la vez para compararlos y cada uno ocupa 1,650,928 B (1.57 MiB) por valor, o sea
+3.15 MiB de pila; MinGW da 2 MiB de pila a un ejecutable de Windows y Linux da 8,
+que lo ocultaba. Reproducido en Linux con `ulimit -s 2048` (SIGSEGV) y corregido
+moviendo ambos buses al heap. El mismo patrón estaba en `run_nds_app()`
+(`nds/runtime/src/frontend.cpp`), el camino que corre en cada paquete de NDS en
+Windows, y también se corrigió.
+
+**Fuera de alcance / no alcanzado:** el desbloqueo visual de *FIFA 06* (PSP). Queda
+descartado con evidencia que sea un bug de composición GE/display (dirección,
+formato, stride y alternancia double-buffer verificados correctos); la causa real
+es que el hilo de render se detiene tras el splash dentro de un ciclo
+`sceIoOpen`/`sceIoLseek`/`sceIoReadAsync`/`sceIoPollAsync`/`sceIoClose` con
+semáforos emparejados que nunca alcanza su condición terminal. La hipótesis más
+fuerte (no confirmada) es que `sceIoSetAsyncCallback` es hoy un no-op y el juego
+espera la invocación real del callback hacia el código guest. El detalle completo
+está en [`tasks.md`](tasks.md), sección "FIFA 06 (PSP) — estado y evidencia".

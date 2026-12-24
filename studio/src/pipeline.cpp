@@ -31,6 +31,8 @@
 #include "dragon/config.h"
 #include "dragon/file_io.h"
 #include "dragon/process.h"
+#include "studio/packager.h"
+#include "studio/platform_registry.h"
 
 namespace dragon::studio {
 
@@ -103,6 +105,35 @@ std::filesystem::path find_tool(const std::string& name) {
     return name;
 }
 
+// Extra directories where a user-installed toolchain or SDL3 runtime can live.
+// DRAGON_TOOLCHAIN_DIR points at a MinGW/LLVM install (its root or its `bin`),
+// DRAGON_SDL3_DIR at the SDL3 prefix (its root or the directory holding the
+// shared library). Both accept a list separated by the platform's PATH
+// separator so a user can name several installs.
+std::vector<std::filesystem::path> env_search_dirs(const char* var) {
+    std::vector<std::filesystem::path> dirs;
+    const char* value = std::getenv(var);
+    if (!value || value[0] == '\0') {
+        return dirs;
+    }
+#if defined(_WIN32)
+    const char sep = ';';
+#else
+    const char sep = ':';
+#endif
+    std::string entry;
+    std::istringstream stream{std::string(value)};
+    while (std::getline(stream, entry, sep)) {
+        if (entry.empty()) {
+            continue;
+        }
+        const std::filesystem::path dir(entry);
+        dirs.push_back(dir);
+        dirs.push_back(dir / "bin");
+    }
+    return dirs;
+}
+
 std::string find_c_compiler() {
     if (const char* env_cc = std::getenv("DRAGON_CC")) {
         return env_cc;
@@ -111,15 +142,23 @@ std::string find_c_compiler() {
         return env_cc;
     }
 #if defined(_WIN32)
-    const std::vector<std::filesystem::path> candidates = {
-        "C:\\Program Files\\LLVM\\bin\\clang.exe",
-        "C:\\Program Files (x86)\\LLVM\\bin\\clang.exe",
-        "C:\\msys64\\ucrt64\\bin\\clang.exe",
-        "C:\\msys64\\mingw64\\bin\\clang.exe",
-        "C:\\tools\\llvm\\bin\\clang.exe",
-        "C:\\Users\\devel\\tools\\w64devkit\\bin\\gcc.exe",
-        "C:\\tools\\w64devkit\\bin\\gcc.exe",
+    for (const auto& dir : env_search_dirs("DRAGON_TOOLCHAIN_DIR")) {
+        for (const char* exe : {"clang.exe", "gcc.exe", "cc.exe"}) {
+            if (std::filesystem::exists(dir / exe)) {
+                return (dir / exe).string();
+            }
+        }
+    }
+    std::vector<std::filesystem::path> candidates = {
+        "C:\\Program Files\\LLVM\\bin\\clang.exe", "C:\\Program Files (x86)\\LLVM\\bin\\clang.exe",
+        "C:\\msys64\\ucrt64\\bin\\clang.exe",      "C:\\msys64\\mingw64\\bin\\clang.exe",
+        "C:\\tools\\llvm\\bin\\clang.exe",         "C:\\tools\\w64devkit\\bin\\gcc.exe",
     };
+    if (const char* user_prof = std::getenv("USERPROFILE")) {
+        const std::filesystem::path home(user_prof);
+        candidates.push_back(home / "tools" / "w64devkit" / "bin" / "gcc.exe");
+        candidates.push_back(home / "scoop" / "apps" / "llvm" / "current" / "bin" / "clang.exe");
+    }
     for (const auto& p : candidates) {
         if (std::filesystem::exists(p)) {
             return p.string();
@@ -133,6 +172,13 @@ std::string find_c_compiler() {
         return std::string(buf);
     }
 #elif defined(__linux__) || defined(__unix__)
+    for (const auto& dir : env_search_dirs("DRAGON_TOOLCHAIN_DIR")) {
+        for (const char* exe : {"clang", "gcc", "cc"}) {
+            if (std::filesystem::exists(dir / exe)) {
+                return (dir / exe).string();
+            }
+        }
+    }
     const std::vector<std::filesystem::path> linux_candidates = {
         "/usr/bin/clang",
         "/usr/local/bin/clang",
@@ -156,15 +202,26 @@ std::string find_cxx_compiler() {
         return env_cxx;
     }
 #if defined(_WIN32)
-    const std::vector<std::filesystem::path> candidates = {
+    for (const auto& dir : env_search_dirs("DRAGON_TOOLCHAIN_DIR")) {
+        for (const char* exe : {"clang++.exe", "g++.exe", "c++.exe"}) {
+            if (std::filesystem::exists(dir / exe)) {
+                return (dir / exe).string();
+            }
+        }
+    }
+    std::vector<std::filesystem::path> candidates = {
         "C:\\Program Files\\LLVM\\bin\\clang++.exe",
         "C:\\Program Files (x86)\\LLVM\\bin\\clang++.exe",
         "C:\\msys64\\ucrt64\\bin\\clang++.exe",
         "C:\\msys64\\mingw64\\bin\\clang++.exe",
         "C:\\tools\\llvm\\bin\\clang++.exe",
-        "C:\\Users\\devel\\tools\\w64devkit\\bin\\g++.exe",
         "C:\\tools\\w64devkit\\bin\\g++.exe",
     };
+    if (const char* user_prof = std::getenv("USERPROFILE")) {
+        const std::filesystem::path home(user_prof);
+        candidates.push_back(home / "tools" / "w64devkit" / "bin" / "g++.exe");
+        candidates.push_back(home / "scoop" / "apps" / "llvm" / "current" / "bin" / "clang++.exe");
+    }
     for (const auto& p : candidates) {
         if (std::filesystem::exists(p)) {
             return p.string();
@@ -178,6 +235,13 @@ std::string find_cxx_compiler() {
         return std::string(buf);
     }
 #elif defined(__linux__) || defined(__unix__)
+    for (const auto& dir : env_search_dirs("DRAGON_TOOLCHAIN_DIR")) {
+        for (const char* exe : {"clang++", "g++", "c++"}) {
+            if (std::filesystem::exists(dir / exe)) {
+                return (dir / exe).string();
+            }
+        }
+    }
     const std::vector<std::filesystem::path> linux_candidates = {
         "/usr/bin/clang++",
         "/usr/local/bin/clang++",
@@ -698,26 +762,9 @@ bool Pipeline::generate_initial_toml(const RomInfo& rom, const std::filesystem::
 
     // Check if an existing curated TOML config already exists in nes/games, snes/games, gb/games,
     // or gba/games
-    std::string platform_subdir = "nes";
-    if (rom.platform == RomPlatform::SNES) {
-        platform_subdir = "snes";
-    } else if (rom.platform == RomPlatform::GameBoy || rom.platform == RomPlatform::GameBoyColor) {
-        platform_subdir = "gb";
-    } else if (rom.platform == RomPlatform::GameBoyAdvance) {
-        platform_subdir = "gba";
-    } else if (rom.platform == RomPlatform::MasterSystem || rom.platform == RomPlatform::GameGear) {
-        platform_subdir = "sms";
-    } else if (rom.platform == RomPlatform::PCEngine) {
-        platform_subdir = "pce";
-    } else if (rom.platform == RomPlatform::Genesis) {
-        platform_subdir = "md";
-    } else if (rom.platform == RomPlatform::NintendoDS) {
-        platform_subdir = "nds";
-    } else if (rom.platform == RomPlatform::PSP) {
-        platform_subdir = "psp";
-    } else if (rom.platform == RomPlatform::PS1) {
-        platform_subdir = "ps1";
-    }
+    // Spec 008, task 1.1: repo subdirectory comes from `platform_registry()`.
+    const auto* desc = find_platform(rom.platform);
+    const std::string platform_subdir = desc != nullptr ? std::string(desc->system_dir) : "nes";
     const auto games_dir = repo_root / platform_subdir / "games";
     if (std::filesystem::exists(games_dir)) {
         for (const auto& entry : std::filesystem::recursive_directory_iterator(games_dir)) {
@@ -957,46 +1004,14 @@ bool Pipeline::compile_c_to_binary(const RomInfo& rom, const std::filesystem::pa
     const auto repo_root = find_repo_root();
     const auto build_dir = find_build_root();
 
-    std::string runtime_dir = "nes";
-    std::string runtime_lib_name = "libnes_runtime.a";
-    std::string main_cpp_name = "nes_recomp_game_main.cpp";
-    if (rom.platform == RomPlatform::SNES) {
-        runtime_dir = "snes";
-        runtime_lib_name = "libsnes_runtime.a";
-        main_cpp_name = "snes_recomp_game_main.cpp";
-    } else if (rom.platform == RomPlatform::GameBoy || rom.platform == RomPlatform::GameBoyColor) {
-        runtime_dir = "gb";
-        runtime_lib_name = "libgb_runtime.a";
-        main_cpp_name = "gb_recomp_game_main.cpp";
-    } else if (rom.platform == RomPlatform::GameBoyAdvance) {
-        runtime_dir = "gba";
-        runtime_lib_name = "libgba_runtime.a";
-        main_cpp_name = "gba_recomp_game_main.cpp";
-    } else if (rom.platform == RomPlatform::MasterSystem || rom.platform == RomPlatform::GameGear) {
-        runtime_dir = "sms";
-        runtime_lib_name = "libsms_runtime.a";
-        main_cpp_name = "sms_recomp_game_main.cpp";
-    } else if (rom.platform == RomPlatform::PCEngine) {
-        runtime_dir = "pce";
-        runtime_lib_name = "libpce_runtime.a";
-        main_cpp_name = "pce_recomp_game_main.cpp";
-    } else if (rom.platform == RomPlatform::Genesis) {
-        runtime_dir = "md";
-        runtime_lib_name = "libmd_runtime.a";
-        main_cpp_name = "md_recomp_game_main.cpp";
-    } else if (rom.platform == RomPlatform::NintendoDS) {
-        runtime_dir = "nds";
-        runtime_lib_name = "libnds_runtime.a";
-        main_cpp_name = "nds_recomp_game_main.cpp";
-    } else if (rom.platform == RomPlatform::PSP) {
-        runtime_dir = "psp";
-        runtime_lib_name = "libpsp_runtime.a";
-        main_cpp_name = "psp_recomp_game_main.cpp";
-    } else if (rom.platform == RomPlatform::PS1) {
-        runtime_dir = "ps1";
-        runtime_lib_name = "libps1_runtime.a";
-        main_cpp_name = "ps1_recomp_game_main.cpp";
-    }
+    // Spec 008, task 1.1: runtime directory, archive and game_main all come
+    // from the one descriptor, so they can no longer disagree.
+    const auto* desc = find_platform(rom.platform);
+    const std::string runtime_dir = desc != nullptr ? std::string(desc->system_dir) : "nes";
+    const std::string runtime_lib_name =
+        desc != nullptr ? std::string(desc->runtime_lib) : "libnes_runtime.a";
+    const std::string main_cpp_name =
+        desc != nullptr ? std::string(desc->game_main) : "nes_recomp_game_main.cpp";
     const auto main_cpp = repo_root / runtime_dir / "runtime" / "src" / main_cpp_name;
     const auto runtime_inc = repo_root / runtime_dir / "runtime" / "include";
     const auto runtime_archive = build_dir / runtime_dir / "runtime" / runtime_lib_name;
@@ -1274,11 +1289,17 @@ bool Pipeline::compile_c_to_binary(const RomInfo& rom, const std::filesystem::pa
     // Ensure SDL3.dll is present next to the output binary so Windows can load it
     const auto target_sdl_dll = out_bin.parent_path() / "SDL3.dll";
     if (!std::filesystem::exists(target_sdl_dll)) {
-        const std::vector<std::filesystem::path> sdl_candidates = {
-            "C:\\Users\\devel\\tools\\SDL3-3.4.20\\x86_64-w64-mingw32\\bin\\SDL3.dll",
-            find_repo_root() / "build" / "SDL3.dll",
-            get_executable_dir() / "SDL3.dll",
-        };
+        std::vector<std::filesystem::path> sdl_candidates;
+        for (const auto& dir : env_search_dirs("DRAGON_SDL3_DIR")) {
+            sdl_candidates.push_back(dir / "SDL3.dll");
+            sdl_candidates.push_back(dir / "x86_64-w64-mingw32" / "bin" / "SDL3.dll");
+        }
+        sdl_candidates.push_back(find_repo_root() / "build" / "SDL3.dll");
+        sdl_candidates.push_back(get_executable_dir() / "SDL3.dll");
+        std::filesystem::path packaged_sdl;
+        if (Packager::find_system_sdl3_dll(packaged_sdl)) {
+            sdl_candidates.push_back(packaged_sdl);
+        }
         for (const auto& candidate : sdl_candidates) {
             if (std::filesystem::exists(candidate)) {
                 std::error_code ec;
@@ -1316,36 +1337,11 @@ bool Pipeline::compile_windows_binary(const RomInfo& rom, const std::filesystem:
     }
 
     const auto repo_root = find_repo_root();
-    std::string runtime_dir = "nes";
-    std::string main_cpp_name = "nes_recomp_game_main.cpp";
-    if (rom.platform == RomPlatform::SNES) {
-        runtime_dir = "snes";
-        main_cpp_name = "snes_recomp_game_main.cpp";
-    } else if (rom.platform == RomPlatform::GameBoy || rom.platform == RomPlatform::GameBoyColor) {
-        runtime_dir = "gb";
-        main_cpp_name = "gb_recomp_game_main.cpp";
-    } else if (rom.platform == RomPlatform::GameBoyAdvance) {
-        runtime_dir = "gba";
-        main_cpp_name = "gba_recomp_game_main.cpp";
-    } else if (rom.platform == RomPlatform::MasterSystem || rom.platform == RomPlatform::GameGear) {
-        runtime_dir = "sms";
-        main_cpp_name = "sms_recomp_game_main.cpp";
-    } else if (rom.platform == RomPlatform::PCEngine) {
-        runtime_dir = "pce";
-        main_cpp_name = "pce_recomp_game_main.cpp";
-    } else if (rom.platform == RomPlatform::Genesis) {
-        runtime_dir = "md";
-        main_cpp_name = "md_recomp_game_main.cpp";
-    } else if (rom.platform == RomPlatform::NintendoDS) {
-        runtime_dir = "nds";
-        main_cpp_name = "nds_recomp_game_main.cpp";
-    } else if (rom.platform == RomPlatform::PSP) {
-        runtime_dir = "psp";
-        main_cpp_name = "psp_recomp_game_main.cpp";
-    } else if (rom.platform == RomPlatform::PS1) {
-        runtime_dir = "ps1";
-        main_cpp_name = "ps1_recomp_game_main.cpp";
-    }
+    // Spec 008, task 1.1: same descriptor as the native build above.
+    const auto* desc = find_platform(rom.platform);
+    const std::string runtime_dir = desc != nullptr ? std::string(desc->system_dir) : "nes";
+    const std::string main_cpp_name =
+        desc != nullptr ? std::string(desc->game_main) : "nes_recomp_game_main.cpp";
     const auto main_cpp = repo_root / runtime_dir / "runtime" / "src" / main_cpp_name;
     const auto runtime_inc = repo_root / runtime_dir / "runtime" / "include";
     const auto runtime_src_dir = repo_root / runtime_dir / "runtime" / "src";
@@ -1376,14 +1372,8 @@ bool Pipeline::compile_windows_binary(const RomInfo& rom, const std::filesystem:
             obj_path.replace_extension(".obj");
 
             std::vector<std::string> cc_argv = {
-                "x86_64-w64-mingw32-gcc",
-                "-O2",
-                "-std=c99",
-                "-c",
-                entry.path().string(),
-                "-o",
-                obj_path.string(),
-                "-I" + gen_dir.string(),
+                "x86_64-w64-mingw32-gcc", "-O2", "-std=c99",        "-c",
+                entry.path().string(),    "-o",  obj_path.string(), "-I" + gen_dir.string(),
             };
             add_platform_includes(cc_argv);
 
@@ -1400,13 +1390,12 @@ bool Pipeline::compile_windows_binary(const RomInfo& rom, const std::filesystem:
     std::error_code ec_dir;
     std::filesystem::create_directories(win_obj_dir, ec_dir);
 
-    auto compile_cxx_unit = [&](const std::filesystem::path& src_path,
-                                const std::string& obj_prefix,
-                                const std::vector<std::string>& extra_flags,
-                                std::filesystem::path& out_obj) -> bool {
+    auto compile_cxx_unit =
+        [&](const std::filesystem::path& src_path, const std::string& obj_prefix,
+            const std::vector<std::string>& extra_flags, std::filesystem::path& out_obj) -> bool {
         out_obj = win_obj_dir / (obj_prefix + "_" + src_path.stem().string() + ".obj");
         std::vector<std::string> argv = {
-            "x86_64-w64-mingw32-g++", "-O2", "-std=c++20", "-c",
+            "x86_64-w64-mingw32-g++", "-O2", "-std=c++20",     "-c",
             src_path.string(),        "-o",  out_obj.string(),
         };
         add_platform_includes(argv);
@@ -1558,7 +1547,17 @@ void Pipeline::run_worker(RomInfo rom) {
     } else if (rom.platform == RomPlatform::NintendoDS) {
         append_log(LogLevel::Message, "Nintendo DS (" + std::to_string(rom.rom_size_kb) + " KB, " +
                                           rom.game_code + ")");
+    } else if (rom.platform == RomPlatform::PSP || rom.platform == RomPlatform::PS1) {
+        // Spec 008, task 1.2: PSP and PS1 fell into the Game Boy branch below
+        // and logged `mbc_type_str`, a field their detector never fills, so the
+        // line came out as an empty cartridge type and "0 KB" for a 700 MB disc.
+        const auto* desc = find_platform(rom.platform);
+        const std::string label = desc != nullptr ? desc->full_name : "Disco";
+        append_log(LogLevel::Message,
+                   label + " (" + std::to_string(rom.file_size / (1024 * 1024)) + " MiB" +
+                       (rom.game_code.empty() ? "" : ", " + rom.game_code) + ")");
     } else {
+        // Game Boy / Game Boy Color: `mbc_type_str` is the cartridge mapper.
         append_log(LogLevel::Message,
                    rom.mbc_type_str + " (" + std::to_string(rom.rom_size_kb) + " KB)");
     }
@@ -1627,34 +1626,17 @@ void Pipeline::run_worker(RomInfo rom) {
     }
     append_log(LogLevel::Message, "Iniciando desensamblado recursivo...");
 
-    std::string tool_name = "nesrecomp";
-    if (rom.platform == RomPlatform::SNES) {
-        tool_name = "snesrecomp";
-    } else if (rom.platform == RomPlatform::GameBoy || rom.platform == RomPlatform::GameBoyColor) {
-        tool_name = "gbrecomp";
-    } else if (rom.platform == RomPlatform::GameBoyAdvance) {
-        tool_name = "gbarecomp";
-    } else if (rom.platform == RomPlatform::MasterSystem || rom.platform == RomPlatform::GameGear) {
-        tool_name = "smsrecomp";
-    } else if (rom.platform == RomPlatform::PCEngine) {
-        tool_name = "pcerecomp";
-    } else if (rom.platform == RomPlatform::Genesis) {
-        tool_name = "mdrecomp";
-    } else if (rom.platform == RomPlatform::NintendoDS) {
-        tool_name = "ndsrecomp";
-    } else if (rom.platform == RomPlatform::PSP) {
-        tool_name = "psprecomp";
-    } else if (rom.platform == RomPlatform::PS1) {
-        tool_name = "psxrecomp";
-    }
+    // Spec 008, task 1.1: recompiler binary and `--single-file` support are
+    // both declared in `platform_registry()`.
+    const auto* desc = find_platform(rom.platform);
+    const std::string tool_name = desc != nullptr ? std::string(desc->recomp_tool) : "nesrecomp";
     const auto tool_path = find_tool(tool_name);
 
     std::vector<std::string> recomp_argv = {
         tool_path.string(), toml_path.string(), "--rom", rom.file_path.string(), "--out",
         gen_dir.string(),
     };
-    if (rom.platform != RomPlatform::GameBoyAdvance && rom.platform != RomPlatform::NintendoDS &&
-        rom.platform != RomPlatform::PSP && rom.platform != RomPlatform::PS1) {
+    if (desc == nullptr || desc->single_file_recomp) {
         recomp_argv.push_back("--single-file");
     }
 
@@ -2357,11 +2339,14 @@ DiagnosticResult Pipeline::diagnose_and_repair(DiagnosticSymptom symptom) {
             // interpreter_only in its config, then recompile from scratch.
             bool changed = false;
             bool already = false;
-            if ((current_rom.platform == RomPlatform::NES ||
-                 current_rom.platform == RomPlatform::SNES ||
-                 current_rom.platform == RomPlatform::GameBoy ||
-                 current_rom.platform == RomPlatform::GameBoyColor ||
-                 current_rom.platform == RomPlatform::GameBoyAdvance) &&
+            // Spec 008, task 1.2: the list used to stop at GBA, so SMS/GG, PCE
+            // and Genesis never got the interpreter fallback even though their
+            // recompilers do honour `interpreter_only`. NDS/PSP/PS1 still do
+            // not read the flag, so the registry keeps them out until task 2.4
+            // wires it up — offering a repair that does nothing is worse than
+            // offering none.
+            const auto* repair_desc = find_platform(current_rom.platform);
+            if (repair_desc != nullptr && repair_desc->honours_interpreter_only &&
                 std::filesystem::exists(toml_path)) {
                 std::string content;
                 if (std::ifstream in(toml_path); in.is_open()) {

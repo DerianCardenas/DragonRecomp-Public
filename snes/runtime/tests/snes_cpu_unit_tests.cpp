@@ -21,6 +21,7 @@ using dragon::snes::cpu_step;
 using dragon::snes::get_opcode_info;
 using dragon::snes::instruction_length;
 using dragon::snes::kOpcodeTable;
+using dragon::snes::map_rom_address;
 using dragon::snes::MapMode;
 using dragon::snes::Mnemonic;
 using dragon::snes::parse_snes_rom;
@@ -635,6 +636,86 @@ void test_snes_cli_args() {
     assert(opts.rom_path == "game.sfc");
 }
 
+// Regression: a manual serial read of $4016/$4017 after the automatic joypad read must
+// return 1, the way a standard pad does once all 16 button bits have been clocked out.
+// Super Mario All-Stars probes the ports exactly like this at $00:86F9 and derives the
+// per-player register index from it; reading 0 assigned player 1 to the empty port 2, so
+// in-game input died while the menus (which read $4218 directly) still worked.
+void test_joypad_serial_state_after_automatic_read() {
+    Bus bus;
+    Cartridge cart;
+    cart.map_mode = MapMode::LoROM;
+    cart.rom.assign(0x8000U, 0xEAU);
+    bus.load_cartridge(cart);
+    bus.reset();
+
+    bus.write(0x00U, 0x4200U, 0x81U);  // NMITIMEN: NMI + automatic joypad read
+    bus.set_controller_state(0x0000U, 0x0000U);
+
+    bus.on_scanline(225U);
+    assert((bus.read(0x00U, 0x4212U) & 0x01U) == 0x01U);  // HVBJOY: read in progress
+    bus.on_scanline(226U);
+    bus.on_scanline(227U);
+    assert((bus.read(0x00U, 0x4212U) & 0x01U) == 0x00U);  // finished
+
+    assert((bus.read(0x00U, 0x4016U) & 0x01U) == 0x01U);
+    assert((bus.read(0x00U, 0x4017U) & 0x01U) == 0x01U);
+
+    // A real manual read sequence (latch high, latch low, 16 shifts) must still deliver the
+    // actual buttons, most significant bit first: B, Y, Select, Start, Up, Down, Left, Right.
+    bus.set_controller_state(0x8000U | 0x0100U, 0x0000U);  // B + Right
+    bus.write(0x00U, 0x4016U, 0x01U);
+    bus.write(0x00U, 0x4016U, 0x00U);
+    uint16_t shifted = 0U;
+    for (int i = 0; i < 16; ++i) {
+        shifted = static_cast<uint16_t>((shifted << 1U) | (bus.read(0x00U, 0x4016U) & 0x01U));
+    }
+    assert(shifted == (0x8000U | 0x0100U));
+
+    // And the next automatic read exhausts the register again.
+    bus.on_scanline(225U);
+    bus.on_scanline(227U);
+    assert((bus.read(0x00U, 0x4016U) & 0x01U) == 0x01U);
+    assert(bus.read(0x00U, 0x4218U) == 0x00U);  // low byte: A/X/L/R unused bits
+    assert(bus.read(0x00U, 0x4219U) == 0x81U);  // high byte: B + Right
+}
+
+// Regression: carts whose total size is not a power of two (Super Mario All-Stars + Super
+// Mario World is 2 MiB + 512 KiB) mirror the trailing chip above the main one instead of
+// wrapping back to offset 0, which is what `address % rom_size` used to do.
+void test_non_power_of_two_rom_mirroring() {
+    const size_t kSmasSize = 0x280000U;  // 2.5 MiB
+
+    // Banks $00-$4F are the linear part: $00 and $4F bracket the real 2.5 MiB.
+    assert(map_rom_address(MapMode::LoROM, kSmasSize, 0x00U, 0x8000U) == 0x000000);
+    assert(map_rom_address(MapMode::LoROM, kSmasSize, 0x4FU, 0x8000U) == 0x278000);
+
+    // Bank $50 is past the end: it must mirror the 512 KiB tail, not restart at 0.
+    assert(map_rom_address(MapMode::LoROM, kSmasSize, 0x50U, 0x8000U) == 0x200000);
+    assert(map_rom_address(MapMode::LoROM, kSmasSize, 0x5FU, 0xFFFFU) == 0x27FFFF);
+    assert(map_rom_address(MapMode::LoROM, kSmasSize, 0x60U, 0x8000U) == 0x200000);
+    assert(map_rom_address(MapMode::LoROM, kSmasSize, 0x7CU, 0x8000U) == 0x260000);
+
+    // Every mapped address stays inside the ROM.
+    for (unsigned bank = 0x00U; bank <= 0x7DU; ++bank) {
+        const int64_t off =
+            map_rom_address(MapMode::LoROM, kSmasSize, static_cast<uint8_t>(bank), 0x8000U);
+        assert(off < 0 || static_cast<size_t>(off) < kSmasSize);
+    }
+
+    // Power-of-two ROMs keep the plain modulo behaviour.
+    const size_t kPow2 = 0x200000U;  // 2 MiB
+    assert(map_rom_address(MapMode::LoROM, kPow2, 0x00U, 0x8000U) == 0x000000);
+    assert(map_rom_address(MapMode::LoROM, kPow2, 0x3FU, 0x8000U) == 0x1F8000);
+    assert(map_rom_address(MapMode::LoROM, kPow2, 0x40U, 0x8000U) == 0x000000);
+
+    // HiROM, 3 MiB (2 MiB + 1 MiB): banks $C0-$DF linear, $E0+ mirror the 1 MiB tail.
+    const size_t kHi3M = 0x300000U;
+    assert(map_rom_address(MapMode::HiROM, kHi3M, 0xC0U, 0x0000U) == 0x000000);
+    assert(map_rom_address(MapMode::HiROM, kHi3M, 0xEFU, 0x0000U) == 0x2F0000);
+    assert(map_rom_address(MapMode::HiROM, kHi3M, 0xF0U, 0x0000U) == 0x200000);
+}
+
 }  // namespace
 
 int main() {
@@ -649,6 +730,8 @@ int main() {
     test_snes_battery_ram_persistence();
     test_snes_save_state();
     test_snes_cli_args();
+    test_joypad_serial_state_after_automatic_read();
+    test_non_power_of_two_rom_mirroring();
     std::printf("snes_cpu_unit_tests: all unit tests passed\n");
     return 0;
 }

@@ -19,15 +19,32 @@
 #endif
 
 #include "dragon/process.h"
+#include "dragon/rom_locator.h"
 #include "imgui.h"
 #include "imgui_impl_sdl3.h"
 #include "imgui_impl_sdlrenderer3.h"
 
+#include "studio/platform_registry.h"
 #include "studio/theme.h"
 
 namespace dragon::studio {
 
 namespace {
+
+// SDL file filters want a ';'-separated list of extensions without the dot.
+// Derived from the one canonical list so the dialogs, the ROM locator and the
+// library all agree on what a ROM is (Spec 008, task 1.2).
+std::string rom_dialog_pattern() {
+    std::string pattern;
+    for (const std::string_view ext : dragon::all_rom_extensions()) {
+        const std::string_view bare = ext.substr(ext.front() == '.' ? 1 : 0);
+        if (!pattern.empty()) {
+            pattern.push_back(';');
+        }
+        pattern.append(bare);
+    }
+    return pattern;
+}
 
 void SDLCALL on_rom_file_picked(void* userdata, const char* const* filelist, int /*filter*/) {
     if (userdata && filelist && *filelist) {
@@ -99,14 +116,28 @@ bool StudioApp::init(int width, int height) {
         return false;
     }
 
-    window_ = SDL_CreateWindow(
-        "DragonRecomp Studio — Recompilador Estatico Autonomo", width, height,
-        SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_FULLSCREEN);
+    // Window geometry and mode come from settings.toml, so Studio reopens the
+    // way the user left it (maximized by default) instead of forcing
+    // fullscreen on every launch. F11 still toggles fullscreen at runtime.
+    settings_ = SettingsStore::defaults();
+    SettingsStore::load(settings_);
+    draft_settings_ = settings_;
+
+    const int win_w = settings_.window_width > 0 ? settings_.window_width : width;
+    const int win_h = settings_.window_height > 0 ? settings_.window_height : height;
+    SDL_WindowFlags window_flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+    if (settings_.window_fullscreen) {
+        window_flags |= SDL_WINDOW_FULLSCREEN;
+    } else if (settings_.window_maximized) {
+        window_flags |= SDL_WINDOW_MAXIMIZED;
+    }
+
+    window_ = SDL_CreateWindow("DragonRecomp Studio — Recompilador Estatico Autonomo", win_w, win_h,
+                               window_flags);
     if (!window_) {
         std::fprintf(stderr, "error: SDL_CreateWindow failed: %s\n", SDL_GetError());
         return false;
     }
-    SDL_SetWindowFullscreen(window_, true);
 
     renderer_ = SDL_CreateRenderer(window_, nullptr);
     if (!renderer_) {
@@ -130,9 +161,6 @@ bool StudioApp::init(int width, int height) {
 
     fonts_ = load_studio_fonts(io, display_scale_);
 
-    settings_ = SettingsStore::defaults();
-    SettingsStore::load(settings_);
-    draft_settings_ = settings_;
     apply_settings(false);
 
     ImGui_ImplSDL3_InitForSDLRenderer(window_, renderer_);
@@ -258,6 +286,22 @@ void StudioApp::shutdown() {
     }
     initialized_ = false;
 
+    // Remember how the window was left, so the next launch restores it.
+    if (window_) {
+        const SDL_WindowFlags flags = SDL_GetWindowFlags(window_);
+        settings_.window_fullscreen = (flags & SDL_WINDOW_FULLSCREEN) != 0;
+        settings_.window_maximized = (flags & SDL_WINDOW_MAXIMIZED) != 0;
+        if (!settings_.window_fullscreen && !settings_.window_maximized) {
+            int w = 0;
+            int h = 0;
+            if (SDL_GetWindowSize(window_, &w, &h) && w > 0 && h > 0) {
+                settings_.window_width = w;
+                settings_.window_height = h;
+            }
+        }
+        SettingsStore::save(settings_);
+    }
+
     pipeline_.stop_game();
     pipeline_.cancel();
 
@@ -295,19 +339,10 @@ void StudioApp::load_rom(const std::filesystem::path& rom_path) {
 }
 
 int StudioApp::console_tab_for_platform(const std::string& platform_key) const {
-    if (platform_key == "snes")
-        return 1;
-    if (platform_key == "gb" || platform_key == "gbc")
-        return 2;
-    if (platform_key == "gba")
-        return 3;
-    if (platform_key == "sms" || platform_key == "gg")
-        return 4;
-    if (platform_key == "pce")
-        return 5;
-    if (platform_key == "genesis")
-        return 6;
-    return 0;  // nes
+    // Spec 008, task 1.1/1.2: this used to stop at Genesis, so opening an
+    // NDS/PSP/PS1 game jumped the library to the NES tab.
+    const auto* d = find_platform(platform_key);
+    return d != nullptr ? d->console_tab : 0;  // unknown -> nes
 }
 
 void StudioApp::open_import_portable_dialog() {
@@ -321,10 +356,13 @@ void StudioApp::queue_import_portable(const std::filesystem::path& folder_path) 
 }
 
 void StudioApp::open_manual_import_rom_dialog() {
+    // Spec 008, task 1.2: this filter stopped at Genesis, so the manual-import
+    // dialog could not see .nds/.iso/.cso/.pbp/.cue at all. Built from
+    // `dragon::all_rom_extensions()`, the same 10-console list the ROM locator
+    // uses, so it cannot fall behind again.
+    static const std::string kRomPattern = rom_dialog_pattern();
     static const SDL_DialogFileFilter kRomFilters[] = {
-        {"ROMs soportadas (*.nes, *.sfc, *.gb, *.gba, *.sms, *.gg, *.pce, *.md, *.gen, *.smd)",
-         "nes;sfc;smc;gb;gbc;gba;sms;gg;pce;sgx;md;bin;gen;smd"},
-        {"Todos los archivos", "*"}};
+        {"ROMs soportadas (10 consolas)", kRomPattern.c_str()}, {"Todos los archivos", "*"}};
     SDL_ShowOpenFileDialog(&on_manual_import_rom_picked, this, window_, kRomFilters, 2, nullptr,
                            false);
 }
@@ -364,55 +402,21 @@ void StudioApp::import_portable_folder(const std::filesystem::path& folder_path)
                  sizeof(manual_import_title_buf_) - 1);
     manual_import_title_buf_[sizeof(manual_import_title_buf_) - 1] = '\0';
 
-    switch (insp.hinted_platform) {
-        case RomPlatform::NES:
-            manual_import_platform_idx_ = 0;
-            break;
-        case RomPlatform::SNES:
-            manual_import_platform_idx_ = 1;
-            break;
-        case RomPlatform::GameBoy:
-            manual_import_platform_idx_ = 2;
-            break;
-        case RomPlatform::GameBoyColor:
-            manual_import_platform_idx_ = 3;
-            break;
-        case RomPlatform::GameBoyAdvance:
-            manual_import_platform_idx_ = 4;
-            break;
-        case RomPlatform::MasterSystem:
-            manual_import_platform_idx_ = 5;
-            break;
-        case RomPlatform::GameGear:
-            manual_import_platform_idx_ = 6;
-            break;
-        case RomPlatform::PCEngine:
-            manual_import_platform_idx_ = 7;
-            break;
-        case RomPlatform::Genesis:
-            manual_import_platform_idx_ = 8;
-            break;
-        case RomPlatform::NintendoDS:
-            manual_import_platform_idx_ = 9;
-            break;
-        default:
-            if (library_console_tab_ == 1)
-                manual_import_platform_idx_ = 1;
-            else if (library_console_tab_ == 2)
-                manual_import_platform_idx_ = 2;
-            else if (library_console_tab_ == 3)
-                manual_import_platform_idx_ = 4;
-            else if (library_console_tab_ == 4)
-                manual_import_platform_idx_ = 5;
-            else if (library_console_tab_ == 5)
-                manual_import_platform_idx_ = 7;
-            else if (library_console_tab_ == 6)
-                manual_import_platform_idx_ = 8;
-            else if (library_console_tab_ == 7)
-                manual_import_platform_idx_ = 9;
-            else
-                manual_import_platform_idx_ = 0;
-            break;
+    // Spec 008, task 1.1/1.2: PSP and PS1 used to fall through to the `default`
+    // branch and were resolved from the current library tab (a table that was
+    // itself one entry short), so importing a PSP or PS1 folder preselected the
+    // wrong console. The registry maps the hinted platform straight to its combo
+    // index; only a genuinely unknown platform falls back to the active tab.
+    if (const auto* hinted = find_platform(insp.hinted_platform)) {
+        manual_import_platform_idx_ = hinted->manual_import_index;
+    } else {
+        manual_import_platform_idx_ = 0;
+        for (const auto& d : platform_registry()) {
+            if (d.console_tab == library_console_tab_) {
+                manual_import_platform_idx_ = d.manual_import_index;
+                break;
+            }
+        }
     }
 
     std::strncpy(manual_import_exec_linux_buf_, insp.executable_linux.string().c_str(),
@@ -621,39 +625,10 @@ void StudioApp::process_events() {
                              sizeof(manual_import_title_buf_) - 1);
                 manual_import_title_buf_[sizeof(manual_import_title_buf_) - 1] = '\0';
             }
-            switch (info.platform) {
-                case RomPlatform::NES:
-                    manual_import_platform_idx_ = 0;
-                    break;
-                case RomPlatform::SNES:
-                    manual_import_platform_idx_ = 1;
-                    break;
-                case RomPlatform::GameBoy:
-                    manual_import_platform_idx_ = 2;
-                    break;
-                case RomPlatform::GameBoyColor:
-                    manual_import_platform_idx_ = 3;
-                    break;
-                case RomPlatform::GameBoyAdvance:
-                    manual_import_platform_idx_ = 4;
-                    break;
-                case RomPlatform::MasterSystem:
-                    manual_import_platform_idx_ = 5;
-                    break;
-                case RomPlatform::GameGear:
-                    manual_import_platform_idx_ = 6;
-                    break;
-                case RomPlatform::PCEngine:
-                    manual_import_platform_idx_ = 7;
-                    break;
-                case RomPlatform::Genesis:
-                    manual_import_platform_idx_ = 8;
-                    break;
-                case RomPlatform::NintendoDS:
-                    manual_import_platform_idx_ = 9;
-                    break;
-                default:
-                    break;
+            // Spec 008, task 1.1/1.2: same gap as above — PSP and PS1 ROMs left
+            // the combo on whatever console was selected before.
+            if (const auto* d = find_platform(info.platform)) {
+                manual_import_platform_idx_ = d->manual_import_index;
             }
         }
     }
@@ -1050,20 +1025,24 @@ void StudioApp::render_manual_import_modal() {
         ImGui::Spacing();
 
         // 2. Platform
-        const char* kPlatforms[] = {
-            "Nintendo NES (nes)",   "Super Nintendo (snes)",      "Game Boy (gb)",
-            "Game Boy Color (gbc)", "Game Boy Advance (gba)",     "Sega Master System (sms)",
-            "Sega Game Gear (gg)",  "PC Engine / TG-16 (pce)",    "Sega Genesis / MD (genesis)",
-            "Nintendo DS (nds)",    "PlayStation Portable (psp)", "PlayStation 1 (ps1)",
-        };
-        const char* kPlatformKeys[] = {"nes", "snes", "gb",      "gbc", "gba", "sms",
-                                       "gg",  "pce",  "genesis", "nds", "psp", "ps1"};
-        manual_import_platform_idx_ = std::clamp(manual_import_platform_idx_, 0, 11);
+        // Labels and keys come from `platform_registry()` (Spec 008, task 1.1)
+        // so the combo and `manual_import_index` can never drift apart.
+        const auto& registry = platform_registry();
+        std::vector<const char*> kPlatforms;
+        std::vector<const char*> kPlatformKeys;
+        kPlatforms.reserve(registry.size());
+        kPlatformKeys.reserve(registry.size());
+        for (const auto& d : registry) {
+            kPlatforms.push_back(d.combo_label);
+            kPlatformKeys.push_back(d.key.data());
+        }
+        manual_import_platform_idx_ =
+            std::clamp(manual_import_platform_idx_, 0, static_cast<int>(registry.size()) - 1);
 
         ImGui::TextColored(ThemeColors::TextPrimary, "Consola / Plataforma:");
         ImGui::SetNextItemWidth(-1.0f);
-        ImGui::Combo("##ManualPlatform", &manual_import_platform_idx_, kPlatforms,
-                     IM_ARRAYSIZE(kPlatforms));
+        ImGui::Combo("##ManualPlatform", &manual_import_platform_idx_, kPlatforms.data(),
+                     static_cast<int>(kPlatforms.size()));
 
         ImGui::Spacing();
 

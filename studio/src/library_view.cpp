@@ -25,6 +25,7 @@
 #include "imgui.h"
 #include "studio/app.h"
 #include "studio/cover_manager.h"
+#include "studio/platform_registry.h"
 #include "studio/theme.h"
 
 namespace dragon::studio {
@@ -36,76 +37,19 @@ ImU32 scaled_col(const ImVec4& c, float k, float a = 1.0f) {
                                      std::clamp(c.z * k, 0.f, 1.f), a));
 }
 
+// All three helpers read `platform_registry()` (Spec 008, task 1.1), so a
+// console is never missing from one of them: before, `platform_color()` and
+// `platform_short()` stopped at Genesis and rendered NDS/PSP/PS1 games with the
+// grey fallback and a "?" badge.
 ImVec4 platform_color(const std::string& key) {
-    if (key == "nes")
-        return ImVec4(0.75f, 0.22f, 0.17f, 1.f);
-    if (key == "snes")
-        return ImVec4(0.49f, 0.24f, 0.62f, 1.f);
-    if (key == "gb")
-        return ImVec4(0.45f, 0.56f, 0.17f, 1.f);
-    if (key == "gbc")
-        return ImVec4(0.10f, 0.62f, 0.55f, 1.f);
-    if (key == "gba")
-        return ImVec4(0.17f, 0.37f, 0.70f, 1.f);
-    if (key == "sms")
-        return ImVec4(0.14f, 0.45f, 0.85f, 1.f);
-    if (key == "gg")
-        return ImVec4(0.16f, 0.56f, 0.76f, 1.f);
-    if (key == "pce")
-        return ImVec4(0.85f, 0.36f, 0.14f, 1.f);
-    if (key == "genesis")
-        return ImVec4(0.11f, 0.36f, 0.80f, 1.f);
+    if (const auto* d = find_platform(key)) {
+        return ImVec4(d->badge_r, d->badge_g, d->badge_b, 1.f);
+    }
     return ImVec4(0.35f, 0.38f, 0.45f, 1.f);
 }
 
 const char* platform_short(const std::string& key) {
-    if (key == "nes")
-        return "NES";
-    if (key == "snes")
-        return "SNES";
-    if (key == "gb")
-        return "GB";
-    if (key == "gbc")
-        return "GBC";
-    if (key == "gba")
-        return "GBA";
-    if (key == "sms")
-        return "SMS";
-    if (key == "gg")
-        return "GG";
-    if (key == "pce")
-        return "PCE";
-    if (key == "genesis")
-        return "MD";
-    return "?";
-}
-
-const char* platform_full_name(const std::string& key) {
-    if (key == "nes")
-        return "Nintendo NES";
-    if (key == "snes")
-        return "Super Nintendo";
-    if (key == "gb")
-        return "Game Boy";
-    if (key == "gbc")
-        return "Game Boy Color";
-    if (key == "gba")
-        return "Game Boy Advance";
-    if (key == "sms")
-        return "Sega Master System";
-    if (key == "gg")
-        return "Sega Game Gear";
-    if (key == "pce")
-        return "PC Engine / TG-16";
-    if (key == "genesis")
-        return "Sega Genesis / Mega Drive";
-    if (key == "nds")
-        return "Nintendo DS";
-    if (key == "psp")
-        return "PlayStation Portable";
-    if (key == "ps1")
-        return "PlayStation 1";
-    return "Desconocida";
+    return platform_short_name(key);
 }
 
 std::string make_abbreviation(const std::string& title) {
@@ -448,24 +392,39 @@ void StudioApp::render_library() {
     std::string manual_sha;
     std::string reset_sha;
 
+    // Tabs are derived from `platform_registry()` (Spec 008, task 1.1): one tab
+    // per distinct `console_tab`, holding every platform key that maps to it
+    // (gb+gbc, sms+gg). The tab label stays hand-written because it names the
+    // group, not a single platform.
     struct ConsoleTabInfo {
         const char* label;
         const char* platform_key;
         std::vector<std::string> keys;
     };
-    const ConsoleTabInfo console_tabs[] = {
-        {"Nintendo NES", "nes", {"nes"}},
-        {"Super Nintendo", "snes", {"snes"}},
-        {"Game Boy / Color", "gb", {"gb", "gbc"}},
-        {"Game Boy Advance", "gba", {"gba"}},
-        {"Sega MS / GG", "sms", {"sms", "gg"}},
-        {"PC Engine", "pce", {"pce"}},
-        {"Genesis / MD", "genesis", {"genesis"}},
-        {"Nintendo DS", "nds", {"nds"}},
-        {"PSP", "psp", {"psp"}},
-        {"PS1", "ps1", {"ps1"}},
+    static const char* const kTabLabels[] = {
+        "Nintendo NES",
+        "Super Nintendo",
+        "Game Boy / Color",
+        "Game Boy Advance",
+        "Sega MS / GG",
+        "PC Engine",
+        "Genesis / MD",
+        "Nintendo DS",
+        "PSP",
+        "PS1",
     };
-    constexpr size_t kConsoleTabCount = sizeof(console_tabs) / sizeof(console_tabs[0]);
+    const size_t kConsoleTabCount = static_cast<size_t>(platform_console_tab_count());
+    std::vector<ConsoleTabInfo> console_tabs(kConsoleTabCount);
+    for (const auto& d : platform_registry()) {
+        auto& tab = console_tabs[static_cast<size_t>(d.console_tab)];
+        if (tab.keys.empty()) {
+            tab.label = (static_cast<size_t>(d.console_tab) < IM_ARRAYSIZE(kTabLabels))
+                            ? kTabLabels[d.console_tab]
+                            : d.full_name;
+            tab.platform_key = d.key.data();
+        }
+        tab.keys.emplace_back(d.key);
+    }
     library_console_tab_ =
         std::clamp(library_console_tab_, 0, static_cast<int>(kConsoleTabCount) - 1);
 

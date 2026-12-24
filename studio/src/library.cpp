@@ -14,6 +14,7 @@
 
 #include "dragon/rom_locator.h"
 #include "dragon/sha1.h"
+#include "studio/platform_registry.h"
 
 namespace dragon::studio {
 
@@ -184,14 +185,23 @@ bool is_likely_linux_binary(const std::filesystem::path& p) {
         return false;
     }
     const std::string ext = lower(p.extension().string());
+    // Non-ROM files that can sit next to the game binary in a portable folder.
     static const char* const kExcludedExts[] = {
-        ".sh",  ".bat", ".desktop", ".txt",  ".md",  ".toml", ".cmake", ".so",
-        ".dll", ".png", ".jpg",     ".jpeg", ".bmp", ".webp", ".nes",   ".sfc",
-        ".smc", ".gb",  ".gbc",     ".gba",  ".c",   ".cpp",  ".h",     ".hpp",
-        ".o",   ".obj", ".exe",     ".a",    ".lib", ".sav",  ".drst",  ".ini",
+        ".sh",  ".bat", ".desktop", ".txt", ".md",   ".toml", ".cmake", ".so",  ".dll",
+        ".png", ".jpg", ".jpeg",    ".bmp", ".webp", ".c",    ".cpp",   ".h",   ".hpp",
+        ".o",   ".obj", ".exe",     ".a",   ".lib",  ".sav",  ".drst",  ".ini",
     };
     for (const char* ex : kExcludedExts) {
         if (ext == ex) {
+            return false;
+        }
+    }
+    // ROMs are never the portable executable. This used to list only the NES,
+    // SNES, GB/GBC and GBA extensions by hand, so in an SMS/PCE/MD/NDS/PSP/PS1
+    // package a ROM could be taken for the game binary — and a PSP `.elf` or
+    // `.prx` really does pass the ELF-magic check below (Spec 008, task 1.2).
+    for (const std::string_view rom_ext : dragon::all_rom_extensions()) {
+        if (ext == lower(std::string(rom_ext))) {
             return false;
         }
     }
@@ -327,34 +337,9 @@ RomPlatform parse_platform_hint(const std::string& s) {
 }  // namespace
 
 std::string platform_key(RomPlatform p) {
-    switch (p) {
-        case RomPlatform::NES:
-            return "nes";
-        case RomPlatform::SNES:
-            return "snes";
-        case RomPlatform::GameBoy:
-            return "gb";
-        case RomPlatform::GameBoyColor:
-            return "gbc";
-        case RomPlatform::GameBoyAdvance:
-            return "gba";
-        case RomPlatform::MasterSystem:
-            return "sms";
-        case RomPlatform::GameGear:
-            return "gg";
-        case RomPlatform::PCEngine:
-            return "pce";
-        case RomPlatform::Genesis:
-            return "genesis";
-        case RomPlatform::NintendoDS:
-            return "nds";
-        case RomPlatform::PSP:
-            return "psp";
-        case RomPlatform::PS1:
-            return "ps1";
-        default:
-            return "unknown";
-    }
+    // Spec 008, task 1.1: single source of truth for the library/UI key.
+    const auto* d = find_platform(p);
+    return d != nullptr ? std::string(d->key) : std::string("unknown");
 }
 
 const char* game_mode_key(GameMode m) {

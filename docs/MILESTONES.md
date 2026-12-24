@@ -13,11 +13,45 @@ compartidas (`common/gpu3d` — CPU software `SoftGpu3d`, `common/mips`), **Drag
 (`docs/N64_GENERIC_RECOMP_SPEC.md` v2.0) y los reportes de investigación en
 `.orchestrator/research/` están integrados en `main` con build limpio (**296/296** targets, **0 warnings** en GCC 16.2.0 MinGW, **61/61** CTests locales con Studio: 56 passed + 5 ROM-gated skipped; **3/3** checks de CI headless). Tras el merge del **PR #2** (`33818a8`) y **PR #3** (`daeabce`), la auditoría integral de código del `2026-12-14` ([`docs/audits/2026-12-14-code-review.md`](audits/2026-12-14-code-review.md)) aclaró el estado real de cada consola (ver sección siguiente) y definió los nuevos hitos de estabilización **ST1–ST3** (**Specs 006–008**) en la rama **`feats-and-fixes-2026`** previos a **N64-A / N64-B** (**Spec 009**).
 
+**Actualización 2026-12-22 — pila de Windows en el runtime NDS:** la cifra de 64/64 de
+la entrada siguiente era de Linux. El job `windows-mingw` del CI quedó en rojo desde el
+merge del PR #4: `nds_recomp_diff_tests` abortaba con SEGFAULT porque mantiene dos
+`dragon::nds::Bus` vivos (1.57 MiB cada uno por valor, 3.15 MiB de pila) y MinGW da 2 MiB
+de pila a un ejecutable de Windows, contra los 8 MiB de Linux que lo ocultaban.
+Reproducido en Linux con `ulimit -s 2048` y corregido moviendo los buses al heap, en el
+test y en `run_nds_app()` (`nds/runtime/src/frontend.cpp`), que es el camino que corre en
+cada paquete de NDS en Windows y dejaba menos de 0.4 MiB de pila para SDL3, el
+rasterizador GX y los marcos del juego recompilado. La suite completa pasa 64/64 también
+con la pila limitada a 2 MiB; ningún otro test ni frontend queda cerca del límite (el
+segundo más expuesto es NES, con dos buses de 0.45 MiB).
+
+**Actualización 2026-12-19 — Fase 1 Bloques A y B cerrados (`feats-and-fixes-2026`, PR #4 `4b881d5` mergeado a `main`):**
+Los hitos **ST1** (Spec 006) y **ST2** (Spec 007) están `done`. La suite local pasa a
+**64/64 CTests (100%)** con build sin warnings, incorporando los tres nuevos targets
+diferenciales `psp_recomp_diff_tests`, `ps1_recomp_diff_tests` y `nds_recomp_diff_tests`
+(compilan el C99 emitido a `.so`, hacen `dlopen` y comparan estado contra el intérprete,
+mismo patrón que NES/SNES). Queda **ST3** (Spec 008) como único bloque pendiente de la
+Fase 1 antes de **N64-A / N64-B** (Spec 009). Punto abierto conocido y acotado: el
+framebuffer de *FIFA 06* (PSP) sigue en negro tras el splash por un bloqueo del hilo de
+render en la capa de IO asíncrona/semáforos (descartada la composición GE/display como
+causa); detalle y evidencia en `specs/007-ps1-psp-nds-runtime-emitter-fixes/tasks.md`.
+
+**Actualización 2026-12-24 — Fix de input SNES (Spec 010, `feats-and-fixes-2026`):**
+*Super Mario All-Stars + Super Mario World (USA)* arrancaba y respondía en los menús pero
+perdía el input al entrar a cualquiera de sus juegos. Causa: la lectura automática de mandos
+no agotaba los registros de desplazamiento serie, así que una lectura manual posterior de
+`$4016`/`$4017` devolvía 0 en vez de 1 y el sondeo de puertos del juego (`$00:86F9`) asignaba
+el jugador 1 al mando 2. Corregido en `Bus::on_scanline()`, junto con el espejado de
+cartuchos de tamaño no potencia de dos en `map_rom_address()` (este cartucho son 2 MiB +
+512 KiB; los bancos ≥ `$50` volvían al offset 0 en lugar de espejar el chip final).
+`ctest` **65/65 (100%)**. Detalle en
+[`specs/010-snes-joypad-serial-y-espejado-rom/`](../specs/010-snes-joypad-serial-y-espejado-rom/spec.md).
+
 **2026-12-14 — Reconciliación de auditoría de código (`daeabce`):**
 Al igual que ocurrió en la auditoría de Spec 003, varios hitos `done` en la tabla inferior representan la *construcción inicial* del módulo y no paridad de producción en modo nativo. Discrepancias verificadas frente a documentación previa:
 1. `common/gpu3d` es 100% CPU software (`SoftGpu3d`); aún no existe backend `SDL3_GPU` ni Vulkan (→ **Spec 009**).
-2. PS1 no usa OpenBIOS ni `common/gpu3d`: usa `Ps1BiosHle` mínimo propio (tabla `C(xx)` vacía) y rasterizador software propio (`ps1/runtime/src/gpu.cpp`), con bugs P0 en `run_frame` y `emitter.cpp` (→ **Specs 007–008**).
-3. `ndsrecomp` emite actualmente `nds_runtime_step(cpu)` para ~95% de las instrucciones y `nds_runtime_dispatch` no ejecuta callees no compilados (→ **Spec 007**).
+2. PS1 no usa OpenBIOS ni `common/gpu3d`: usa `Ps1BiosHle` mínimo propio (tabla `C(xx)` vacía) y rasterizador software propio (`ps1/runtime/src/gpu.cpp`). Los bugs P0 de `run_frame` y `emitter.cpp` **quedaron corregidos en Spec 007 (2026-12-19)**; la ampliación de `Ps1BiosHle`/`Ps1Cdrom` sigue pendiente (→ **Spec 008**).
+3. `ndsrecomp` emitía `nds_runtime_step(cpu)` para ~95% de las instrucciones y `nds_runtime_dispatch` no ejecutaba callees no compilados: **corregido en Spec 007 (2026-12-19)** con lifting C99 real ARMv5TE/Thumb y dispatch que preserva `from_pc` y el modo Thumb del llamador.
 4. `report.toml` existe en **5/10** recompiladores (`nes`, `snes`, `gb`, `gba`, `md`), `--verify` en **2/10** runtimes (`nes`, `snes`), y solo hay **4 configs TOML** committeados (→ **Spec 008**).
 5. `ZLIB` no está habilitado en Windows/MinGW (CSO deshabilitado), `ci.yml` corre siempre con `STUDIO=OFF`, `release.yml` omite las 4 últimas consolas y Windows, y Studio/Packager tienen bugs P0 de concurrencia, `std::system()` y CMake standalone (→ **Specs 006 y 008**).
 
@@ -119,7 +153,7 @@ de `specs/003-ci-e2e-verificacion/tasks.md` (Tarea 5, Tarea 6.3/6.4).
 | PS1-5 | DragonRecomp Studio integration for PlayStation 1 | Detección streaming `.cue`/`.bin`/`.iso`/`.psexe` (sin conflicto con PSP ni Genesis), carátulas `Sony - PlayStation`, auto-pipeline (`psxrecomp` + `libps1_runtime.a` + `libdragon_mips.a`), controles PS1, empaquetador y `studio_unit_tests` | done |
 | RD1 | R&D: Arquitectura N64 Genérico (`docs/N64_GENERIC_RECOMP_SPEC.md` v2.0 + `.orchestrator/research/`) | Diseño v2.0 + auditoría independiente de Stage 1 en 296 ROMs reales (`n64-stage1-validation.md`): magic/CIC 100%, propagación CRT0 mejora 192/296 ROMs (mediana 15 → 839.5 insns, máx. 14,885; no reproduce 22,664–135,289 en primer pase simplificado), `n64recomp-internals.md` propone hito inicial **N64-A** sobre `common/mips` + `common/gpu3d` | done |
 | ST1 | Estabilización Bloque A (P0 — Spec 006): Studio, `common/process`, `rom_locator` streaming y `Packager` | Sin deadlocks/races/UAF SDL3 en Studio, 0 `std::system()`, path traversal bloqueado, SHA-1 streaming y 10 consolas en `rom_locator`/`*_recomp_game_main`, standalone CMake NDS/PSP/PS1 + MinGW cross-compile + fix `classic_palette` | done |
-| ST2 | Estabilización Bloque B (P0 — Spec 007): Emisores/Runtimes PS1, PSP, NDS y Save States v2 | PS1 `run_frame` presupuestado + fixes emisor, PSP fixes emisor + CSO/ELF hardening, save states v2 completos/atómicos PSP/PS1, NDS `nds_runtime_dispatch` real + CP15 + lifting C99 real ARMv5TE/Thumb | todo |
+| ST2 | Estabilización Bloque B (P0 — Spec 007): Emisores/Runtimes PS1, PSP, NDS y Save States v2 | PS1 `run_frame` presupuestado por chunks (CD-ROM/timers/IRQ intercalados) + fixes emisor (`B*ZAL`, PC unwind, poll en back-edges), PSP fixes emisor + hardening CSO/ELF, Save State v2 atómico con checksum FNV-1a32 serializando periféricos (`PspHle`/`PspGe`/`PspAudio`, `Ps1Cdrom`/`Ps1Bus`/`Ps1BiosHle`), NDS `nds_runtime_dispatch` real + fix overflow CP15 + lifting C99 ARMv5TE/Thumb (incl. `QADD`, `SMULxy`, `MUL`/`MLA`, multiply-long, `LDRD`/`STRD`); tests diferenciales `{psp,ps1,nds}_recomp_diff_tests` y `ctest` 64/64 | done |
 | ST3 | Estabilización Bloque C (P1/P2 — Spec 008): `PlatformDescriptor`, Paridad 10 Consolas, 3D/PS1, Spec 003/CI y `common/frontend` | `PlatformDescriptor` único, `FALLBACK`/`report.toml`/`--verify` 10/10, fix `R3000A`, `SoftGpu3d`/`PspGe` fixes+perf, `Ps1BiosHle`/`Ps1Cdrom`, Release 10 consolas + Windows/ZLIB, caché UI/`.o`/CSO, PSP resume-entries y `dragon::SdlHost` | todo |
 | N64-A | Fase 2 — Hito N64-A (Spec 009): Prerequisitos `common/mips` (VR4300i) + `common/gpu3d` v2 (`IGpu3dBackend`/`SDL3_GPU`) + Runtime/Intérprete/Tier-1 Fast3D | Loader por magic + CIC/HLE-IPL3, bus RDRAM/MMIO, intérprete VR4300i + TLB LUT, Tier-1 Fast3D HLE; `n64-systemtest` en CI y SM64 a 60 Hz determinístico | todo |
 | N64-B | Fase 2 — Hito N64-B (Spec 009): Stage 1 Calibrado + `n64recomp` Estático + `--verify` | Stage 1 con jump tables + legality gate + SymbolPack opcional, emisor C99 `func_80XXXXXX`, overlays DMA, `--verify` 0 divergencias e integración Studio vía `PlatformDescriptor` | todo |

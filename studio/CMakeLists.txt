@@ -19,6 +19,7 @@ target_compile_options(imgui PRIVATE -w)
 target_link_libraries(imgui PUBLIC SDL3::SDL3)
 
 add_library(studio_lib STATIC
+  src/platform_registry.cpp
   src/rom_detector.cpp
   src/pipeline.cpp
   src/packager.cpp

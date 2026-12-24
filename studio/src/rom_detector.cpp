@@ -12,6 +12,7 @@
 #include "dragon/sha1.h"
 #include "ps1/loader.h"
 #include "psp/loader.h"
+#include "studio/platform_registry.h"
 
 namespace dragon::studio {
 
@@ -45,6 +46,12 @@ std::string sanitize_internal_title(std::string_view raw) {
 }
 
 }  // namespace
+
+std::string RomInfo::platform_name() const {
+    // Spec 008, task 1.1: was a 13-branch switch inlined in rom_detector.h.
+    const auto* d = find_platform(platform);
+    return d != nullptr ? std::string(d->detail_name) : std::string("Desconocida");
+}
 
 RomInfo detect_rom(const std::filesystem::path& path) {
     RomInfo info;
@@ -114,9 +121,8 @@ RomInfo detect_rom(const std::filesystem::path& path) {
     if (ext_low == ".nds" && raw_file_size >= 0x200ULL) {
         std::array<uint8_t, 0x200> nds_hdr{};
         std::ifstream nds_in(path, std::ios::binary);
-        if (nds_in &&
-            nds_in.read(reinterpret_cast<char*>(nds_hdr.data()),
-                        static_cast<std::streamsize>(nds_hdr.size()))) {
+        if (nds_in && nds_in.read(reinterpret_cast<char*>(nds_hdr.data()),
+                                  static_cast<std::streamsize>(nds_hdr.size()))) {
             auto rd32 = [&](size_t o) -> uint32_t {
                 return static_cast<uint32_t>(nds_hdr[o]) |
                        (static_cast<uint32_t>(nds_hdr[o + 1]) << 8U) |
@@ -164,8 +170,7 @@ RomInfo detect_rom(const std::filesystem::path& path) {
          ext_low == ".gb" || ext_low == ".gbc");
     if (!is_known_cart_ext) {
         static constexpr size_t kProbeSize = 128U * 1024U;
-        const size_t to_probe =
-            static_cast<size_t>(std::min<uint64_t>(raw_file_size, kProbeSize));
+        const size_t to_probe = static_cast<size_t>(std::min<uint64_t>(raw_file_size, kProbeSize));
         std::vector<uint8_t> probe(to_probe);
         std::ifstream pin(path, std::ios::binary);
         if (!pin || !pin.read(reinterpret_cast<char*>(probe.data()),
@@ -216,12 +221,10 @@ RomInfo detect_rom(const std::filesystem::path& path) {
         const size_t snes_smc = ((raw_file_size % 1024ULL) == 512ULL) ? 512U : 0U;
         for (size_t off : {size_t{0x7FC0U}, size_t{0xFFC0U}}) {
             if (snes_smc + off + 0x20U <= probe.size()) {
-                const uint16_t csum =
-                    static_cast<uint16_t>(probe[snes_smc + off + 0x1E]) |
-                    (static_cast<uint16_t>(probe[snes_smc + off + 0x1F]) << 8U);
-                const uint16_t comp =
-                    static_cast<uint16_t>(probe[snes_smc + off + 0x1C]) |
-                    (static_cast<uint16_t>(probe[snes_smc + off + 0x1D]) << 8U);
+                const uint16_t csum = static_cast<uint16_t>(probe[snes_smc + off + 0x1E]) |
+                                      (static_cast<uint16_t>(probe[snes_smc + off + 0x1F]) << 8U);
+                const uint16_t comp = static_cast<uint16_t>(probe[snes_smc + off + 0x1C]) |
+                                      (static_cast<uint16_t>(probe[snes_smc + off + 0x1D]) << 8U);
                 if (static_cast<uint16_t>(csum ^ comp) == 0xFFFFU && csum != 0U) {
                     looks_like_cart = true;
                 }

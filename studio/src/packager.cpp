@@ -1,7 +1,13 @@
 #include "studio/packager.h"
 
 #include <chrono>
+#include <cstdlib>
 #include <fstream>
+#include <iomanip>
+#include <ostream>
+#include <sstream>
+#include <string>
+#include <system_error>
 #include <vector>
 
 #if !defined(_WIN32)
@@ -9,10 +15,20 @@
 #endif
 
 #include "dragon/file_io.h"
+#include "studio/platform_registry.h"
 
 namespace dragon::studio {
 
 namespace {
+
+// Writes the console's default control scheme into a README, one aligned line
+// per binding (Spec 008, task 1.2). `eol` is "\n" for the Linux README and
+// "\r\n" for the Windows one.
+void write_control_lines(std::ostream& out, RomPlatform platform, const char* eol) {
+    for (const PlatformControl& row : platform_controls(platform)) {
+        out << "      " << std::left << std::setw(26) << row.action << ": " << row.keys << eol;
+    }
+}
 
 void make_executable(const std::filesystem::path& path) {
 #if !defined(_WIN32)
@@ -87,15 +103,51 @@ std::string cmake_quoted_c_def(std::string_view macro_name, std::string_view val
     return cmake_q;
 }
 
+// Directories named by DRAGON_SDL3_DIR (the SDL3 prefix, its `bin`/`lib`, or a
+// list of them separated by the platform's PATH separator). This is how a user
+// points Studio at an SDL3 install that is not in a system directory, in place
+// of any path baked into the source.
+std::vector<std::filesystem::path> sdl3_env_dirs() {
+    std::vector<std::filesystem::path> dirs;
+    const char* value = std::getenv("DRAGON_SDL3_DIR");
+    if (!value || value[0] == '\0') {
+        return dirs;
+    }
+#if defined(_WIN32)
+    const char sep = ';';
+#else
+    const char sep = ':';
+#endif
+    std::string entry;
+    std::istringstream stream{std::string(value)};
+    while (std::getline(stream, entry, sep)) {
+        if (entry.empty()) {
+            continue;
+        }
+        const std::filesystem::path dir(entry);
+        dirs.push_back(dir);
+        dirs.push_back(dir / "bin");
+        dirs.push_back(dir / "lib");
+        dirs.push_back(dir / "x86_64-w64-mingw32" / "bin");
+        dirs.push_back(dir / "x86_64-w64-mingw32" / "lib");
+    }
+    return dirs;
+}
+
 }  // namespace
 
 bool Packager::find_system_sdl3_library(std::filesystem::path& out_path) {
-    const std::vector<std::filesystem::path> search_paths = {
-        "/usr/lib/libSDL3.so.0",       "/usr/lib64/libSDL3.so.0",
-        "/usr/local/lib/libSDL3.so.0", "/usr/lib/x86_64-linux-gnu/libSDL3.so.0",
-        "/usr/lib/libSDL3.so",         "/usr/lib64/libSDL3.so",
-        "/usr/local/lib/libSDL3.so",   "/usr/lib/x86_64-linux-gnu/libSDL3.so",
-    };
+    std::vector<std::filesystem::path> search_paths;
+    for (const auto& dir : sdl3_env_dirs()) {
+        search_paths.push_back(dir / "libSDL3.so.0");
+        search_paths.push_back(dir / "libSDL3.so");
+    }
+    for (const char* p :
+         {"/usr/lib/libSDL3.so.0", "/usr/lib64/libSDL3.so.0", "/usr/local/lib/libSDL3.so.0",
+          "/usr/lib/x86_64-linux-gnu/libSDL3.so.0", "/usr/lib/libSDL3.so", "/usr/lib64/libSDL3.so",
+          "/usr/local/lib/libSDL3.so", "/usr/lib/x86_64-linux-gnu/libSDL3.so"}) {
+        search_paths.emplace_back(p);
+    }
 
     for (const auto& p : search_paths) {
         if (std::filesystem::exists(p)) {
@@ -116,55 +168,55 @@ bool Packager::find_system_sdl3_dll(std::filesystem::path& out_path) {
     const auto cur = std::filesystem::current_path();
     const auto repo = find_repo_root();
 
-    std::vector<std::filesystem::path> search_paths = {
-        cur / "SDL3.dll",
-        cur / "lib" / "SDL3.dll",
-        cur / "build" / "SDL3.dll",
-        cur / "build" / "studio" / "SDL3.dll",
-        repo / "SDL3.dll",
-        repo / "build" / "SDL3.dll",
-        repo / "build" / "studio" / "SDL3.dll",
-        repo / "third_party" / "SDL3.dll",
-        "C:\\Windows\\System32\\SDL3.dll",
-        "C:\\tools\\SDL3\\bin\\SDL3.dll",
-        "C:\\vcpkg\\installed\\x64-windows\\bin\\SDL3.dll",
-        "C:\\msys64\\ucrt64\\bin\\SDL3.dll",
-        "C:\\msys64\\mingw64\\bin\\SDL3.dll",
-        "/usr/x86_64-w64-mingw32/bin/SDL3.dll",
-        "/usr/x86_64-w64-mingw32/lib/SDL3.dll",
-    };
+    std::vector<std::filesystem::path> search_paths;
+    for (const auto& dir : sdl3_env_dirs()) {
+        search_paths.push_back(dir / "SDL3.dll");
+    }
+    for (const auto& p : std::vector<std::filesystem::path>{
+             cur / "SDL3.dll",
+             cur / "lib" / "SDL3.dll",
+             cur / "build" / "SDL3.dll",
+             cur / "build" / "studio" / "SDL3.dll",
+             repo / "SDL3.dll",
+             repo / "build" / "SDL3.dll",
+             repo / "build" / "studio" / "SDL3.dll",
+             repo / "third_party" / "SDL3.dll",
+             "C:\\Windows\\System32\\SDL3.dll",
+             "C:\\tools\\SDL3\\bin\\SDL3.dll",
+             "C:\\vcpkg\\installed\\x64-windows\\bin\\SDL3.dll",
+             "C:\\msys64\\ucrt64\\bin\\SDL3.dll",
+             "C:\\msys64\\mingw64\\bin\\SDL3.dll",
+             "/usr/x86_64-w64-mingw32/bin/SDL3.dll",
+             "/usr/x86_64-w64-mingw32/lib/SDL3.dll",
+         }) {
+        search_paths.push_back(p);
+    }
 
+    // A Windows SDL3 install unpacked under the user's own tools directory, in
+    // whatever version-suffixed folder the archive produced, without pinning a
+    // version here.
     if (const char* user_prof = std::getenv("USERPROFILE")) {
-        search_paths.push_back(std::filesystem::path(user_prof) / "tools" / "SDL3-3.4.20" /
-                               "x86_64-w64-mingw32" / "bin" / "SDL3.dll");
-        search_paths.push_back(std::filesystem::path(user_prof) / "tools" / "SDL3" / "bin" /
-                               "SDL3.dll");
+        const auto tools = std::filesystem::path(user_prof) / "tools";
+        std::error_code ec;
+        if (std::filesystem::is_directory(tools, ec)) {
+            for (const auto& ent : std::filesystem::directory_iterator(tools, ec)) {
+                if (!ent.is_directory()) {
+                    continue;
+                }
+                const auto name = ent.path().filename().string();
+                if (name.rfind("SDL3", 0) != 0) {
+                    continue;
+                }
+                search_paths.push_back(ent.path() / "bin" / "SDL3.dll");
+                search_paths.push_back(ent.path() / "x86_64-w64-mingw32" / "bin" / "SDL3.dll");
+            }
+        }
     }
 
     for (const auto& p : search_paths) {
         if (std::filesystem::exists(p)) {
             out_path = p;
             return true;
-        }
-    }
-
-    // Check Wine / Proton search directories if on Linux
-    const char* home = std::getenv("HOME");
-    if (home) {
-        const std::vector<std::filesystem::path> home_candidates = {
-            std::filesystem::path(home) /
-                ".local/share/anime-games-launcher/packages/persistent/ff748b3efc59b21a-lua_proton/"
-                "versions/dwproton-11.0-15-x86_64/files/share/wine/mono/wine-mono-11.3.0/lib/"
-                "x86_64/SDL3.dll",
-            std::filesystem::path(home) /
-                ".local/share/xodus-nexus/runtimes/releases/"
-                "xodus-nexus-runtime-11.0-20261020-g8411926d/files/share/xalia/SDL3.dll",
-        };
-        for (const auto& p : home_candidates) {
-            if (std::filesystem::exists(p)) {
-                out_path = p;
-                return true;
-            }
         }
     }
 
@@ -310,11 +362,13 @@ bool Packager::create_standalone_cmake(const std::filesystem::path& path,
         return false;
     }
 
-    const RomPlatform plat = options.rom_info.platform;
-    const bool needs_gpu3d = (plat == RomPlatform::NintendoDS || plat == RomPlatform::PSP);
-    const bool needs_mips = (plat == RomPlatform::PSP || plat == RomPlatform::PS1);
-    const bool needs_zlib = (plat == RomPlatform::PSP);
-    const bool needs_sms_psg = (plat == RomPlatform::Genesis);
+    // Spec 008, task 1.1: the extra libraries a standalone package needs are
+    // declared per platform in `platform_registry()`.
+    const auto* cmake_desc = find_platform(options.rom_info.platform);
+    const bool needs_gpu3d = cmake_desc != nullptr && cmake_desc->needs_gpu3d;
+    const bool needs_mips = cmake_desc != nullptr && cmake_desc->needs_mips;
+    const bool needs_zlib = cmake_desc != nullptr && cmake_desc->needs_zlib;
+    const bool needs_sms_psg = cmake_desc != nullptr && cmake_desc->needs_sms_psg;
 
     out << "cmake_minimum_required(VERSION 3.25)\n"
         << "project(" << safe_name << " LANGUAGES C CXX)\n\n"
@@ -412,16 +466,16 @@ bool Packager::create_readme(const std::filesystem::path& path, const RomInfo& r
         << "  - En Steam Deck / SteamOS:\n"
         << "      Anade 'run.sh' como juego no de Steam en el modo escritorio.\n\n"
         << "CONTROLES PREDETERMINADOS:\n"
-        << "  - Teclado:\n"
-        << "      Flechas       : Cruceta (D-Pad)\n"
-        << "      Z             : Boton B (NES/SNES) / Salto o Carrera\n"
-        << "      X             : Boton A (NES/SNES) / Accion\n"
-        << "      A             : Boton Y (SNES)\n"
-        << "      S             : Boton X (SNES)\n"
-        << "      Q / W         : Botones L / R (SNES)\n"
-        << "      Espacio       : Select\n"
-        << "      Enter         : Start\n"
-        << "      Escape        : Salir del juego\n"
+        << "  - Teclado (" << rom.platform_name() << "):\n";
+    // Spec 008, task 1.2: was a hardcoded NES/SNES list printed for every
+    // console, so a PSP, NDS or Genesis package documented buttons its machine
+    // does not have. Now it is the same table the Studio controls card shows.
+    write_control_lines(out, rom.platform, "\n");
+    out << "      Escape        : Salir del juego\n"
+        << "  - Atajos:\n"
+        << "      F5 / F7       : Guardar / cargar estado\n"
+        << "      F11           : Pantalla completa\n"
+        << "      F9 / F8       : Filtro CRT / relacion de aspecto\n"
         << "  - Mando / Gamepad:\n"
         << "      Cruceta / Stick: Movimiento\n"
         << "      A / B / X / Y  : Botones de accion\n"
@@ -461,16 +515,14 @@ bool Packager::create_readme_windows(const std::filesystem::path& path, const Ro
         << "      cmake -B build\r\n"
         << "      cmake --build build --config Release\r\n\r\n"
         << "CONTROLES PREDETERMINADOS:\r\n"
-        << "  - Teclado:\r\n"
-        << "      Flechas       : Cruceta (D-Pad)\r\n"
-        << "      Z             : Boton B (NES/SNES) / Salto o Carrera\r\n"
-        << "      X             : Boton A (NES/SNES) / Accion\r\n"
-        << "      A             : Boton Y (SNES)\r\n"
-        << "      S             : Boton X (SNES)\r\n"
-        << "      Q / W         : Botones L / R (SNES)\r\n"
-        << "      Espacio       : Select\r\n"
-        << "      Enter         : Start\r\n"
-        << "      Escape        : Salir del juego\r\n"
+        << "  - Teclado (" << rom.platform_name() << "):\r\n";
+    // Same per-console table as the Linux README above (Spec 008, task 1.2).
+    write_control_lines(out, rom.platform, "\r\n");
+    out << "      Escape        : Salir del juego\r\n"
+        << "  - Atajos:\r\n"
+        << "      F5 / F7       : Guardar / cargar estado\r\n"
+        << "      F11           : Pantalla completa\r\n"
+        << "      F9 / F8       : Filtro CRT / relacion de aspecto\r\n"
         << "  - Mando / Gamepad (Xbox, PlayStation, etc.):\r\n"
         << "      Cruceta / Stick: Movimiento\r\n"
         << "      A / B / X / Y  : Botones de accion\r\n"
@@ -526,28 +578,9 @@ bool Packager::create_rom_placeholder(const std::filesystem::path& package_dir,
 bool Packager::bundle_runtime_sources(const std::filesystem::path& dest_dir,
                                       const PackageOptions& options) {
     const auto repo = find_repo_root();
-    std::string platform_str = "nes";
-    if (options.rom_info.platform == RomPlatform::SNES) {
-        platform_str = "snes";
-    } else if (options.rom_info.platform == RomPlatform::GameBoy ||
-               options.rom_info.platform == RomPlatform::GameBoyColor) {
-        platform_str = "gb";
-    } else if (options.rom_info.platform == RomPlatform::GameBoyAdvance) {
-        platform_str = "gba";
-    } else if (options.rom_info.platform == RomPlatform::MasterSystem ||
-               options.rom_info.platform == RomPlatform::GameGear) {
-        platform_str = "sms";
-    } else if (options.rom_info.platform == RomPlatform::PCEngine) {
-        platform_str = "pce";
-    } else if (options.rom_info.platform == RomPlatform::Genesis) {
-        platform_str = "md";
-    } else if (options.rom_info.platform == RomPlatform::NintendoDS) {
-        platform_str = "nds";
-    } else if (options.rom_info.platform == RomPlatform::PSP) {
-        platform_str = "psp";
-    } else if (options.rom_info.platform == RomPlatform::PS1) {
-        platform_str = "ps1";
-    }
+    // Spec 008, task 1.1: bundled runtime subdirectory from the registry.
+    const auto* desc = find_platform(options.rom_info.platform);
+    const std::string platform_str = desc != nullptr ? std::string(desc->system_dir) : "nes";
 
     try {
         std::filesystem::create_directories(dest_dir / "src" / "runtime");
@@ -595,8 +628,7 @@ bool Packager::bundle_runtime_sources(const std::filesystem::path& dest_dir,
                 for (const auto& entry : std::filesystem::directory_iterator(gpu3d_inc)) {
                     if (entry.is_regular_file()) {
                         std::filesystem::copy_file(
-                            entry.path(),
-                            dest_dir / "include" / "dragon" / entry.path().filename(),
+                            entry.path(), dest_dir / "include" / "dragon" / entry.path().filename(),
                             std::filesystem::copy_options::overwrite_existing);
                     }
                 }
@@ -622,8 +654,7 @@ bool Packager::bundle_runtime_sources(const std::filesystem::path& dest_dir,
                 for (const auto& entry : std::filesystem::directory_iterator(mips_inc)) {
                     if (entry.is_regular_file()) {
                         std::filesystem::copy_file(
-                            entry.path(),
-                            dest_dir / "include" / "dragon" / entry.path().filename(),
+                            entry.path(), dest_dir / "include" / "dragon" / entry.path().filename(),
                             std::filesystem::copy_options::overwrite_existing);
                     }
                 }

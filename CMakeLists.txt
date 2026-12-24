@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.25)
 
 project(DragonRecomp
   VERSION 0.1.0
-  DESCRIPTION "Static recompilers for NES and SNES games"
+  DESCRIPTION "Static recompilers for NES, SNES, Game Boy/Color, GBA, Master System/Game Gear, PC Engine/TurboGrafx-16, Genesis/Mega Drive, Nintendo DS, PSP and PlayStation 1 games"
   LANGUAGES C CXX)
 
 option(DRAGON_BUILD_NES    "Build NES recompiler and runtime"  ON)
@@ -39,6 +39,12 @@ endif()
 
 if(DRAGON_BUILD_TESTS)
   enable_testing()
+
+  # Spec 008 task 1.3: fail the build's test suite if a developer-specific
+  # absolute path creeps back into the sources, scripts or workflows.
+  add_test(NAME no_personal_paths
+    COMMAND ${CMAKE_COMMAND} -DDRAGON_REPO_ROOT=${CMAKE_SOURCE_DIR}
+            -P ${CMAKE_SOURCE_DIR}/scripts/check_no_personal_paths.cmake)
 endif()
 
 add_subdirectory(common)

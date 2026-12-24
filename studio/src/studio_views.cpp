@@ -4,11 +4,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <span>
 #include <vector>
 
 #include "dragon/process.h"
 #include "imgui.h"
 #include "studio/app.h"
+#include "studio/platform_registry.h"
 #include "studio/theme.h"
 
 namespace dragon::studio {
@@ -106,163 +108,27 @@ void draw_info_icon(ImDrawList* dl, ImVec2 c, ImU32 col) {
     dl->AddLine(ImVec2(c.x, c.y - 0.5f), ImVec2(c.x, c.y + 4.0f), col, 1.7f);
 }
 
+// Spec 008, task 1.1: both labels now come from `platform_registry()`, which
+// is also what the library badge and inspector read, so the recompiler view and
+// the library can no longer name the same console differently.
 const char* rom_platform_badge(RomPlatform p) {
-    switch (p) {
-        case RomPlatform::NES:
-            return "NES";
-        case RomPlatform::SNES:
-            return "SNES";
-        case RomPlatform::GameBoy:
-            return "GB";
-        case RomPlatform::GameBoyColor:
-            return "GBC";
-        case RomPlatform::GameBoyAdvance:
-            return "GBA";
-        case RomPlatform::MasterSystem:
-            return "SMS";
-        case RomPlatform::GameGear:
-            return "GG";
-        case RomPlatform::PCEngine:
-            return "PCE";
-        case RomPlatform::Genesis:
-            return "MD";
-        case RomPlatform::NintendoDS:
-            return "NDS";
-        case RomPlatform::PSP:
-            return "PSP";
-        case RomPlatform::PS1:
-            return "PS1";
-        default:
-            return "ROM";
-    }
+    const auto* d = find_platform(p);
+    return d != nullptr ? d->short_name : "ROM";
 }
 
 const char* rom_platform_display_name(RomPlatform p) {
-    switch (p) {
-        case RomPlatform::NES:
-            return "NES";
-        case RomPlatform::SNES:
-            return "Super Nintendo";
-        case RomPlatform::GameBoy:
-            return "Game Boy";
-        case RomPlatform::GameBoyColor:
-            return "Game Boy Color";
-        case RomPlatform::GameBoyAdvance:
-            return "Game Boy Advance";
-        case RomPlatform::MasterSystem:
-            return "Sega Master System";
-        case RomPlatform::GameGear:
-            return "Sega Game Gear";
-        case RomPlatform::PCEngine:
-            return "PC Engine / TurboGrafx-16";
-        case RomPlatform::Genesis:
-            return "Sega Genesis / Mega Drive";
-        case RomPlatform::NintendoDS:
-            return "Nintendo DS";
-        case RomPlatform::PSP:
-            return "PlayStation Portable";
-        case RomPlatform::PS1:
-            return "PlayStation 1";
-        default:
-            return "Consola";
-    }
+    const auto* d = find_platform(p);
+    return d != nullptr ? d->full_name : "Consola";
 }
 
-struct ControlRow {
-    const char* action;
-    const char* keys;
-};
+// Spec 008, task 1.2: these rows moved to `platform_registry()` so the README
+// of an exported package prints the real scheme for its console instead of the
+// hardcoded NES/SNES one. `console_controls_for()` is kept as a thin alias to
+// avoid churning the view code below.
+using ControlRow = PlatformControl;
 
-std::vector<ControlRow> console_controls_for(RomPlatform p) {
-    switch (p) {
-        case RomPlatform::PS1:
-            return {
-                {"Cruceta", "Flechas / WASD"},
-                {"Botones X / O / [] / /\\", "Z / X / C / V  (o J / K / U / I)"},
-                {"Gatillos L1 / R1", "Q / E"},
-                {"Gatillos L2 / R2", "1 / 3"},
-                {"Start / Select", "Enter / Shift o Retroceso"},
-            };
-        case RomPlatform::PSP:
-            return {
-                {"Cruceta", "Flechas"},
-                {"Stick Analogico", "T / F / G / H  (o mando)"},
-                {"Botones X / O / [] / /\\", "Z / X / A / S  (o J / K / U / I)"},
-                {"Gatillos L / R", "Q / E"},
-                {"Start / Select", "Enter / Shift o Retroceso"},
-            };
-        case RomPlatform::NintendoDS:
-            return {
-                {"Cruceta", "Flechas / WASD"},
-                {"Botones A / B / X / Y", "X / Z / V / C  (o J / K / I / L)"},
-                {"Gatillos L / R", "Q / E  (o U / O)"},
-                {"Start / Select", "Enter / Shift o Retroceso"},
-                {"Pantalla Tactil", "Clic / arrastrar en pantalla inferior"},
-            };
-        case RomPlatform::Genesis:
-            return {
-                {"Cruceta", "Flechas / WASD"},
-                {"Botones A / B / C", "Z / X / C  (o J / K / L)"},
-                {"Botones X / Y / Z", "Q / E / R  (o U / I / O)"},
-                {"Start / Mode", "Enter / Shift o Retroceso"},
-            };
-        case RomPlatform::PCEngine:
-            return {
-                {"Cruceta", "Flechas / WASD"},
-                {"Boton I", "Z / J"},
-                {"Boton II", "X / K"},
-                {"Run / Select", "Enter / Shift o Tab"},
-            };
-        case RomPlatform::MasterSystem:
-            return {
-                {"Cruceta", "Flechas / WASD"},
-                {"Boton 1", "Z / J"},
-                {"Boton 2", "X / K"},
-                {"Pause (NMI)", "Enter / Espacio"},
-            };
-        case RomPlatform::GameGear:
-            return {
-                {"Cruceta", "Flechas / WASD"},
-                {"Boton 1", "Z / J"},
-                {"Boton 2", "X / K"},
-                {"Start", "Enter / Espacio"},
-            };
-        case RomPlatform::NES:
-            return {
-                {"Cruceta", "Flechas / WASD"},
-                {"Boton A", "X / J"},
-                {"Boton B", "Z / K"},
-                {"Start / Select", "Enter / Tab o Shift"},
-            };
-        case RomPlatform::SNES:
-            return {
-                {"Cruceta", "Flechas / WASD"},
-                {"B / A", "Z / X (J / K)"},
-                {"Y / X", "C / V (L / I)"},
-                {"L / R", "Q / E"},
-                {"Start / Select", "Enter / Tab o Shift"},
-            };
-        case RomPlatform::GameBoy:
-        case RomPlatform::GameBoyColor:
-            return {
-                {"Cruceta", "Flechas / WASD"},
-                {"Boton A / B", "Z / X (J / K)"},
-                {"Start / Select", "Enter / Backspace o Shift"},
-            };
-        case RomPlatform::GameBoyAdvance:
-            return {
-                {"Cruceta", "Flechas / WASD"},
-                {"Boton A / B", "Z / X (J / K)"},
-                {"L / R", "Q / E (U / I)"},
-                {"Start / Select", "Enter / Backspace o Shift"},
-            };
-        default:
-            return {
-                {"Cruceta", "Flechas / WASD"},
-                {"Botones", "Z / X"},
-                {"Start", "Enter"},
-            };
-    }
+std::span<const ControlRow> console_controls_for(RomPlatform p) {
+    return platform_controls(p);
 }
 
 }  // namespace

@@ -55,36 +55,10 @@ struct RomInfo {
 
     bool is_valid() const noexcept { return platform != RomPlatform::Unknown; }
 
-    std::string platform_name() const {
-        switch (platform) {
-            case RomPlatform::NES:
-                return "NES (6502)";
-            case RomPlatform::SNES:
-                return "SNES (65816)";
-            case RomPlatform::GameBoy:
-                return "Game Boy (SM83)";
-            case RomPlatform::GameBoyColor:
-                return "Game Boy Color (SM83)";
-            case RomPlatform::GameBoyAdvance:
-                return "Game Boy Advance (ARM7TDMI)";
-            case RomPlatform::MasterSystem:
-                return "Sega Master System (Z80)";
-            case RomPlatform::GameGear:
-                return "Sega Game Gear (Z80)";
-            case RomPlatform::PCEngine:
-                return "PC Engine / TG-16 (HuC6280)";
-            case RomPlatform::Genesis:
-                return "Sega Genesis / Mega Drive (68000)";
-            case RomPlatform::NintendoDS:
-                return "Nintendo DS (ARM9/ARM7)";
-            case RomPlatform::PSP:
-                return "PlayStation Portable (Allegrex)";
-            case RomPlatform::PS1:
-                return "PlayStation 1 (R3000A + GTE)";
-            default:
-                return "Desconocida";
-        }
-    }
+    // Defined in rom_detector.cpp: it reads `platform_registry()`, which needs
+    // RomPlatform from this header, so it cannot be inline here (Spec 008,
+    // task 1.1).
+    std::string platform_name() const;
 };
 
 RomInfo detect_rom(const std::filesystem::path& path);

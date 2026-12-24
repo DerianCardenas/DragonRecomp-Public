@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <vector>
 
 #include "dragon/save_state.h"
@@ -341,7 +342,13 @@ bool parse_runner_args(int argc, char** argv, RunnerOptions& opts) {
 
 int run_nds_app(const RunnerOptions& opts, const NdsRecompFuncEntry* recomp_table,
                 size_t recomp_count) {
-    Bus bus;
+    // An NDS Bus is ~1.6 MiB of guest memory (main RAM, VRAM, palettes, OAM).
+    // A Windows executable built with MinGW gets a 2 MiB stack by default, which
+    // would leave this function's whole call tree -- SDL3, the GX rasterizer and
+    // the recompiled game's own frames -- under 0.4 MiB. Keep it on the heap:
+    // it is one allocation at startup, not in any hot path.
+    const auto bus_owner = std::make_unique<Bus>();
+    Bus& bus = *bus_owner;
     std::string err;
     if (!bus.load_rom(opts.rom_path, &err)) {
         std::fprintf(stderr, "nds_runtime: %s\n", err.c_str());

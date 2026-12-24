@@ -115,6 +115,32 @@ std::string normalize_lower(std::string_view sv) {
     return s;
 }
 
+// Fold a linear ROM address into a ROM of `rom_size` bytes the way the cartridge address
+// decoding does. For a power-of-two ROM this is plain `addr % rom_size`; for the mixed-chip
+// carts whose total is not a power of two (Super Mario All-Stars + Super Mario World is
+// 2 MiB + 512 KiB) the largest power-of-two chunk maps linearly and the remainder mirrors to
+// fill the space above it, instead of wrapping back to offset 0.
+// https://problemkaputt.de/fullsnes.htm#snescartromsizes
+size_t mirror_rom_address(size_t addr, size_t rom_size) noexcept {
+    if (rom_size == 0U) {
+        return 0U;
+    }
+    size_t base = 0U;
+    size_t size = rom_size;
+    size_t mask = static_cast<size_t>(1U) << 31U;
+    while (addr >= size) {
+        while ((addr & mask) == 0U) {
+            mask >>= 1U;
+        }
+        addr -= mask;
+        if (size > mask) {
+            size -= mask;
+            base += mask;
+        }
+    }
+    return base + addr;
+}
+
 }  // namespace
 
 int64_t map_rom_address(MapMode mode, size_t rom_size, uint8_t bank, uint16_t offset) noexcept {
@@ -129,12 +155,12 @@ int64_t map_rom_address(MapMode mode, size_t rom_size, uint8_t bank, uint16_t of
                 }
                 const size_t idx = (static_cast<size_t>(bank & 0x7FU) * 0x8000U) +
                                    static_cast<size_t>(offset & 0x7FFFU);
-                return static_cast<int64_t>(idx % rom_size);
+                return static_cast<int64_t>(mirror_rom_address(idx, rom_size));
             }
             if ((bank >= 0x40U && bank <= 0x6FU) || (bank >= 0xC0U && bank <= 0xEFU)) {
                 const size_t idx = (static_cast<size_t>(bank & 0x7FU) * 0x8000U) +
                                    static_cast<size_t>(offset & 0x7FFFU);
-                return static_cast<int64_t>(idx % rom_size);
+                return static_cast<int64_t>(mirror_rom_address(idx, rom_size));
             }
             return -1;
         }
@@ -142,12 +168,12 @@ int64_t map_rom_address(MapMode mode, size_t rom_size, uint8_t bank, uint16_t of
             if ((bank >= 0x40U && bank <= 0x7DU) || bank >= 0xC0U) {
                 const size_t idx =
                     (static_cast<size_t>(bank & 0x3FU) << 16U) | static_cast<size_t>(offset);
-                return static_cast<int64_t>(idx % rom_size);
+                return static_cast<int64_t>(mirror_rom_address(idx, rom_size));
             }
             if (offset >= 0x8000U && (bank <= 0x3FU || (bank >= 0x80U && bank <= 0xBFU))) {
                 const size_t idx =
                     (static_cast<size_t>(bank & 0x3FU) << 16U) | static_cast<size_t>(offset);
-                return static_cast<int64_t>(idx % rom_size);
+                return static_cast<int64_t>(mirror_rom_address(idx, rom_size));
             }
             return -1;
         }
@@ -155,12 +181,12 @@ int64_t map_rom_address(MapMode mode, size_t rom_size, uint8_t bank, uint16_t of
             if (bank >= 0xC0U || (bank >= 0x80U && bank <= 0xBFU && offset >= 0x8000U)) {
                 const size_t idx =
                     (static_cast<size_t>(bank & 0x3FU) << 16U) | static_cast<size_t>(offset);
-                return static_cast<int64_t>(idx % rom_size);
+                return static_cast<int64_t>(mirror_rom_address(idx, rom_size));
             }
             if ((bank >= 0x40U && bank <= 0x7DU) || (bank <= 0x3FU && offset >= 0x8000U)) {
                 const size_t idx = 0x400000U + ((static_cast<size_t>(bank & 0x3FU) << 16U) |
                                                 static_cast<size_t>(offset));
-                return static_cast<int64_t>(idx % rom_size);
+                return static_cast<int64_t>(mirror_rom_address(idx, rom_size));
             }
             return -1;
         }

@@ -14,11 +14,36 @@ set "STUDIO_EXE=%REPO_ROOT%build\studio\dragon-studio.exe"
 set "STUDIO_EXE_CFG=%REPO_ROOT%build\studio\Release\dragon-studio.exe"
 
 REM --- Auto-detectar toolchain y dependencias locales en Windows ---
+REM   DRAGON_TOOLCHAIN_DIR: carpeta de un MinGW/LLVM propio (raiz o su 'bin').
+REM   DRAGON_SDL3_DIR: prefijo de SDL3 (raiz, 'bin' o x86_64-w64-mingw32\bin).
+REM   Sin esas variables se buscan instalaciones genericas bajo %USERPROFILE%\tools
+REM   y, si no hay ninguna, se usa lo que ya este en el PATH.
+if defined DRAGON_TOOLCHAIN_DIR (
+    if exist "%DRAGON_TOOLCHAIN_DIR%\bin" (
+        set "PATH=%DRAGON_TOOLCHAIN_DIR%\bin;!PATH!"
+    ) else if exist "%DRAGON_TOOLCHAIN_DIR%" (
+        set "PATH=%DRAGON_TOOLCHAIN_DIR%;!PATH!"
+    )
+)
+if defined DRAGON_SDL3_DIR (
+    if exist "%DRAGON_SDL3_DIR%\x86_64-w64-mingw32\bin" (
+        set "PATH=%DRAGON_SDL3_DIR%\x86_64-w64-mingw32\bin;!PATH!"
+    ) else if exist "%DRAGON_SDL3_DIR%\bin" (
+        set "PATH=%DRAGON_SDL3_DIR%\bin;!PATH!"
+    ) else if exist "%DRAGON_SDL3_DIR%" (
+        set "PATH=%DRAGON_SDL3_DIR%;!PATH!"
+    )
+)
 if exist "%USERPROFILE%\tools\w64devkit\bin" (
     set "PATH=%USERPROFILE%\tools\w64devkit\bin;!PATH!"
 )
-if exist "%USERPROFILE%\tools\SDL3-3.4.20\x86_64-w64-mingw32\bin" (
-    set "PATH=%USERPROFILE%\tools\SDL3-3.4.20\x86_64-w64-mingw32\bin;!PATH!"
+REM   Cualquier SDL3* instalado bajo %USERPROFILE%\tools, sin fijar la version.
+for /d %%D in ("%USERPROFILE%\tools\SDL3*") do (
+    if exist "%%~fD\x86_64-w64-mingw32\bin" (
+        set "PATH=%%~fD\x86_64-w64-mingw32\bin;!PATH!"
+    ) else if exist "%%~fD\bin" (
+        set "PATH=%%~fD\bin;!PATH!"
+    )
 )
 
 REM --- Si ya esta compilado, lanzarlo directamente ---
@@ -61,8 +86,10 @@ if %errorlevel% neq 0 (
     exit /b 1
 )
 
-REM --- Compilar solo el objetivo de Studio ---
-cmake --build "%REPO_ROOT%build" --config Release --target dragon-studio
+REM --- Compilar Studio y los 10 recompiladores (las 10 consolas) ---
+cmake --build "%REPO_ROOT%build" --config Release --target dragon-studio ^
+    nesrecomp snesrecomp gbrecomp gbarecomp smsrecomp pcerecomp mdrecomp ^
+    ndsrecomp psprecomp psxrecomp
 if %errorlevel% neq 0 (
     echo.
     echo Error durante la compilacion.

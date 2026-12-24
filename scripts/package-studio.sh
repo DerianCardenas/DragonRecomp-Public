@@ -148,15 +148,15 @@ cat > "${PACKAGE_DIR}/dragon-studio.desktop" << EOF
 Version=1.0
 Type=Application
 Name=DragonRecomp Studio
-GenericName=NES, SNES, GB, GBA & SMS/GG Static Recompiler
-Comment=Drag & Drop static recompilation of NES, SNES, Game Boy, GBA, Master System, and Game Gear ROMs to native Linux executables
+GenericName=NES, SNES, GB/GBC, GBA, SMS/GG, PCE, Genesis, NDS, PSP & PS1 Static Recompiler
+Comment=Drag & Drop static recompilation of NES, SNES, Game Boy/Color, GBA, Master System/Game Gear, PC Engine, Genesis/Mega Drive, Nintendo DS, PSP and PlayStation 1 game binaries to native Linux executables
 Exec=./run-studio.sh %f
 Icon=./assets/icons/dragon-studio.png
 Terminal=false
 StartupNotify=true
 Categories=Game;Emulator;
-Keywords=NES;SNES;GameBoy;GBA;MasterSystem;GameGear;SMS;Recompiler;Dragon;Emulator;Gaming;
-MimeType=application/x-nes-rom;application/x-snes-rom;application/x-gameboy-rom;application/x-gba-rom;application/x-sms-rom;application/x-gamegear-rom;
+Keywords=NES;SNES;GameBoy;GBC;GBA;MasterSystem;GameGear;SMS;PCEngine;TurboGrafx;Genesis;MegaDrive;NintendoDS;NDS;PSP;PlayStation;PS1;Recompiler;Dragon;Emulator;Gaming;
+MimeType=application/x-nes-rom;application/x-snes-rom;application/x-gameboy-rom;application/x-gameboy-color-rom;application/x-gba-rom;application/x-sms-rom;application/x-gamegear-rom;application/x-pc-engine-rom;application/x-genesis-rom;application/x-nintendo-ds-rom;application/x-cd-image;
 EOF
 
 # 8. Crear README.txt
@@ -165,21 +165,26 @@ cat > "${PACKAGE_DIR}/README.txt" << EOF
   DragonRecomp Studio ${VERSION} — Paquete Portable para Linux (x86_64)
 ======================================================================
 
-Convierte tus juegos clasicos de NES, SNES, Game Boy / Game Boy Color,
-Game Boy Advance y Sega Master System / Game Gear en programas nativos
-de alto rendimiento para PC.
+Convierte tus juegos clasicos de 10 consolas en programas nativos de alto
+rendimiento para PC.
 
 Consolas soportadas:
   - Nintendo Entertainment System (NES / 6502)
-  - Super Nintendo (SNES / 65816)
+  - Super Nintendo (SNES / 65816 / SPC700)
   - Game Boy & Game Boy Color (Sharp SM83)
   - Game Boy Advance (ARM7TDMI ARMv4T + Thumb)
   - Sega Master System & Game Gear (Zilog Z80 / VDP Mode 4 / SN76489 PSG)
   - PC Engine & TurboGrafx-16 (HuC6280 / HuC6270 VDC / HuC6260 VCE / PSG)
+  - Sega Genesis & Mega Drive (M68000 + Z80 / VDP Mode 5 / YM2612 / PSG)
+  - Nintendo DS (ARM946E-S + ARM7TDMI / 2D A-B / 3D GX / SPU de 16 canales)
+  - PlayStation Portable (MIPS32 Allegrex + VFPU / GE 3D / sceAudio)
+  - PlayStation 1 (R3000A + GTE / GPU / SPU ADPCM de 24 canales / CD-ROM)
 
 COMO EJECUTAR EN LINUX:
   1. Haz doble clic en 'run-studio.sh' (o ejecuta './run-studio.sh' en la terminal).
-  2. Arrastra y suelta tu ROM (.nes, .sfc, .smc, .gb, .gbc, .gba, .sms, .gg, .pce) en la ventana.
+  2. Arrastra y suelta tu ROM o imagen de disco en la ventana:
+     .nes, .sfc, .smc, .gb, .gbc, .gba, .sms, .gg, .pce, .sgx,
+     .md, .gen, .smd, .nds, .iso, .cso, .pbp, .cue, .bin
   3. Haz clic en "Recompilar y Ejecutar" para jugar a 60 FPS fluidos con
      sincronizacion de audio, guardados SRAM (.sav) y save states (F5 / F7).
 

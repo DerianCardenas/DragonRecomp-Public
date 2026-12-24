@@ -778,6 +778,17 @@ void Bus::on_scanline(uint16_t scanline) noexcept {
             auto_joypad_busy_ = true;
         }
     } else if (scanline == 227U) {
+        if (auto_joypad_busy_) {
+            // The automatic read latched both pads and clocked all 16 button bits out of
+            // them, so the serial shift registers are now exhausted. A standard controller
+            // keeps shifting in 1s past bit 16, which is what a later manual read of
+            // $4016/$4017 sees — games use exactly that to probe which port holds a pad
+            // (e.g. Super Mario All-Stars at $00:86F9). Leaving the registers untouched
+            // here made those probes read 0 and assign player 1 to the wrong joypad.
+            // https://problemkaputt.de/fullsnes.htm#snescontrollersioportsautomaticreading
+            joy1_shift_ = 0xFFFFU;
+            joy2_shift_ = 0xFFFFU;
+        }
         auto_joypad_busy_ = false;
     } else if (scanline >= 261U) {
         rdnmi_flag_ = false;

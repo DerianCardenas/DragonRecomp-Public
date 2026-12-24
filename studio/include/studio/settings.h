@@ -28,6 +28,13 @@ struct StudioSettings {
     AccentColor accent_color = AccentColor::Orange;
     bool auto_save_state = true;
     bool default_crt_filter = false;
+
+    // Window geometry and mode of the Studio window itself, restored at
+    // startup. width/height <= 0 means "use the size main() asked for".
+    int window_width = 0;
+    int window_height = 0;
+    bool window_maximized = true;
+    bool window_fullscreen = false;
 };
 
 class SettingsStore {

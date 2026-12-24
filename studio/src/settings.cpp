@@ -99,6 +99,10 @@ StudioSettings SettingsStore::defaults() {
     s.accent_color = AccentColor::Orange;
     s.auto_save_state = true;
     s.default_crt_filter = false;
+    s.window_width = 0;
+    s.window_height = 0;
+    s.window_maximized = true;
+    s.window_fullscreen = false;
     return s;
 }
 
@@ -148,6 +152,15 @@ bool SettingsStore::load(StudioSettings& out, const std::filesystem::path& path)
         out.default_crt_filter = (*game)["default_crt_filter"].value_or(false);
     }
 
+    if (const auto* win = root["window"].as_table()) {
+        const int64_t w = (*win)["width"].value_or(static_cast<int64_t>(0));
+        const int64_t h = (*win)["height"].value_or(static_cast<int64_t>(0));
+        out.window_width = static_cast<int>(std::clamp<int64_t>(w, 0, 16384));
+        out.window_height = static_cast<int>(std::clamp<int64_t>(h, 0, 16384));
+        out.window_maximized = (*win)["maximized"].value_or(true);
+        out.window_fullscreen = (*win)["fullscreen"].value_or(false);
+    }
+
     return true;
 }
 
@@ -172,6 +185,13 @@ bool SettingsStore::save(const StudioSettings& s, const std::filesystem::path& p
     game.insert("auto_save_state", s.auto_save_state);
     game.insert("default_crt_filter", s.default_crt_filter);
     root.insert("game", std::move(game));
+
+    toml::table win;
+    win.insert("width", static_cast<int64_t>(std::max(s.window_width, 0)));
+    win.insert("height", static_cast<int64_t>(std::max(s.window_height, 0)));
+    win.insert("maximized", s.window_maximized);
+    win.insert("fullscreen", s.window_fullscreen);
+    root.insert("window", std::move(win));
 
     std::error_code ec;
     if (path.has_parent_path()) {

@@ -333,3 +333,30 @@ código guest (una extensión no trivial del runtime HLE, de alcance y riesgo
 comparable al resto de pendientes ya señalados en este documento) y no se
 intentó a medias en esta sesión por el mismo criterio de prudencia usado para
 los demás puntos pendientes de Spec 007.
+
+## Corrección posterior al cierre (2026-12-22)
+
+- [x] **T09 — `nds_recomp_diff_tests` revienta en `windows-mingw`.**
+  El CI quedó en rojo desde el merge del PR #4: 62 tests, 1 fallo, SEGFAULT en el
+  test diferencial de NDS que agregó el criterio 4, mientras `linux-clang` y
+  `linux-gcc` pasaban.
+  - **Causa raíz (con evidencia):** el test mantiene dos `dragon::nds::Bus` vivos
+    a la vez, porque las comprobaciones finales comparan el estado del intérprete
+    contra el del código recompilado. `sizeof(dragon::nds::Bus)` es 1,650,928 B
+    (1.57 MiB) por valor — RAM principal, VRAM, paletas, OAM —, así que el test
+    pone 3.15 MiB en la pila. MinGW le da 2 MiB de pila a un ejecutable de
+    Windows; Linux da 8 MiB, que lo ocultaba. Todos los demás tests de NDS tienen
+    un solo `Bus` vivo por función (1.57 MiB, dentro del límite), que es por qué
+    este era el único afectado.
+  - **Reproducción:** en Linux con `ulimit -s 2048`, el binario sin arreglar
+    aborta con SIGSEGV (exit 139) antes de imprimir nada. Con el arreglo pasa, y
+    la suite completa pasa 64/64 con la pila limitada a 2 MiB.
+  - **Arreglo:** ambos buses al heap en el test, y lo mismo en `run_nds_app()`
+    (`nds/runtime/src/frontend.cpp`), que tenía el mismo patrón y es el camino que
+    corre en cada paquete de NDS en Windows: 1.57 MiB ahí dejaban menos de 0.4 MiB
+    de pila para SDL3, el rasterizador GX y los marcos del juego recompilado.
+  - **Vecinos revisados:** ningún otro frontend ni test queda cerca del límite de
+    2 MiB. Tamaños por valor: NDS 1.57 MiB, GBA 0.67, PCE 0.63, SNES 0.48, Genesis
+    0.49, NES 0.45 (el frontend de NES mantiene dos vivos, 0.93 MiB en total, el
+    segundo más expuesto), SMS 0.31, GB 0.20; `Ps1Runtime` y `PspRuntime` son de
+    5 y 20 KiB porque ya tienen su memoria en el heap.
