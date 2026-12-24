@@ -6,6 +6,7 @@
 #include <cstring>
 #include <exception>
 #include <fstream>
+#include <string>
 #include <vector>
 
 #include "dragon/save_state.h"
@@ -16,6 +17,8 @@
 #define SDL_MAIN_HANDLED
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
+
+#include "dragon/frontend/host_input.h"
 #endif
 
 namespace dragon::nes {
@@ -113,6 +116,7 @@ struct FrameHookContext {
     std::vector<uint32_t> crt_buffer;
 #if defined(DRAGON_HAVE_SDL3)
     SDL_Window* window = nullptr;
+    dragon::frontend::HostInput input;
     SDL_Renderer* renderer = nullptr;
     SDL_Texture* texture = nullptr;
     SDL_AudioStream* audio_stream = nullptr;
@@ -196,38 +200,49 @@ void on_frame_hook(CpuState* cpu, Bus* bus, void* user_data) {
         SDL_SetRenderDrawColor(ctx->renderer, 0, 0, 0, 255);
         SDL_RenderClear(ctx->renderer);
         SDL_RenderTexture(ctx->renderer, ctx->texture, nullptr, &dst_rect);
+        ctx->input.render(ctx->renderer);
         SDL_RenderPresent(ctx->renderer);
 
         SDL_Event ev;
+        ctx->input.ensure("nes", ctx->opts->rom_path, ctx->opts->headless);
         while (SDL_PollEvent(&ev)) {
+            // The overlay gets every event first: while it is open, or while it is
+            // waiting for a key to assign, the game must not also see that input.
+            if (ctx->input.handle_event(ev)) {
+                continue;
+            }
             if (ev.type == SDL_EVENT_QUIT) {
                 cpu->halted = 1U;
             } else if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat) {
                 if (ev.key.scancode == SDL_SCANCODE_ESCAPE) {
                     cpu->halted = 1U;
                 } else if (ev.key.scancode == SDL_SCANCODE_F5) {
-                    const auto target_path =
-                        (ctx->opts->save_state_path.empty() ||
-                         ctx->current_slot != ctx->opts->state_slot)
-                            ? slot_state_path(ctx->opts->rom_path, ctx->current_slot)
-                            : ctx->opts->save_state_path;
+                    const auto target_path = dragon::resolve_state_path(
+                        ctx->opts->rom_path, ctx->opts->save_state_path, ctx->opts->load_state_path,
+                        ctx->current_slot, ctx->opts->state_slot, true);
                     if (bus->save_state(*cpu, target_path)) {
                         std::printf("[DragonRecomp] Saved state to slot %d: %s\n",
                                     ctx->current_slot, target_path.string().c_str());
+                        // From Studio or the packaged game nobody sees stdout.
+                        ctx->input.notify("Estado guardado (ranura " +
+                                          std::to_string(ctx->current_slot) + ")");
                     } else {
+                        ctx->input.notify("No se pudo guardar el estado");
                         std::fprintf(stderr, "[DragonRecomp] Failed to save state to slot %d: %s\n",
                                      ctx->current_slot, target_path.string().c_str());
                     }
                 } else if (ev.key.scancode == SDL_SCANCODE_F7) {
-                    const auto target_path =
-                        (ctx->opts->load_state_path.empty() ||
-                         ctx->current_slot != ctx->opts->state_slot)
-                            ? slot_state_path(ctx->opts->rom_path, ctx->current_slot)
-                            : ctx->opts->load_state_path;
+                    const auto target_path = dragon::resolve_state_path(
+                        ctx->opts->rom_path, ctx->opts->save_state_path, ctx->opts->load_state_path,
+                        ctx->current_slot, ctx->opts->state_slot, false);
                     if (bus->load_state(*cpu, target_path)) {
                         std::printf("[DragonRecomp] Loaded state from slot %d: %s\n",
                                     ctx->current_slot, target_path.string().c_str());
+                        ctx->input.notify("Estado cargado (ranura " +
+                                          std::to_string(ctx->current_slot) + ")");
                     } else {
+                        ctx->input.notify("No hay estado en la ranura " +
+                                          std::to_string(ctx->current_slot));
                         std::fprintf(stderr,
                                      "[DragonRecomp] Failed to load state from slot %d: %s\n",
                                      ctx->current_slot, target_path.string().c_str());
@@ -273,36 +288,9 @@ void on_frame_hook(CpuState* cpu, Bus* bus, void* user_data) {
             }
         }
 
-        const bool* keys = SDL_GetKeyboardState(nullptr);
         uint8_t buttons = scripted_buttons;
-        if (keys) {
-            if (keys[SDL_SCANCODE_X] || keys[SDL_SCANCODE_J]) {
-                buttons |= kButtonA;
-            }
-            if (keys[SDL_SCANCODE_Z] || keys[SDL_SCANCODE_K]) {
-                buttons |= kButtonB;
-            }
-            if (keys[SDL_SCANCODE_RSHIFT] || keys[SDL_SCANCODE_TAB]) {
-                buttons |= kButtonSelect;
-            }
-            if (keys[SDL_SCANCODE_RETURN]) {
-                buttons |= kButtonStart;
-            }
-            if (keys[SDL_SCANCODE_UP] || keys[SDL_SCANCODE_W]) {
-                buttons |= kButtonUp;
-            }
-            if (keys[SDL_SCANCODE_DOWN] || keys[SDL_SCANCODE_S]) {
-                buttons |= kButtonDown;
-            }
-            if (keys[SDL_SCANCODE_LEFT] || keys[SDL_SCANCODE_A]) {
-                buttons |= kButtonLeft;
-            }
-            if (keys[SDL_SCANCODE_RIGHT] || keys[SDL_SCANCODE_D]) {
-                buttons |= kButtonRight;
-            }
-            // Coin insertion is edge-triggered in the SDL event loop above
-            // (keys C / 5 / 6), not polled here, so one press = one coin.
-        }
+        buttons |= static_cast<uint8_t>(ctx->input.poll());
+
         bus->set_controller(0U, buttons);
 
         // Auto-insert credit at frame 25 for arcade titles to seamlessly advance past attract mode
@@ -527,7 +515,7 @@ int run_nes_app(const RunnerOptions& opts) {
 #if defined(DRAGON_HAVE_SDL3)
         if (!opts.headless) {
             SDL_SetMainReady();
-            if (!SDL_Init(SDL_INIT_VIDEO)) {
+            if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
                 std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
                 return 1;
             }

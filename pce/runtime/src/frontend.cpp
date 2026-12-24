@@ -7,13 +7,17 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <string>
 #include <thread>
 #include <vector>
 
+#include "dragon/save_state.h"
 #include "pce/interpreter.h"
 
 #if defined(DRAGON_HAVE_SDL3) && DRAGON_HAVE_SDL3
 #include <SDL3/SDL.h>
+
+#include "dragon/frontend/host_input.h"
 #endif
 
 namespace dragon::pce {
@@ -25,14 +29,6 @@ std::filesystem::path default_save_path(const std::filesystem::path& rom_path) {
     p.replace_extension(".sav");
     return p;
 }
-
-#if defined(DRAGON_HAVE_SDL3) && DRAGON_HAVE_SDL3
-std::filesystem::path slot_state_path(const std::filesystem::path& rom_path, int slot) {
-    auto p = rom_path;
-    p.replace_extension(".state" + std::to_string(slot));
-    return p;
-}
-#endif
 
 struct HeadlessFrameCtx {
     const RunnerOptions* opts = nullptr;
@@ -65,6 +61,7 @@ void headless_on_frame(PceCpuState* cpu, Bus* bus, void* user_data) {
 struct SdlFrameCtx {
     const RunnerOptions* opts = nullptr;
     SDL_Window* window = nullptr;
+    dragon::frontend::HostInput input;
     SDL_Renderer* renderer = nullptr;
     SDL_Texture* tex = nullptr;
     SDL_AudioStream* audio = nullptr;
@@ -123,6 +120,7 @@ void sdl_poll_and_present(PceCpuState* cpu, Bus* bus, void* user_data) {
                 SDL_RenderLine(ctx->renderer, dst.x, y, dst.x + dst.w, y);
             }
         }
+        ctx->input.render(ctx->renderer);
         SDL_RenderPresent(ctx->renderer);
     }
 
@@ -138,8 +136,14 @@ void sdl_poll_and_present(PceCpuState* cpu, Bus* bus, void* user_data) {
         ctx->next_frame_ns += kFrameDurationNs;
     }
 
+    ctx->input.ensure("pce", ctx->opts->rom_path, false);
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {
+        // The overlay gets every event first: while it is open, or while it is waiting
+        // for a key to assign, the game must not also see that input.
+        if (ctx->input.handle_event(ev)) {
+            continue;
+        }
         if (ev.type == SDL_EVENT_QUIT) {
             bus->set_frame_stop(true);
         } else if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat) {
@@ -154,25 +158,41 @@ void sdl_poll_and_present(PceCpuState* cpu, Bus* bus, void* user_data) {
             } else if (k == SDLK_F9) {
                 ctx->crt_filter = !ctx->crt_filter;
             } else if (k == SDLK_F5) {
-                bus->save_state(slot_state_path(ctx->opts->rom_path, ctx->slot), *cpu);
+                if (bus->save_state(
+                        dragon::resolve_state_path(ctx->opts->rom_path, ctx->opts->save_state_path,
+                                                   ctx->opts->load_state_path, ctx->slot,
+                                                   ctx->opts->state_slot, true),
+                        *cpu)) {
+                    ctx->input.notify("Estado guardado (ranura " + std::to_string(ctx->slot) + ")");
+                } else {
+                    ctx->input.notify("No se pudo guardar el estado");
+                }
             } else if (k == SDLK_F7) {
-                bus->load_state(slot_state_path(ctx->opts->rom_path, ctx->slot), *cpu);
+                if (bus->load_state(
+                        dragon::resolve_state_path(ctx->opts->rom_path, ctx->opts->save_state_path,
+                                                   ctx->opts->load_state_path, ctx->slot,
+                                                   ctx->opts->state_slot, false),
+                        *cpu)) {
+                    ctx->input.notify("Estado cargado (ranura " + std::to_string(ctx->slot) + ")");
+                } else {
+                    ctx->input.notify("No hay estado en la ranura " + std::to_string(ctx->slot));
+                }
             } else if (k >= SDLK_0 && k <= SDLK_9) {
                 ctx->slot = static_cast<int>(k - SDLK_0);
             }
         }
     }
 
-    const bool* keys = SDL_GetKeyboardState(nullptr);
+    const uint32_t pressed = ctx->input.poll();
     InputState in{};
-    in.up = keys[SDL_SCANCODE_UP] || keys[SDL_SCANCODE_W];
-    in.down = keys[SDL_SCANCODE_DOWN] || keys[SDL_SCANCODE_S];
-    in.left = keys[SDL_SCANCODE_LEFT] || keys[SDL_SCANCODE_A];
-    in.right = keys[SDL_SCANCODE_RIGHT] || keys[SDL_SCANCODE_D];
-    in.button1 = keys[SDL_SCANCODE_Z] || keys[SDL_SCANCODE_J];
-    in.button2 = keys[SDL_SCANCODE_X] || keys[SDL_SCANCODE_K];
-    in.select = keys[SDL_SCANCODE_RSHIFT] || keys[SDL_SCANCODE_TAB] || keys[SDL_SCANCODE_BACKSPACE];
-    in.run = keys[SDL_SCANCODE_RETURN] || keys[SDL_SCANCODE_SPACE];
+    in.up = (pressed & (1U << 0U)) != 0U;
+    in.down = (pressed & (1U << 1U)) != 0U;
+    in.left = (pressed & (1U << 2U)) != 0U;
+    in.right = (pressed & (1U << 3U)) != 0U;
+    in.button1 = (pressed & (1U << 4U)) != 0U;
+    in.button2 = (pressed & (1U << 5U)) != 0U;
+    in.select = (pressed & (1U << 6U)) != 0U;
+    in.run = (pressed & (1U << 7U)) != 0U;
     bus->set_input(in);
 }
 #endif
@@ -191,7 +211,8 @@ FrameStats analyze_framebuffer(const Vdc& vdc) noexcept {
 
     for (int y = 0; y < vh; ++y) {
         for (int x = 0; x < vw; ++x) {
-            const uint32_t px = fb[static_cast<size_t>(y) * Vdc::kMaxWidth + static_cast<size_t>(x)];
+            const uint32_t px =
+                fb[static_cast<size_t>(y) * Vdc::kMaxWidth + static_cast<size_t>(x)];
             if (px != stats.backdrop_color) {
                 ++stats.non_backdrop_pixels;
             }
@@ -223,7 +244,8 @@ bool write_framebuffer_ppm(const std::filesystem::path& path, const Vdc& vdc) {
     out << "P6\n" << vw << " " << vh << "\n255\n";
     for (int y = 0; y < vh; ++y) {
         for (int x = 0; x < vw; ++x) {
-            const uint32_t px = fb[static_cast<size_t>(y) * Vdc::kMaxWidth + static_cast<size_t>(x)];
+            const uint32_t px =
+                fb[static_cast<size_t>(y) * Vdc::kMaxWidth + static_cast<size_t>(x)];
             const char rgb[3] = {
                 static_cast<char>(px & 0xFFU),
                 static_cast<char>((px >> 8U) & 0xFFU),
@@ -256,42 +278,51 @@ bool parse_runner_args(int argc, char** argv, RunnerOptions& opts, int& exit_cod
             return false;
         } else if (arg == "--rom") {
             const char* v = need_val("--rom");
-            if (!v) return false;
+            if (!v)
+                return false;
             opts.rom_path = v;
         } else if (arg == "--save") {
             const char* v = need_val("--save");
-            if (!v) return false;
+            if (!v)
+                return false;
             opts.save_path = v;
         } else if (arg == "--save-state") {
             const char* v = need_val("--save-state");
-            if (!v) return false;
+            if (!v)
+                return false;
             opts.save_state_path = v;
         } else if (arg == "--load-state") {
             const char* v = need_val("--load-state");
-            if (!v) return false;
+            if (!v)
+                return false;
             opts.load_state_path = v;
         } else if (arg == "--headless") {
             opts.headless = true;
         } else if (arg == "--frames") {
             const char* v = need_val("--frames");
-            if (!v) return false;
+            if (!v)
+                return false;
             opts.headless_frames = std::strtoull(v, nullptr, 10);
         } else if (arg == "--headlessframes" || arg == "--headless-frames") {
             const char* v = need_val(arg.c_str());
-            if (!v) return false;
+            if (!v)
+                return false;
             opts.headless = true;
             opts.headless_frames = std::strtoull(v, nullptr, 10);
         } else if (arg == "--press-start-frame" || arg == "--press-start") {
             const char* v = need_val(arg.c_str());
-            if (!v) return false;
+            if (!v)
+                return false;
             opts.press_start_frame = std::strtoull(v, nullptr, 10);
         } else if (arg == "--dump-ppm") {
             const char* v = need_val("--dump-ppm");
-            if (!v) return false;
+            if (!v)
+                return false;
             opts.dump_ppm_path = v;
         } else if (arg == "--scale") {
             const char* v = need_val("--scale");
-            if (!v) return false;
+            if (!v)
+                return false;
             opts.window_scale = std::clamp(std::atoi(v), 1, 8);
         } else if (arg == "--fullscreen") {
             opts.fullscreen = true;
@@ -365,10 +396,11 @@ int run_pce_app(const RunnerOptions& opts) {
             write_framebuffer_ppm(opts.dump_ppm_path, bus.vdc());
         }
         const FrameStats st = analyze_framebuffer(bus.vdc());
-        std::printf("PCE headless done: %llu frames, %zu non-backdrop px, %zu distinct colors, "
-                    "%llu fallbacks\n",
-                    static_cast<unsigned long long>(frames), st.non_backdrop_pixels,
-                    st.distinct_colors, static_cast<unsigned long long>(bus.fallback_count()));
+        std::printf(
+            "PCE headless done: %llu frames, %zu non-backdrop px, %zu distinct colors, "
+            "%llu fallbacks\n",
+            static_cast<unsigned long long>(frames), st.non_backdrop_pixels, st.distinct_colors,
+            static_cast<unsigned long long>(bus.fallback_count()));
 
         bus.cartridge().save_bram(save_path);
         if (!opts.save_state_path.empty()) {
@@ -381,7 +413,7 @@ int run_pce_app(const RunnerOptions& opts) {
     std::fprintf(stderr, "error: built without SDL3; run with --headless\n");
     return 1;
 #else
-    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_EVENTS)) {
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_EVENTS | SDL_INIT_GAMEPAD)) {
         std::fprintf(stderr, "error: SDL_Init failed: %s\n", SDL_GetError());
         return 1;
     }
@@ -404,9 +436,9 @@ int run_pce_app(const RunnerOptions& opts) {
         return 1;
     }
 
-    SDL_Texture* tex = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32,
-                                         SDL_TEXTUREACCESS_STREAMING, Vdc::kMaxWidth,
-                                         Vdc::kMaxHeight);
+    SDL_Texture* tex =
+        SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STREAMING,
+                          Vdc::kMaxWidth, Vdc::kMaxHeight);
     if (tex) {
         SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_NEAREST);
     }
@@ -453,8 +485,10 @@ int run_pce_app(const RunnerOptions& opts) {
         bus.save_state(opts.save_state_path, cpu);
     }
 
-    if (audio) SDL_DestroyAudioStream(audio);
-    if (tex) SDL_DestroyTexture(tex);
+    if (audio)
+        SDL_DestroyAudioStream(audio);
+    if (tex)
+        SDL_DestroyTexture(tex);
     SDL_DestroyRenderer(renderer);
     SDL_DestroyWindow(window);
     SDL_Quit();

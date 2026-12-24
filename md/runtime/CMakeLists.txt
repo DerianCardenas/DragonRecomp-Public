@@ -32,7 +32,7 @@ target_link_libraries(md_runtime PUBLIC
 
 if(SDL3_FOUND)
   target_compile_definitions(md_runtime PUBLIC DRAGON_HAVE_SDL3=1)
-  target_link_libraries(md_runtime PUBLIC SDL3::SDL3)
+  target_link_libraries(md_runtime PUBLIC SDL3::SDL3 dragon_frontend)
 endif()
 
 add_executable(md_runner src/md_runner_main.cpp)

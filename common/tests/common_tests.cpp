@@ -1,4 +1,6 @@
+#include <array>
 #include <cassert>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -11,12 +13,14 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
-#include <windows.h>
 #include <shellapi.h>
+#include <windows.h>
 #endif
 
 #include "dragon/config.h"
 #include "dragon/file_io.h"
+#include "dragon/input.h"
+#include "dragon/input_overlay.h"
 #include "dragon/log.h"
 #include "dragon/process.h"
 #include "dragon/rom_locator.h"
@@ -188,8 +192,8 @@ void test_rom_locator_all_consoles() {
         assert(dragon::try_write_binary_file(full_path, bytes));
         const std::string sha = dragon::sha1_hex(bytes);
 
-        const auto resolved =
-            dragon::resolve_rom_path(root / "non_existent_declared.rom", sha, "DRAGON_TEST_ROM_ROOT");
+        const auto resolved = dragon::resolve_rom_path(root / "non_existent_declared.rom", sha,
+                                                       "DRAGON_TEST_ROM_ROOT");
         assert(resolved == full_path);
     }
 
@@ -204,8 +208,8 @@ void test_rom_locator_all_consoles() {
         const auto hdr_path = root / "copier_headered.SMS";
         assert(dragon::try_write_binary_file(hdr_path, sms_with_hdr));
 
-        const auto resolved = dragon::resolve_rom_path("", clean_sha, "DRAGON_TEST_ROM_ROOT",
-                                                       {".sms", ".gg"});
+        const auto resolved =
+            dragon::resolve_rom_path("", clean_sha, "DRAGON_TEST_ROM_ROOT", {".sms", ".gg"});
         assert(resolved == hdr_path);
     }
 
@@ -336,6 +340,364 @@ void test_save_state_header() {
     assert(p.string() == "/path/to/game.state3");
 }
 
+void test_resolve_state_path() {
+    const std::filesystem::path rom = "/roms/game.sfc";
+    const std::filesystem::path autosave = "/pkg/autosave.state";
+
+    // Nothing on the command line: both hotkeys use the per-slot file next to the ROM.
+    assert(dragon::resolve_state_path(rom, "", "", 0, 0, true).string() == "/roms/game.state0");
+    assert(dragon::resolve_state_path(rom, "", "", 0, 0, false).string() == "/roms/game.state0");
+
+    // Studio's autosave launch: --save-state only, no --load-state. F7 must read the
+    // same file F5 wrote instead of falling back to <rom>.state0.
+    assert(dragon::resolve_state_path(rom, autosave, "", 0, 0, true) == autosave);
+    assert(dragon::resolve_state_path(rom, autosave, "", 0, 0, false) == autosave);
+
+    // And the mirror case, --load-state only.
+    assert(dragon::resolve_state_path(rom, "", autosave, 0, 0, true) == autosave);
+    assert(dragon::resolve_state_path(rom, "", autosave, 0, 0, false) == autosave);
+
+    // Each direction still prefers its own option when both are given.
+    assert(dragon::resolve_state_path(rom, "/a.state", "/b.state", 0, 0, true).string() ==
+           "/a.state");
+    assert(dragon::resolve_state_path(rom, "/a.state", "/b.state", 0, 0, false).string() ==
+           "/b.state");
+
+    // Picking another slot never touches the autosave.
+    assert(dragon::resolve_state_path(rom, autosave, "", 4, 0, true).string() ==
+           "/roms/game.state4");
+    assert(dragon::resolve_state_path(rom, autosave, "", 4, 0, false).string() ==
+           "/roms/game.state4");
+
+    // A non-zero --state-slot keeps the explicit path on that slot.
+    assert(dragon::resolve_state_path(rom, autosave, "", 2, 2, true) == autosave);
+    assert(dragon::resolve_state_path(rom, autosave, "", 0, 2, true).string() ==
+           "/roms/game.state0");
+}
+
+// ---------------------------------------------------------------------------
+// Spec 011: shared input layer
+// ---------------------------------------------------------------------------
+
+void test_console_button_tables() {
+    const char* ids[] = {"nes", "snes", "gb", "gba", "sms", "pce", "md", "nds", "psp", "ps1"};
+    for (const char* id : ids) {
+        const auto* c = dragon::input::console_buttons(id);
+        assert(c != nullptr);
+        assert(c->count > 0U);
+        // Every button must have a non-zero, unique mask and a unique id: the frontends
+        // index their hardware register by that mask, and the TOML file by that id.
+        for (size_t i = 0; i < c->count; ++i) {
+            assert(c->buttons[i].mask != 0U);
+            assert(c->buttons[i].id != nullptr && c->buttons[i].id[0] != '\0');
+            assert(c->buttons[i].label != nullptr && c->buttons[i].label[0] != '\0');
+            for (size_t j = i + 1; j < c->count; ++j) {
+                assert(c->buttons[i].mask != c->buttons[j].mask);
+                assert(std::strcmp(c->buttons[i].id, c->buttons[j].id) != 0);
+            }
+        }
+    }
+    assert(dragon::input::console_buttons("n64") == nullptr);
+    assert(dragon::input::console_buttons("") == nullptr);
+}
+
+void test_console_defaults_match_hardware() {
+    using namespace dragon::input;
+
+    // The masks each frontend had wired in, so a reshuffle of the tables cannot silently
+    // move a button to the wrong hardware bit.
+    struct Expect {
+        const char* console;
+        const char* button;
+        uint32_t mask;
+        int key;
+    };
+    const Expect expects[] = {
+        {"nes", "a", 1U << 0U, key::kX},       {"nes", "start", 1U << 3U, key::kReturn},
+        {"snes", "b", 0x8000U, key::kZ},       {"snes", "r", 0x0010U, key::kE},
+        {"snes", "up", 0x0800U, key::kUp},     {"gb", "a", 1U << 0U, key::kZ},
+        {"gba", "l", 1U << 9U, key::kQ},       {"gba", "r", 1U << 8U, key::kE},
+        {"md", "a", 1U << 6U, key::kZ},        {"md", "mode", 1U << 11U, key::kRShift},
+        {"nds", "a", 1U << 0U, key::kX},       {"nds", "y", 1U << 11U, key::kC},
+        {"psp", "cross", 0x4000U, key::kZ},    {"psp", "select", 0x0001U, key::kRShift},
+        {"ps1", "square", 1U << 15U, key::kC}, {"ps1", "l2", 1U << 8U, key::k1},
+    };
+    for (const auto& e : expects) {
+        const auto* c = console_buttons(e.console);
+        assert(c != nullptr);
+        bool found = false;
+        for (size_t i = 0; i < c->count; ++i) {
+            if (std::strcmp(c->buttons[i].id, e.button) == 0) {
+                assert(c->buttons[i].mask == e.mask);
+                assert(c->buttons[i].default_key == e.key);
+                found = true;
+                break;
+            }
+        }
+        assert(found);
+    }
+}
+
+void test_axis_dead_zone() {
+    using dragon::input::axis_active;
+    assert(!axis_active(0, 1, 8000));
+    assert(!axis_active(7999, 1, 8000));
+    assert(axis_active(8000, 1, 8000));
+    assert(axis_active(32767, 1, 8000));
+    assert(!axis_active(-32768, 1, 8000));
+    assert(axis_active(-8000, -1, 8000));
+    assert(!axis_active(-7999, -1, 8000));
+    assert(!axis_active(32767, -1, 8000));
+    // dir 0 means "no axis bound", whatever the stick reads.
+    assert(!axis_active(32767, 0, 8000));
+    // A negative dead zone is taken as its magnitude rather than inverting the test.
+    assert(axis_active(9000, 1, -8000));
+}
+
+void test_input_map_poll() {
+    using namespace dragon::input;
+    const auto* snes = console_buttons("snes");
+    assert(snes != nullptr);
+    InputMap map(*snes);
+
+    std::array<bool, 256> keys{};
+    std::array<bool, 16> pad{};
+    std::array<int16_t, 6> axes{};
+
+    const auto poll = [&]() {
+        DeviceState dev;
+        dev.keys = keys.data();
+        dev.key_count = keys.size();
+        dev.pad_buttons = pad.data();
+        dev.pad_button_count = pad.size();
+        dev.axes = axes.data();
+        dev.axis_count = axes.size();
+        return map.poll(dev);
+    };
+
+    assert(poll() == 0U);
+
+    keys[key::kRight] = true;  // arrow key
+    assert(poll() == 0x0100U);
+    keys[key::kRight] = false;
+    keys[key::kD] = true;  // the WASD alias reaches the same bit
+    assert(poll() == 0x0100U);
+    keys[key::kD] = false;
+
+    pad[pad::kSouth] = true;  // gamepad B
+    assert(poll() == 0x8000U);
+    pad[pad::kSouth] = false;
+
+    axes[axis::kLeftY] = -20000;  // left stick up
+    assert(poll() == 0x0800U);
+    axes[axis::kLeftY] = -4000;  // inside the dead zone
+    assert(poll() == 0U);
+    axes[axis::kLeftY] = 0;
+
+    // Several buttons at once, from different devices.
+    keys[key::kZ] = true;
+    pad[pad::kStart] = true;
+    axes[axis::kLeftX] = 30000;
+    assert(poll() == (0x8000U | 0x1000U | 0x0100U));
+
+    // A null device must not be read.
+    DeviceState empty;
+    assert(map.poll(empty) == 0U);
+}
+
+void test_input_map_rebinding() {
+    using namespace dragon::input;
+    const auto* nes = console_buttons("nes");
+    assert(nes != nullptr);
+    InputMap map(*nes);
+
+    size_t a = map.count(), b = map.count();
+    for (size_t i = 0; i < map.count(); ++i) {
+        if (std::strcmp(map.button(i).id, "a") == 0)
+            a = i;
+        if (std::strcmp(map.button(i).id, "b") == 0)
+            b = i;
+    }
+    assert(a < map.count() && b < map.count());
+    assert(map.binding(a).key == key::kX);
+    assert(map.binding(b).key == key::kZ);
+
+    // Binding a key already used elsewhere clears it there, so one key never drives two
+    // buttons at once.
+    map.bind_key(a, key::kZ);
+    assert(map.binding(a).key == key::kZ);
+    assert(map.binding(b).key == kUnbound);
+    assert(map.binding(b).alt_key == key::kK);  // the alias is untouched
+
+    map.bind_pad_button(b, pad::kSouth);  // was A's
+    assert(map.binding(b).pad_button == pad::kSouth);
+    assert(map.binding(a).pad_button == kUnbound);
+
+    map.reset_to_defaults();
+    assert(map.binding(a).key == key::kX);
+    assert(map.binding(b).key == key::kZ);
+    assert(map.binding(a).pad_button == pad::kSouth);
+}
+
+void test_input_map_toml_round_trip() {
+    using namespace dragon::input;
+    const auto* md = console_buttons("md");
+    assert(md != nullptr);
+
+    InputMap saved(*md);
+    saved.bind_key(0, key::kN);
+    saved.bind_axis(1, axis::kRightY, 1);
+    const std::string text = saved.to_toml();
+
+    InputMap loaded(*md);
+    assert(loaded.from_toml(text));
+    for (size_t i = 0; i < loaded.count(); ++i) {
+        assert(loaded.binding(i) == saved.binding(i));
+    }
+
+    // Bindings written for another console are refused rather than applied to the wrong
+    // button table.
+    InputMap other(*console_buttons("nes"));
+    assert(!other.from_toml(text));
+
+    // Garbage is refused and leaves the map alone.
+    InputMap intact(*md);
+    assert(!intact.from_toml("this is = = not toml"));
+    assert(intact.binding(0).key == md->buttons[0].default_key);
+
+    // A partial file keeps the defaults for whatever it does not mention.
+    InputMap partial(*md);
+    assert(partial.from_toml("console = \"md\"\n\n[start]\nkey = 44\n"));
+    size_t start = partial.count();
+    for (size_t i = 0; i < partial.count(); ++i) {
+        if (std::strcmp(partial.button(i).id, "start") == 0)
+            start = i;
+    }
+    assert(start < partial.count());
+    assert(partial.binding(start).key == key::kSpace);
+    assert(partial.binding(0).key == md->buttons[0].default_key);
+}
+
+void test_input_map_file_io() {
+    using namespace dragon::input;
+    const auto dir = std::filesystem::temp_directory_path() / "dragon_input_test";
+    std::filesystem::remove_all(dir);
+
+    const auto rom = dir / "Some Game (USA).sfc";
+    const auto expected = dir / "Some Game (USA).controls.toml";
+    assert(InputMap::path_for_rom(rom) == expected);
+
+    InputMap map(*console_buttons("snes"));
+    map.bind_key(0, key::kN);
+    assert(map.save(expected));  // creates the directory on the way
+    assert(std::filesystem::exists(expected));
+
+    InputMap reread(*console_buttons("snes"));
+    assert(reread.load(expected));
+    assert(reread.binding(0).key == key::kN);
+
+    // A missing file is not an error the caller has to special-case: the map keeps its
+    // defaults and load() just reports false.
+    InputMap missing(*console_buttons("snes"));
+    assert(!missing.load(dir / "nope.controls.toml"));
+    assert(missing.binding(0).key == key::kUp);
+
+    std::filesystem::remove_all(dir);
+}
+
+void test_overlay_model() {
+    using namespace dragon::input;
+    using Mode = OverlayModel::Mode;
+
+    const auto dir = std::filesystem::temp_directory_path() / "dragon_overlay_test";
+    std::filesystem::remove_all(dir);
+    const auto path = dir / "game.controls.toml";
+
+    InputMap map(*console_buttons("snes"));
+    OverlayModel ov(map, path);
+
+    assert(!ov.visible());
+    assert(ov.mode() == Mode::kClosed);
+    // Commands are ignored while closed, so a stray key press cannot rebind anything.
+    ov.move(1);
+    assert(ov.selection() == 0U);
+    assert(!ov.capture_key(key::kN));
+
+    ov.toggle();
+    assert(ov.visible() && ov.mode() == Mode::kBrowsing);
+
+    // Navigation wraps instead of sticking at the ends.
+    ov.move(-1);
+    assert(ov.selection() == map.count() - 1U);
+    ov.move(1);
+    assert(ov.selection() == 0U);
+    ov.move(3);
+    assert(ov.selection() == 3U);
+
+    // Capturing a key.
+    ov.begin_capture_key();
+    assert(ov.mode() == Mode::kCaptureKey);
+    assert(!ov.status().empty());
+    assert(!ov.capture_pad_button(pad::kSouth));  // wrong capture kind
+    assert(ov.capture_key(key::kN));
+    assert(ov.mode() == Mode::kBrowsing);
+    assert(map.binding(3).key == key::kN);
+    assert(ov.dirty());
+
+    // Capturing a pad button, and a stick push.
+    ov.begin_capture_pad();
+    assert(ov.mode() == Mode::kCapturePad);
+    assert(!ov.capture_key(key::kZ));
+    assert(ov.capture_pad_button(pad::kNorth));
+    assert(map.binding(3).pad_button == pad::kNorth);
+    ov.begin_capture_pad();
+    assert(ov.capture_axis(axis::kRightX, -1));
+    assert(map.binding(3).axis == axis::kRightX);
+    assert(map.binding(3).axis_dir == -1);
+
+    // Cancel leaves capture first, and only then closes the overlay.
+    ov.begin_capture_key();
+    ov.cancel();
+    assert(ov.mode() == Mode::kBrowsing);
+    ov.cancel();
+    assert(!ov.visible());
+
+    ov.open();
+    ov.move(2);
+    ov.clear_selected();
+    assert(map.binding(2).key == kUnbound);
+    assert(map.binding(2).pad_button == kUnbound);
+
+    ov.reset_defaults();
+    assert(map.binding(2).key == console_buttons("snes")->buttons[2].default_key);
+    assert(map.binding(3).key == console_buttons("snes")->buttons[3].default_key);
+
+    // Saving writes the file and clears the dirty flag.
+    ov.move(1);
+    ov.begin_capture_key();
+    ov.capture_key(key::kN);
+    assert(ov.dirty());
+    assert(ov.save());
+    assert(!ov.dirty());
+    assert(std::filesystem::exists(path));
+    assert(ov.status() == "Guardado");
+
+    InputMap reread(*console_buttons("snes"));
+    assert(reread.load(path));
+    for (size_t i = 0; i < reread.count(); ++i) {
+        assert(reread.binding(i) == map.binding(i));
+    }
+
+    // With nowhere to save it reports the failure rather than pretending.
+    InputMap other(*console_buttons("nes"));
+    OverlayModel nowhere(other, {});
+    nowhere.open();
+    assert(!nowhere.save());
+    assert(!nowhere.status().empty());
+
+    std::filesystem::remove_all(dir);
+}
+
 }  // namespace
 
 int main() {
@@ -345,6 +707,15 @@ int main() {
     test_config_parser();
     test_file_io();
     test_save_state_header();
+    test_resolve_state_path();
+    test_console_button_tables();
+    test_console_defaults_match_hardware();
+    test_axis_dead_zone();
+    test_input_map_poll();
+    test_input_map_rebinding();
+    test_input_map_toml_round_trip();
+    test_input_map_file_io();
+    test_overlay_model();
     std::printf("dragon_common_tests: all tests passed\n");
     return 0;
 }

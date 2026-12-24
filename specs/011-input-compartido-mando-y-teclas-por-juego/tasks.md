@@ -1,0 +1,113 @@
+# Tasks 011: Autoguardado, Input Compartido, Mando y Configurador de Teclas
+
+> **Spec Asociada:** [Spec 011](spec.md) · [Plan](plan.md)
+> **Estado:** EN PROGRESO. Fase A cerrada el 2026-12-24; fases B–F pendientes.
+
+---
+
+## Fase A — Autoguardado
+
+- [x] **1.1 F5 y F7 resuelven la misma ruta, y Studio recupera el autoguardado** *(2026-12-24)*
+  - [x] `dragon::resolve_state_path()` en `common/include/dragon/save_state.h`: en el
+        slot que indicó la línea de comandos cada dirección prefiere su propia opción
+        y, si falta, cae en la de la otra, de modo que F7 lee lo que F5 escribió.
+        Cualquier otro slot (0–9) sigue usando el archivo junto a la ROM.
+  - [x] Las 10 consolas migradas a ese resolutor (20 puntos de llamada). SMS y PCE
+        tenían además su propio `slot_state_path` local, que ignoraba por completo
+        `--save-state`/`--load-state`; eliminado en ambas.
+  - [x] Studio pasa `--load-state <workdir>/autosave.state` cuando el autoguardado
+        está activo y el archivo ya existe, en los dos sitios de lanzamiento
+        (`app.cpp` y `pipeline.cpp`). Antes solo pasaba `--save-state`, así que el
+        autoguardado se escribía y no se recuperaba nunca.
+  - [x] `test_resolve_state_path` en `common/tests/common_tests.cpp`: caso sin
+        opciones, caso de Studio (solo `--save-state`), caso espejo (solo
+        `--load-state`), ambas opciones a la vez, slots 0–9 sin pisar el autoguardado
+        y `--state-slot` distinto de 0.
+  - [x] `ctest` **65/65 (100%)**, build sin warnings.
+
+## Fase B — Núcleo de input compartido
+
+- [x] **2.1 `dragon::input`: `ButtonDesc`, `InputMap` y TOML por juego** *(2026-12-24)*
+  - [x] `common/include/dragon/input.h` + `common/src/input.cpp`, dentro de
+        `dragon_common`, que las 10 consolas ya enlazan. **Sin SDL**: las constantes de
+        scancode, botón y eje van espejadas como enteros para poder probar el mapeo en un
+        build headless de CI sin SDL instalado.
+  - [x] `common/src/input_sdl_abi.cpp`: 50 `static_assert` que comparan esas constantes
+        con las de SDL3 donde SDL3 está disponible, de modo que un desajuste es un error
+        de compilación y no un binding por defecto silenciosamente equivocado.
+  - [x] `InputMap`: defaults, reasignación que libera la tecla o botón allí donde ya
+        estuviera (una tecla nunca dispara dos botones), `poll()` de teclado + botones +
+        ejes con zona muerta, TOML y archivo `<rom>.controls.toml`.
+- [x] **2.2 Tablas de botones y defaults de las 10 consolas, con test por consola** *(2026-12-24)*
+  - [x] Las 10 tablas con la máscara de hardware real de cada consola (`kButton*`,
+        `kBtn*`, `kPspCtrl*`, `kPs1Pad*`); SMS y PCE, que manejan un struct de bools en
+        vez de una máscara, llevan bits propios de esta capa.
+  - [x] 7 tests nuevos: tablas (máscaras e ids únicos y no vacíos), defaults contra el
+        hardware, zona muerta de ejes, `poll()` multi-dispositivo, reasignación con
+        liberación, round trip de TOML (incluidos archivo de otra consola, TOML inválido
+        y archivo parcial) y E/S de archivos.
+  - [x] `ctest` **65/65 (100%)**, sin warnings en Clang ni en GCC.
+
+## Fase C — Mando
+
+- [x] **3.1 `dragon::frontend::GamepadManager`** *(2026-12-24)*
+  - [x] Nueva lib `dragon_frontend` (`common/frontend/`), solo lo que habla con SDL;
+        la lógica sigue en `dragon_common`, sin SDL y probada headless.
+  - [x] Abre todos los mandos presentes, y los atiende conectados y desconectados en
+        caliente vía `SDL_EVENT_GAMEPAD_ADDED` / `_REMOVED`.
+  - [x] Varios mandos se fusionan en un `PadState`: cualquiera mueve cualquier botón, y
+        los ejes se mezclan por magnitud para que un mando en reposo no cancele el empuje
+        de otro.
+- [x] **3.2 Conversión eje → dirección con zona muerta, con tests headless** *(2026-12-24)*
+  - [x] `axis_active()` en el núcleo sin SDL, con su test (umbral exacto, signo, `dir`
+        cero y zona muerta negativa). Los gatillos solo cuentan en positivo.
+
+## Fase D — Overlay y avisos
+
+- [x] **4.1 Máquina de estados del overlay, headless y con tests** *(2026-12-24)*
+  - [x] `dragon::input::OverlayModel` en `dragon_common`: abrir, navegar con vuelta,
+        capturar tecla, capturar botón o eje, quitar asignación, restaurar valores por
+        defecto, guardar. Nombrar un scancode o un botón se deja al renderizador, que sí
+        tiene SDL a mano.
+  - [x] Test de 1 caso con 40 asertos: comandos ignorados con el overlay cerrado, vuelta
+        en los extremos, captura cruzada rechazada, cancelar que sale de captura antes de
+        cerrar, y guardado que se relee igual.
+- [x] **4.2 Dibujado con `SDL_Renderer`** *(2026-12-24)*
+  - [x] Se usa `SDL_RenderDebugText`, que SDL3 ya trae: ni fuente embebida, ni SDL_ttf, ni
+        ImGui en los runtimes empaquetados.
+- [x] **4.3 Aviso en pantalla al guardar y cargar estado** *(2026-12-24)*
+  - [x] `dragon::frontend::Toast`, en las 10 consolas. MD, NDS, SMS, PCE, PSP y PS1
+        además ignoraban el valor de retorno de `save_state` / `load_state`, así que un
+        fallo no se notaba en ningún sitio; ahora se mira y se dice en pantalla.
+
+## Fase E — Migración *(2026-12-24, las 10)*
+
+- [x] **5.0 `dragon::frontend::HostInput`** — fachada que reúne bindings, overlay, mandos
+      y aviso en un solo miembro y se construye sola en el primer frame, de modo que
+      migrar una consola son ~8 puntos de contacto y no hay que cablear nada por `main()`.
+- [x] **5.1 SNES** · [x] **5.2 NES, GB, GBA** · [x] **5.3 SMS, PCE, MD** · [x] **5.4 NDS**
+- [x] **5.5 PSP y PS1** — tenían su propio mando, que abría solo el primero; ahora usan el
+      compartido. El stick analógico de PSP sigue siendo suyo (un binding mapea a un
+      botón, no a un valor) y lee los ejes vía `HostInput::read_pads()`.
+- [x] Las 10 inicializan `SDL_INIT_GAMEPAD`, cargan `<rom>.controls.toml` al arrancar,
+      abren el overlay con **F1** y le dan los eventos antes que al juego.
+- [x] Studio enlaza `libdragon_frontend.a` y lo compila también en el empaquetado de
+      Windows, donde ya pasaba `common/src/*.cpp`.
+- [x] SMS y PCE manejan un struct de bools: la máscara compartida se reparte a sus campos.
+
+## Fase F — Verificación
+
+- [x] **6.1 `ctest` 65/65 (100%), build completo sin warnings en Clang; en GCC solo los
+      dos `-Wformat-truncation` que ya venían de `psp/recompiler/src/emitter.cpp` y
+      `ps1/recompiler/src/emitter.cpp`, que esta spec no toca** *(2026-12-24)*
+- [ ] **6.2 Prueba manual con el paquete portable de SMAS** — pendiente del usuario: solo
+      él puede comprobar en pantalla el overlay, el mando y que F5/F7 ya se recuperan.
+
+---
+
+## Evidencia de la Fase A
+
+El paquete real del usuario, `ALL_STARS__WORLD_Linux/`, tenía un `autosave.state` de
+272 452 bytes con cabecera `DRST`+`SNES` v2 escrito el mismo día — exactamente el
+tamaño que produce `Bus::save_state()` para ese cartucho, comprobado aparte. Es decir:
+el guardado siempre funcionó y el problema era que nadie volvía a leer ese archivo.

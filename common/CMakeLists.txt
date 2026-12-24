@@ -5,11 +5,23 @@ add_library(dragon_common STATIC
   src/file_io.cpp
   src/config.cpp
   src/rom_locator.cpp
+  src/input.cpp
+  src/input_overlay.cpp
+  src/input_sdl_abi.cpp
   src/process.cpp)
 target_include_directories(dragon_common PUBLIC include)
 target_include_directories(dragon_common SYSTEM PRIVATE
   ${CMAKE_SOURCE_DIR}/third_party/tomlplusplus)
 target_link_libraries(dragon_common PRIVATE dragon_warnings)
+
+# SDL3 is only used to static_assert that dragon/input.h's mirrored scancode and gamepad
+# constants still match SDL's. The library itself stays SDL-free so the input mapping can
+# be unit tested in a headless CI build without SDL installed.
+find_package(SDL3 CONFIG QUIET)
+if(SDL3_FOUND)
+  target_compile_definitions(dragon_common PRIVATE DRAGON_HAVE_SDL3=1)
+  target_link_libraries(dragon_common PRIVATE SDL3::Headers)
+endif()
 if(WIN32)
   target_link_libraries(dragon_common PUBLIC shell32)
 endif()

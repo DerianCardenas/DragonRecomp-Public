@@ -5,8 +5,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <string>
 #include <vector>
 
+#include "dragon/input.h"
 #include "dragon/save_state.h"
 #include "snes/cartridge.h"
 #include "snes/interpreter.h"
@@ -15,6 +17,8 @@
 #define SDL_MAIN_HANDLED
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
+
+#include "dragon/frontend/host_input.h"
 #endif
 
 namespace dragon::snes {
@@ -114,6 +118,7 @@ struct FrameHookContext {
     bool aspect_ratio = true;
     std::vector<uint32_t> crt_buffer;
 #if defined(DRAGON_HAVE_SDL3)
+    dragon::frontend::HostInput input;
     SDL_Window* window = nullptr;
     SDL_Renderer* renderer = nullptr;
     SDL_Texture* texture = nullptr;
@@ -136,36 +141,47 @@ void on_frame_hook(void* user_data, uint64_t frame_index) {
 
 #if defined(DRAGON_HAVE_SDL3)
     if (!ctx->opts->headless) {
+        ctx->input.ensure("snes", ctx->opts->rom_path, ctx->opts->headless);
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
+            // The overlay gets every event first: while it is open, or while it is
+            // waiting for a key to assign, the game must not also see that input.
+            if (ctx->input.handle_event(ev)) {
+                continue;
+            }
             if (ev.type == SDL_EVENT_QUIT) {
                 ctx->cpu->halted = 1U;
             } else if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat) {
                 if (ev.key.scancode == SDL_SCANCODE_ESCAPE) {
                     ctx->cpu->halted = 1U;
                 } else if (ev.key.scancode == SDL_SCANCODE_F5) {
-                    const auto target_path =
-                        (ctx->opts->save_state_path.empty() ||
-                         ctx->current_slot != ctx->opts->state_slot)
-                            ? slot_state_path(ctx->opts->rom_path, ctx->current_slot)
-                            : ctx->opts->save_state_path;
+                    const auto target_path = dragon::resolve_state_path(
+                        ctx->opts->rom_path, ctx->opts->save_state_path, ctx->opts->load_state_path,
+                        ctx->current_slot, ctx->opts->state_slot, true);
                     if (ctx->bus->save_state(*ctx->cpu, target_path)) {
                         std::printf("[DragonRecomp] Saved state to slot %d: %s\n",
                                     ctx->current_slot, target_path.string().c_str());
+                        // From Studio or the packaged game nobody sees stdout, so say it
+                        // on screen too.
+                        ctx->input.notify("Estado guardado (ranura " +
+                                          std::to_string(ctx->current_slot) + ")");
                     } else {
+                        ctx->input.notify("No se pudo guardar el estado");
                         std::fprintf(stderr, "[DragonRecomp] Failed to save state to slot %d: %s\n",
                                      ctx->current_slot, target_path.string().c_str());
                     }
                 } else if (ev.key.scancode == SDL_SCANCODE_F7) {
-                    const auto target_path =
-                        (ctx->opts->load_state_path.empty() ||
-                         ctx->current_slot != ctx->opts->state_slot)
-                            ? slot_state_path(ctx->opts->rom_path, ctx->current_slot)
-                            : ctx->opts->load_state_path;
+                    const auto target_path = dragon::resolve_state_path(
+                        ctx->opts->rom_path, ctx->opts->save_state_path, ctx->opts->load_state_path,
+                        ctx->current_slot, ctx->opts->state_slot, false);
                     if (ctx->bus->load_state(*ctx->cpu, target_path)) {
                         std::printf("[DragonRecomp] Loaded state from slot %d: %s\n",
                                     ctx->current_slot, target_path.string().c_str());
+                        ctx->input.notify("Estado cargado (ranura " +
+                                          std::to_string(ctx->current_slot) + ")");
                     } else {
+                        ctx->input.notify("No hay estado en la ranura " +
+                                          std::to_string(ctx->current_slot));
                         std::fprintf(stderr,
                                      "[DragonRecomp] Failed to load state from slot %d: %s\n",
                                      ctx->current_slot, target_path.string().c_str());
@@ -194,41 +210,7 @@ void on_frame_hook(void* user_data, uint64_t frame_index) {
             }
         }
 
-        const bool* keys = SDL_GetKeyboardState(nullptr);
-        if (keys) {
-            // D-Pad: Arrows or WASD
-            if (keys[SDL_SCANCODE_UP] || keys[SDL_SCANCODE_W])
-                controller_buttons |= kButtonUp;
-            if (keys[SDL_SCANCODE_DOWN] || keys[SDL_SCANCODE_S])
-                controller_buttons |= kButtonDown;
-            if (keys[SDL_SCANCODE_LEFT] || keys[SDL_SCANCODE_A])
-                controller_buttons |= kButtonLeft;
-            if (keys[SDL_SCANCODE_RIGHT] || keys[SDL_SCANCODE_D])
-                controller_buttons |= kButtonRight;
-
-            // Action buttons
-            // kButtonB (Jump / primary action): X (matches NES A Jump), Space, K, C
-            if (keys[SDL_SCANCODE_X] || keys[SDL_SCANCODE_SPACE] || keys[SDL_SCANCODE_K] ||
-                keys[SDL_SCANCODE_C])
-                controller_buttons |= kButtonB;
-            // kButtonY (Run / fire / secondary): Z (matches NES B Run), J, U
-            if (keys[SDL_SCANCODE_Z] || keys[SDL_SCANCODE_J] || keys[SDL_SCANCODE_U])
-                controller_buttons |= kButtonY;
-            // kButtonA (Alt Jump / spin jump in SMW): C, L
-            if (keys[SDL_SCANCODE_C] || keys[SDL_SCANCODE_L])
-                controller_buttons |= kButtonA;
-            // kButtonX (Alt Run / top action): V, I
-            if (keys[SDL_SCANCODE_V] || keys[SDL_SCANCODE_I])
-                controller_buttons |= kButtonX;
-            if (keys[SDL_SCANCODE_Q])
-                controller_buttons |= kButtonL;
-            if (keys[SDL_SCANCODE_E] || keys[SDL_SCANCODE_R])
-                controller_buttons |= kButtonR;
-            if (keys[SDL_SCANCODE_RETURN] || keys[SDL_SCANCODE_KP_ENTER])
-                controller_buttons |= kButtonStart;
-            if (keys[SDL_SCANCODE_RSHIFT] || keys[SDL_SCANCODE_TAB] || keys[SDL_SCANCODE_BACKSPACE])
-                controller_buttons |= kButtonSelect;
-        }
+        controller_buttons |= static_cast<uint16_t>(ctx->input.poll());
 
         if (ctx->renderer && ctx->texture) {
             if (ctx->audio_stream) {
@@ -289,6 +271,7 @@ void on_frame_hook(void* user_data, uint64_t frame_index) {
             SDL_SetRenderDrawColor(ctx->renderer, 0, 0, 0, 255);
             SDL_RenderClear(ctx->renderer);
             SDL_RenderTexture(ctx->renderer, ctx->texture, nullptr, &dst_rect);
+            ctx->input.render(ctx->renderer);
             SDL_RenderPresent(ctx->renderer);
 
             constexpr uint64_t kFrameDurationNs = 16639267ULL;
@@ -462,7 +445,7 @@ int run_snes_app(const RunnerOptions& opts) {
 
     if (!opts.headless) {
         SDL_SetMainReady();
-        if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO)) {
+        if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD)) {
             std::fprintf(stderr, "error: SDL_Init failed: %s\n", SDL_GetError());
             return 1;
         }

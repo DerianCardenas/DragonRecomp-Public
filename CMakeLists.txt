@@ -48,6 +48,7 @@ if(DRAGON_BUILD_TESTS)
 endif()
 
 add_subdirectory(common)
+add_subdirectory(common/frontend)
 
 if(DRAGON_BUILD_NES)
   add_subdirectory(nes)

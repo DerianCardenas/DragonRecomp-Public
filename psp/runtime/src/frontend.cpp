@@ -14,6 +14,8 @@
 
 #ifdef DRAGON_HAVE_SDL3
 #include <SDL3/SDL.h>
+
+#include "dragon/frontend/host_input.h"
 #endif
 
 namespace dragon::psp {
@@ -138,13 +140,10 @@ int run_psp_app(const RunnerOptions& opts, const PspRecompFuncEntry* recomp_tabl
             SDL_ResumeAudioStreamDevice(audio_stream);
     }
 
-    SDL_Gamepad* gamepad = nullptr;
-    int num_joys = 0;
-    if (SDL_JoystickID* ids = SDL_GetGamepads(&num_joys)) {
-        if (num_joys > 0)
-            gamepad = SDL_OpenGamepad(ids[0]);
-        SDL_free(ids);
-    }
+    // Spec 011: per-game bindings, the F1 control overlay and every connected pad come
+    // from the shared layer now; this frontend used to open just the first pad itself.
+    dragon::frontend::HostInput host_input;
+    host_input.ensure("psp", opts.rom_path, false);
 
     bool running = true;
     bool fullscreen = opts.fullscreen;
@@ -159,14 +158,14 @@ int run_psp_app(const RunnerOptions& opts, const PspRecompFuncEntry* recomp_tabl
         const auto frame_start = Clock::now();
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
+            // The overlay gets every event first: while it is open, or while it is
+            // waiting for a key to assign, the game must not also see that input. Pads
+            // connected and disconnected mid-game are handled in there too.
+            if (host_input.handle_event(ev)) {
+                continue;
+            }
             if (ev.type == SDL_EVENT_QUIT) {
                 running = false;
-            } else if (ev.type == SDL_EVENT_GAMEPAD_ADDED && !gamepad) {
-                gamepad = SDL_OpenGamepad(ev.gdevice.which);
-            } else if (ev.type == SDL_EVENT_GAMEPAD_REMOVED && gamepad &&
-                       SDL_GetGamepadID(gamepad) == ev.gdevice.which) {
-                SDL_CloseGamepad(gamepad);
-                gamepad = nullptr;
             } else if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat) {
                 const SDL_Keycode key = ev.key.key;
                 if (key == SDLK_ESCAPE) {
@@ -177,9 +176,24 @@ int run_psp_app(const RunnerOptions& opts, const PspRecompFuncEntry* recomp_tabl
                 } else if (key == SDLK_F9) {
                     crt_filter = !crt_filter;
                 } else if (key == SDLK_F5) {
-                    rt.save_state(dragon::slot_state_path(opts.rom_path, save_slot));
+                    if (rt.save_state(
+                            dragon::resolve_state_path(opts.rom_path, opts.save_state_path,
+                                                       opts.load_state_path, save_slot, 0, true))) {
+                        host_input.notify("Estado guardado (ranura " + std::to_string(save_slot) +
+                                          ")");
+                    } else {
+                        host_input.notify("No se pudo guardar el estado");
+                    }
                 } else if (key == SDLK_F7) {
-                    rt.load_state(dragon::slot_state_path(opts.rom_path, save_slot));
+                    if (rt.load_state(dragon::resolve_state_path(
+                            opts.rom_path, opts.save_state_path, opts.load_state_path, save_slot, 0,
+                            false))) {
+                        host_input.notify("Estado cargado (ranura " + std::to_string(save_slot) +
+                                          ")");
+                    } else {
+                        host_input.notify("No hay estado en la ranura " +
+                                          std::to_string(save_slot));
+                    }
                 } else if (key >= SDLK_0 && key <= SDLK_9) {
                     save_slot = static_cast<int>(key - SDLK_0);
                 }
@@ -188,79 +202,29 @@ int run_psp_app(const RunnerOptions& opts, const PspRecompFuncEntry* recomp_tabl
 
         // Poll keyboard & gamepad input
         PspInputState inp{};
-        const bool* ks = SDL_GetKeyboardState(nullptr);
-        if (ks[SDL_SCANCODE_UP])
-            inp.buttons |= kPspCtrlUp;
-        if (ks[SDL_SCANCODE_DOWN])
-            inp.buttons |= kPspCtrlDown;
-        if (ks[SDL_SCANCODE_LEFT])
-            inp.buttons |= kPspCtrlLeft;
-        if (ks[SDL_SCANCODE_RIGHT])
-            inp.buttons |= kPspCtrlRight;
-        if (ks[SDL_SCANCODE_Z] || ks[SDL_SCANCODE_J])
-            inp.buttons |= kPspCtrlCross;
-        if (ks[SDL_SCANCODE_X] || ks[SDL_SCANCODE_K])
-            inp.buttons |= kPspCtrlCircle;
-        if (ks[SDL_SCANCODE_A] || ks[SDL_SCANCODE_U])
-            inp.buttons |= kPspCtrlSquare;
-        if (ks[SDL_SCANCODE_S] || ks[SDL_SCANCODE_I])
-            inp.buttons |= kPspCtrlTriangle;
-        if (ks[SDL_SCANCODE_Q])
-            inp.buttons |= kPspCtrlLTrigger;
-        if (ks[SDL_SCANCODE_E])
-            inp.buttons |= kPspCtrlRTrigger;
-        if (ks[SDL_SCANCODE_RETURN])
-            inp.buttons |= kPspCtrlStart;
-        if (ks[SDL_SCANCODE_RSHIFT] || ks[SDL_SCANCODE_BACKSPACE])
-            inp.buttons |= kPspCtrlSelect;
+        inp.buttons |= static_cast<uint32_t>(host_input.poll());
 
-        // Analog stick from WASD (or gamepad left stick)
+        // Analog stick: TFGH on the keyboard, or any connected pad's left stick. The
+        // buttons themselves come from the shared bindings above; only the stick's analog
+        // value has to be read here, since a binding maps to a button, not to a value.
+        const bool* ks = SDL_GetKeyboardState(nullptr);
         int ax = 128;
         int ay = 128;
-        if (ks[SDL_SCANCODE_W])
-            ay = 0;
-        if (ks[SDL_SCANCODE_S] && !ks[SDL_SCANCODE_A] && !ks[SDL_SCANCODE_I]) {
-            // Keep S for Triangle unless using arrows; WASD analog via IJKL / TFGH or gamepad
+        if (ks != nullptr && !host_input.overlay_visible()) {
+            if (ks[SDL_SCANCODE_T])
+                ay = 0;
+            if (ks[SDL_SCANCODE_G])
+                ay = 255;
+            if (ks[SDL_SCANCODE_F])
+                ax = 0;
+            if (ks[SDL_SCANCODE_H])
+                ax = 255;
         }
-        if (ks[SDL_SCANCODE_T])
-            ay = 0;
-        if (ks[SDL_SCANCODE_G])
-            ay = 255;
-        if (ks[SDL_SCANCODE_F])
-            ax = 0;
-        if (ks[SDL_SCANCODE_H])
-            ax = 255;
-
-        if (gamepad) {
-            if (SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_DPAD_UP))
-                inp.buttons |= kPspCtrlUp;
-            if (SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_DPAD_DOWN))
-                inp.buttons |= kPspCtrlDown;
-            if (SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_DPAD_LEFT))
-                inp.buttons |= kPspCtrlLeft;
-            if (SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_DPAD_RIGHT))
-                inp.buttons |= kPspCtrlRight;
-            if (SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_SOUTH))
-                inp.buttons |= kPspCtrlCross;
-            if (SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_EAST))
-                inp.buttons |= kPspCtrlCircle;
-            if (SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_WEST))
-                inp.buttons |= kPspCtrlSquare;
-            if (SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_NORTH))
-                inp.buttons |= kPspCtrlTriangle;
-            if (SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER))
-                inp.buttons |= kPspCtrlLTrigger;
-            if (SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER))
-                inp.buttons |= kPspCtrlRTrigger;
-            if (SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_START))
-                inp.buttons |= kPspCtrlStart;
-            if (SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_BACK))
-                inp.buttons |= kPspCtrlSelect;
-
-            const int16_t lx = SDL_GetGamepadAxis(gamepad, SDL_GAMEPAD_AXIS_LEFTX);
-            const int16_t ly = SDL_GetGamepadAxis(gamepad, SDL_GAMEPAD_AXIS_LEFTY);
-            ax = std::clamp(128 + (lx / 256), 0, 255);
-            ay = std::clamp(128 + (ly / 256), 0, 255);
+        if (host_input.pads_connected() && !host_input.overlay_visible()) {
+            dragon::frontend::PadState pad_state;
+            host_input.read_pads(pad_state);
+            ax = std::clamp(128 + (pad_state.axes[dragon::input::axis::kLeftX] / 256), 0, 255);
+            ay = std::clamp(128 + (pad_state.axes[dragon::input::axis::kLeftY] / 256), 0, 255);
         }
         inp.lx = static_cast<uint8_t>(ax);
         inp.ly = static_cast<uint8_t>(ay);
@@ -306,6 +270,7 @@ int run_psp_app(const RunnerOptions& opts, const PspRecompFuncEntry* recomp_tabl
             }
         }
 
+        host_input.render(renderer);
         SDL_RenderPresent(renderer);
 
         const auto elapsed = Clock::now() - frame_start;
@@ -314,8 +279,6 @@ int run_psp_app(const RunnerOptions& opts, const PspRecompFuncEntry* recomp_tabl
         }
     }
 
-    if (gamepad)
-        SDL_CloseGamepad(gamepad);
     if (audio_stream)
         SDL_DestroyAudioStream(audio_stream);
     SDL_DestroyTexture(tex);

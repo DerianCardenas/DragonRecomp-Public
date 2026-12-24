@@ -44,4 +44,33 @@ inline std::filesystem::path slot_state_path(const std::filesystem::path& rom_pa
     return p.string() + ".state" + std::to_string(slot);
 }
 
+// Where the save-state hotkeys read and write for `slot`.
+//
+// On the slot the command line named (`cli_slot`), an explicit --save-state or
+// --load-state path wins over the per-slot file next to the ROM. Both hotkeys
+// fall back to whichever of the two paths was given, so the file F5 writes is the
+// file F7 reads: Studio launches a packaged game with --save-state
+// <workdir>/autosave.state and no --load-state, and resolving each direction only
+// against its own option left F5 writing the autosave while F7 looked for
+// <rom>.state0 and found nothing.
+//
+// Any other slot (the player pressed 0-9) always uses the file next to the ROM, so
+// the slot keys never overwrite the autosave.
+inline std::filesystem::path resolve_state_path(const std::filesystem::path& rom_path,
+                                                const std::filesystem::path& save_state_path,
+                                                const std::filesystem::path& load_state_path,
+                                                int slot, int cli_slot, bool saving) {
+    if (slot == cli_slot) {
+        const auto& preferred = saving ? save_state_path : load_state_path;
+        if (!preferred.empty()) {
+            return preferred;
+        }
+        const auto& other = saving ? load_state_path : save_state_path;
+        if (!other.empty()) {
+            return other;
+        }
+    }
+    return slot_state_path(rom_path, slot);
+}
+
 }  // namespace dragon

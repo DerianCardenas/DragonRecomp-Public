@@ -496,8 +496,15 @@ void StudioApp::launch_portable_game(const GameEntry& entry) {
         arg_strings.push_back("--crt");
     }
     if (settings_.auto_save_state) {
+        const std::filesystem::path autosave = work_dir / "autosave.state";
         arg_strings.push_back("--save-state");
-        arg_strings.push_back((work_dir / "autosave.state").string());
+        arg_strings.push_back(autosave.string());
+        // See pipeline.cpp: the autosave was only ever written, never loaded back.
+        std::error_code ec;
+        if (std::filesystem::exists(autosave, ec)) {
+            arg_strings.push_back("--load-state");
+            arg_strings.push_back(autosave.string());
+        }
     }
 
     dragon::ProcessOptions proc_opts;

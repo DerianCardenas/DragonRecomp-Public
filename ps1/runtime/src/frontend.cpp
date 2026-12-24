@@ -13,6 +13,8 @@
 
 #ifdef DRAGON_HAVE_SDL3
 #include <SDL3/SDL.h>
+
+#include "dragon/frontend/host_input.h"
 #endif
 
 namespace dragon::ps1 {
@@ -132,13 +134,10 @@ int run_ps1_app(const RunnerOptions& opts, const Ps1RecompFuncEntry* recomp_tabl
             SDL_ResumeAudioStreamDevice(audio_stream);
     }
 
-    SDL_Gamepad* gamepad = nullptr;
-    int num_joys = 0;
-    if (SDL_JoystickID* ids = SDL_GetGamepads(&num_joys)) {
-        if (num_joys > 0)
-            gamepad = SDL_OpenGamepad(ids[0]);
-        SDL_free(ids);
-    }
+    // Spec 011: per-game bindings, the F1 control overlay and every connected pad come
+    // from the shared layer now; this frontend used to open just the first pad itself.
+    dragon::frontend::HostInput host_input;
+    host_input.ensure("ps1", opts.rom_path, false);
 
     bool running = true;
     bool fullscreen = opts.fullscreen;
@@ -153,14 +152,14 @@ int run_ps1_app(const RunnerOptions& opts, const Ps1RecompFuncEntry* recomp_tabl
         const auto frame_start = Clock::now();
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
+            // The overlay gets every event first: while it is open, or while it is
+            // waiting for a key to assign, the game must not also see that input. Pads
+            // connected and disconnected mid-game are handled in there too.
+            if (host_input.handle_event(ev)) {
+                continue;
+            }
             if (ev.type == SDL_EVENT_QUIT) {
                 running = false;
-            } else if (ev.type == SDL_EVENT_GAMEPAD_ADDED && !gamepad) {
-                gamepad = SDL_OpenGamepad(ev.gdevice.which);
-            } else if (ev.type == SDL_EVENT_GAMEPAD_REMOVED && gamepad &&
-                       SDL_GetGamepadID(gamepad) == ev.gdevice.which) {
-                SDL_CloseGamepad(gamepad);
-                gamepad = nullptr;
             } else if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat) {
                 const SDL_Keycode key = ev.key.key;
                 if (key == SDLK_ESCAPE)
@@ -171,77 +170,31 @@ int run_ps1_app(const RunnerOptions& opts, const Ps1RecompFuncEntry* recomp_tabl
                 } else if (key == SDLK_F9) {
                     crt_filter = !crt_filter;
                 } else if (key == SDLK_F5) {
-                    rt.save_state(dragon::slot_state_path(opts.rom_path, save_slot));
+                    if (rt.save_state(
+                            dragon::resolve_state_path(opts.rom_path, opts.save_state_path,
+                                                       opts.load_state_path, save_slot, 0, true))) {
+                        host_input.notify("Estado guardado (ranura " + std::to_string(save_slot) +
+                                          ")");
+                    } else {
+                        host_input.notify("No se pudo guardar el estado");
+                    }
                 } else if (key == SDLK_F7) {
-                    rt.load_state(dragon::slot_state_path(opts.rom_path, save_slot));
+                    if (rt.load_state(dragon::resolve_state_path(
+                            opts.rom_path, opts.save_state_path, opts.load_state_path, save_slot, 0,
+                            false))) {
+                        host_input.notify("Estado cargado (ranura " + std::to_string(save_slot) +
+                                          ")");
+                    } else {
+                        host_input.notify("No hay estado en la ranura " +
+                                          std::to_string(save_slot));
+                    }
                 } else if (key >= SDLK_0 && key <= SDLK_9) {
                     save_slot = static_cast<int>(key - SDLK_0);
                 }
             }
         }
 
-        // Poll keyboard & gamepad
-        uint16_t btns = 0U;
-        const bool* ks = SDL_GetKeyboardState(nullptr);
-        if (ks[SDL_SCANCODE_UP] || ks[SDL_SCANCODE_W])
-            btns |= kPs1PadUp;
-        if (ks[SDL_SCANCODE_DOWN] || ks[SDL_SCANCODE_S])
-            btns |= kPs1PadDown;
-        if (ks[SDL_SCANCODE_LEFT] || ks[SDL_SCANCODE_A])
-            btns |= kPs1PadLeft;
-        if (ks[SDL_SCANCODE_RIGHT] || ks[SDL_SCANCODE_D])
-            btns |= kPs1PadRight;
-        if (ks[SDL_SCANCODE_Z] || ks[SDL_SCANCODE_J])
-            btns |= kPs1PadCross;
-        if (ks[SDL_SCANCODE_X] || ks[SDL_SCANCODE_K])
-            btns |= kPs1PadCircle;
-        if (ks[SDL_SCANCODE_C] || ks[SDL_SCANCODE_U])
-            btns |= kPs1PadSquare;
-        if (ks[SDL_SCANCODE_V] || ks[SDL_SCANCODE_I])
-            btns |= kPs1PadTriangle;
-        if (ks[SDL_SCANCODE_Q])
-            btns |= kPs1PadL1;
-        if (ks[SDL_SCANCODE_E])
-            btns |= kPs1PadR1;
-        if (ks[SDL_SCANCODE_1])
-            btns |= kPs1PadL2;
-        if (ks[SDL_SCANCODE_3])
-            btns |= kPs1PadR2;
-        if (ks[SDL_SCANCODE_RETURN])
-            btns |= kPs1PadStart;
-        if (ks[SDL_SCANCODE_RSHIFT] || ks[SDL_SCANCODE_BACKSPACE])
-            btns |= kPs1PadSelect;
-
-        if (gamepad) {
-            if (SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_DPAD_UP))
-                btns |= kPs1PadUp;
-            if (SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_DPAD_DOWN))
-                btns |= kPs1PadDown;
-            if (SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_DPAD_LEFT))
-                btns |= kPs1PadLeft;
-            if (SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_DPAD_RIGHT))
-                btns |= kPs1PadRight;
-            if (SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_SOUTH))
-                btns |= kPs1PadCross;
-            if (SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_EAST))
-                btns |= kPs1PadCircle;
-            if (SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_WEST))
-                btns |= kPs1PadSquare;
-            if (SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_NORTH))
-                btns |= kPs1PadTriangle;
-            if (SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER))
-                btns |= kPs1PadL1;
-            if (SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER))
-                btns |= kPs1PadR1;
-            if (SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_START))
-                btns |= kPs1PadStart;
-            if (SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_BACK))
-                btns |= kPs1PadSelect;
-            if (SDL_GetGamepadAxis(gamepad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 8000)
-                btns |= kPs1PadL2;
-            if (SDL_GetGamepadAxis(gamepad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 8000)
-                btns |= kPs1PadR2;
-        }
+        const uint16_t btns = static_cast<uint16_t>(host_input.poll());
         rt.bus().set_pad_buttons(btns);
 
         rt.run_frame();
@@ -291,6 +244,7 @@ int run_ps1_app(const RunnerOptions& opts, const Ps1RecompFuncEntry* recomp_tabl
             }
         }
 
+        host_input.render(renderer);
         SDL_RenderPresent(renderer);
 
         const auto elapsed = Clock::now() - frame_start;
@@ -299,8 +253,6 @@ int run_ps1_app(const RunnerOptions& opts, const Ps1RecompFuncEntry* recomp_tabl
         }
     }
 
-    if (gamepad)
-        SDL_CloseGamepad(gamepad);
     if (audio_stream)
         SDL_DestroyAudioStream(audio_stream);
     SDL_DestroyTexture(tex);

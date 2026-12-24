@@ -7,6 +7,7 @@
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "dragon/save_state.h"
@@ -16,6 +17,8 @@
 #define SDL_MAIN_HANDLED
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
+
+#include "dragon/frontend/host_input.h"
 #endif
 
 namespace dragon::nds {
@@ -109,6 +112,7 @@ struct FrameCtx {
     bool aspect = true;
 #if defined(DRAGON_HAVE_SDL3)
     SDL_Window* window = nullptr;
+    dragon::frontend::HostInput input;
     SDL_Renderer* renderer = nullptr;
     SDL_Texture* texture = nullptr;
     SDL_AudioStream* audio_stream = nullptr;
@@ -154,7 +158,13 @@ void on_frame(NdsCpuState* arm9, Bus* bus, void* user) {
 
     if (ctx->window && ctx->renderer) {
         SDL_Event ev;
+        ctx->input.ensure("nds", ctx->opts->rom_path, ctx->opts->headless);
         while (SDL_PollEvent(&ev)) {
+            // The overlay gets every event first: while it is open, or while it is
+            // waiting for a key to assign, the game must not also see that input.
+            if (ctx->input.handle_event(ev)) {
+                continue;
+            }
             if (ev.type == SDL_EVENT_QUIT) {
                 ctx->quit = true;
                 arm9->halted = 2U;
@@ -165,17 +175,26 @@ void on_frame(NdsCpuState* arm9, Bus* bus, void* user) {
                     arm9->halted = 2U;
                     return;
                 } else if (ev.key.scancode == SDL_SCANCODE_F5 && ctx->arm7) {
-                    const auto target =
-                        (ctx->opts->save_state_path.empty() || ctx->slot != ctx->opts->state_slot)
-                            ? slot_state_path(ctx->opts->rom_path, ctx->slot)
-                            : ctx->opts->save_state_path;
-                    bus->save_state(*arm9, *ctx->arm7, target);
+                    const auto target = dragon::resolve_state_path(
+                        ctx->opts->rom_path, ctx->opts->save_state_path, ctx->opts->load_state_path,
+                        ctx->slot, ctx->opts->state_slot, true);
+                    if (bus->save_state(*arm9, *ctx->arm7, target)) {
+                        ctx->input.notify("Estado guardado (ranura " + std::to_string(ctx->slot) +
+                                          ")");
+                    } else {
+                        ctx->input.notify("No se pudo guardar el estado");
+                    }
                 } else if (ev.key.scancode == SDL_SCANCODE_F7 && ctx->arm7) {
-                    const auto target =
-                        (ctx->opts->load_state_path.empty() || ctx->slot != ctx->opts->state_slot)
-                            ? slot_state_path(ctx->opts->rom_path, ctx->slot)
-                            : ctx->opts->load_state_path;
-                    bus->load_state(*arm9, *ctx->arm7, target);
+                    const auto target = dragon::resolve_state_path(
+                        ctx->opts->rom_path, ctx->opts->save_state_path, ctx->opts->load_state_path,
+                        ctx->slot, ctx->opts->state_slot, false);
+                    if (bus->load_state(*arm9, *ctx->arm7, target)) {
+                        ctx->input.notify("Estado cargado (ranura " + std::to_string(ctx->slot) +
+                                          ")");
+                    } else {
+                        ctx->input.notify("No hay estado en la ranura " +
+                                          std::to_string(ctx->slot));
+                    }
                 } else if (ev.key.scancode == SDL_SCANCODE_F8) {
                     ctx->aspect = !ctx->aspect;
                 } else if (ev.key.scancode == SDL_SCANCODE_F9) {
@@ -194,33 +213,8 @@ void on_frame(NdsCpuState* arm9, Bus* bus, void* user) {
         }
 
         uint16_t btns = scripted;
-        const bool* keys = SDL_GetKeyboardState(nullptr);
-        if (keys) {
-            if (keys[SDL_SCANCODE_UP] || keys[SDL_SCANCODE_W])
-                btns |= kBtnUp;
-            if (keys[SDL_SCANCODE_DOWN] || keys[SDL_SCANCODE_S])
-                btns |= kBtnDown;
-            if (keys[SDL_SCANCODE_LEFT] || keys[SDL_SCANCODE_A])
-                btns |= kBtnLeft;
-            if (keys[SDL_SCANCODE_RIGHT] || keys[SDL_SCANCODE_D])
-                btns |= kBtnRight;
-            if (keys[SDL_SCANCODE_X] || keys[SDL_SCANCODE_J])
-                btns |= kBtnA;
-            if (keys[SDL_SCANCODE_Z] || keys[SDL_SCANCODE_K])
-                btns |= kBtnB;
-            if (keys[SDL_SCANCODE_V] || keys[SDL_SCANCODE_I])
-                btns |= kBtnX;
-            if (keys[SDL_SCANCODE_C] || keys[SDL_SCANCODE_L])
-                btns |= kBtnY;
-            if (keys[SDL_SCANCODE_Q] || keys[SDL_SCANCODE_U])
-                btns |= kBtnL;
-            if (keys[SDL_SCANCODE_E] || keys[SDL_SCANCODE_O])
-                btns |= kBtnR;
-            if (keys[SDL_SCANCODE_RETURN])
-                btns |= kBtnStart;
-            if (keys[SDL_SCANCODE_RSHIFT] || keys[SDL_SCANCODE_BACKSPACE])
-                btns |= kBtnSelect;
-        }
+        btns |= static_cast<uint16_t>(ctx->input.poll());
+
         bus->set_buttons(btns);
 
         // Mouse -> Bottom Touchscreen (Y in 192..383 of combined 256x384 framebuffer)
@@ -276,6 +270,7 @@ void on_frame(NdsCpuState* arm9, Bus* bus, void* user) {
             }
             SDL_SetRenderDrawBlendMode(ctx->renderer, SDL_BLENDMODE_NONE);
         }
+        ctx->input.render(ctx->renderer);
         SDL_RenderPresent(ctx->renderer);
 
         // ~59.83 Hz pacing

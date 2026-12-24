@@ -6,6 +6,7 @@
 #include <cstring>
 #include <exception>
 #include <fstream>
+#include <string>
 #include <vector>
 
 #include "dragon/save_state.h"
@@ -16,6 +17,8 @@
 #define SDL_MAIN_HANDLED
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
+
+#include "dragon/frontend/host_input.h"
 #endif
 
 namespace dragon::gb {
@@ -116,6 +119,7 @@ struct FrameHookContext {
     std::vector<uint32_t> crt_buffer;
 #if defined(DRAGON_HAVE_SDL3)
     SDL_Window* window = nullptr;
+    dragon::frontend::HostInput input;
     SDL_Renderer* renderer = nullptr;
     SDL_Texture* texture = nullptr;
     SDL_AudioStream* audio_stream = nullptr;
@@ -162,7 +166,13 @@ void on_frame_hook(CpuState* cpu, Bus* bus, void* user_data) {
 
     if (ctx->window && ctx->renderer && ctx->texture) {
         SDL_Event ev;
+        ctx->input.ensure("gb", ctx->opts->rom_path, ctx->opts->headless);
         while (SDL_PollEvent(&ev)) {
+            // The overlay gets every event first: while it is open, or while it is
+            // waiting for a key to assign, the game must not also see that input.
+            if (ctx->input.handle_event(ev)) {
+                continue;
+            }
             if (ev.type == SDL_EVENT_QUIT) {
                 ctx->should_quit = true;
                 cpu->halted = 1;
@@ -173,28 +183,32 @@ void on_frame_hook(CpuState* cpu, Bus* bus, void* user_data) {
                     cpu->halted = 1;
                     return;
                 } else if (ev.key.scancode == SDL_SCANCODE_F5) {
-                    const auto target_path =
-                        (ctx->opts->save_state_path.empty() ||
-                         ctx->current_slot != ctx->opts->state_slot)
-                            ? slot_state_path(ctx->opts->rom_path, ctx->current_slot)
-                            : ctx->opts->save_state_path;
+                    const auto target_path = dragon::resolve_state_path(
+                        ctx->opts->rom_path, ctx->opts->save_state_path, ctx->opts->load_state_path,
+                        ctx->current_slot, ctx->opts->state_slot, true);
                     if (bus->save_state(*cpu, target_path)) {
                         std::printf("[DragonRecomp] Saved state to slot %d: %s\n",
                                     ctx->current_slot, target_path.string().c_str());
+                        // From Studio or the packaged game nobody sees stdout.
+                        ctx->input.notify("Estado guardado (ranura " +
+                                          std::to_string(ctx->current_slot) + ")");
                     } else {
+                        ctx->input.notify("No se pudo guardar el estado");
                         std::fprintf(stderr, "[DragonRecomp] Failed to save state to slot %d: %s\n",
                                      ctx->current_slot, target_path.string().c_str());
                     }
                 } else if (ev.key.scancode == SDL_SCANCODE_F7) {
-                    const auto target_path =
-                        (ctx->opts->load_state_path.empty() ||
-                         ctx->current_slot != ctx->opts->state_slot)
-                            ? slot_state_path(ctx->opts->rom_path, ctx->current_slot)
-                            : ctx->opts->load_state_path;
+                    const auto target_path = dragon::resolve_state_path(
+                        ctx->opts->rom_path, ctx->opts->save_state_path, ctx->opts->load_state_path,
+                        ctx->current_slot, ctx->opts->state_slot, false);
                     if (bus->load_state(*cpu, target_path)) {
                         std::printf("[DragonRecomp] Loaded state from slot %d: %s\n",
                                     ctx->current_slot, target_path.string().c_str());
+                        ctx->input.notify("Estado cargado (ranura " +
+                                          std::to_string(ctx->current_slot) + ")");
                     } else {
+                        ctx->input.notify("No hay estado en la ranura " +
+                                          std::to_string(ctx->current_slot));
                         std::fprintf(stderr,
                                      "[DragonRecomp] Failed to load state from slot %d: %s\n",
                                      ctx->current_slot, target_path.string().c_str());
@@ -224,25 +238,7 @@ void on_frame_hook(CpuState* cpu, Bus* bus, void* user_data) {
         }
 
         uint8_t current_buttons = scripted_buttons;
-        const bool* keys = SDL_GetKeyboardState(nullptr);
-        if (keys) {
-            if (keys[SDL_SCANCODE_Z] || keys[SDL_SCANCODE_J])
-                current_buttons |= kButtonA;
-            if (keys[SDL_SCANCODE_X] || keys[SDL_SCANCODE_K])
-                current_buttons |= kButtonB;
-            if (keys[SDL_SCANCODE_BACKSPACE] || keys[SDL_SCANCODE_RSHIFT])
-                current_buttons |= kButtonSelect;
-            if (keys[SDL_SCANCODE_RETURN])
-                current_buttons |= kButtonStart;
-            if (keys[SDL_SCANCODE_RIGHT] || keys[SDL_SCANCODE_D])
-                current_buttons |= kButtonRight;
-            if (keys[SDL_SCANCODE_LEFT] || keys[SDL_SCANCODE_A])
-                current_buttons |= kButtonLeft;
-            if (keys[SDL_SCANCODE_UP] || keys[SDL_SCANCODE_W])
-                current_buttons |= kButtonUp;
-            if (keys[SDL_SCANCODE_DOWN] || keys[SDL_SCANCODE_S])
-                current_buttons |= kButtonDown;
-        }
+        current_buttons |= static_cast<uint8_t>(ctx->input.poll());
 
         bus->set_joypad(current_buttons);
 
@@ -296,6 +292,7 @@ void on_frame_hook(CpuState* cpu, Bus* bus, void* user_data) {
         SDL_SetRenderDrawColor(ctx->renderer, 0, 0, 0, 255);
         SDL_RenderClear(ctx->renderer);
         SDL_RenderTexture(ctx->renderer, ctx->texture, nullptr, &dst_rect);
+        ctx->input.render(ctx->renderer);
         SDL_RenderPresent(ctx->renderer);
 
         // Frame timing: ~59.7275 Hz (16,742,706 ns per frame)

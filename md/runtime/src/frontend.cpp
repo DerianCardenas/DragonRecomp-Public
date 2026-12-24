@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <string>
 #include <vector>
 
 #include "dragon/save_state.h"
@@ -15,6 +16,8 @@
 #define SDL_MAIN_HANDLED
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
+
+#include "dragon/frontend/host_input.h"
 #endif
 
 namespace dragon::md {
@@ -119,6 +122,7 @@ struct FrameHookContext {
     std::vector<uint32_t> upload_buf;
 #if defined(DRAGON_HAVE_SDL3)
     SDL_Window* window = nullptr;
+    dragon::frontend::HostInput input;
     SDL_Renderer* renderer = nullptr;
     SDL_Texture* texture = nullptr;
     SDL_AudioStream* audio_stream = nullptr;
@@ -167,7 +171,13 @@ void on_frame_hook(MdCpuState* cpu, Bus* bus, void* user_data) {
 
     if (ctx->window && ctx->renderer) {
         SDL_Event ev;
+        ctx->input.ensure("md", ctx->opts->rom_path, ctx->opts->headless);
         while (SDL_PollEvent(&ev)) {
+            // The overlay gets every event first: while it is open, or while it is
+            // waiting for a key to assign, the game must not also see that input.
+            if (ctx->input.handle_event(ev)) {
+                continue;
+            }
             if (ev.type == SDL_EVENT_QUIT) {
                 ctx->should_quit = true;
                 cpu->stopped = 2U;
@@ -178,19 +188,26 @@ void on_frame_hook(MdCpuState* cpu, Bus* bus, void* user_data) {
                     cpu->stopped = 2U;
                     return;
                 } else if (ev.key.scancode == SDL_SCANCODE_F5) {
-                    const auto target =
-                        (ctx->opts->save_state_path.empty() ||
-                         ctx->current_slot != ctx->opts->state_slot)
-                            ? slot_state_path(ctx->opts->rom_path, ctx->current_slot)
-                            : ctx->opts->save_state_path;
-                    bus->save_state(*cpu, target);
+                    const auto target = dragon::resolve_state_path(
+                        ctx->opts->rom_path, ctx->opts->save_state_path, ctx->opts->load_state_path,
+                        ctx->current_slot, ctx->opts->state_slot, true);
+                    if (bus->save_state(*cpu, target)) {
+                        ctx->input.notify("Estado guardado (ranura " +
+                                          std::to_string(ctx->current_slot) + ")");
+                    } else {
+                        ctx->input.notify("No se pudo guardar el estado");
+                    }
                 } else if (ev.key.scancode == SDL_SCANCODE_F7) {
-                    const auto target =
-                        (ctx->opts->load_state_path.empty() ||
-                         ctx->current_slot != ctx->opts->state_slot)
-                            ? slot_state_path(ctx->opts->rom_path, ctx->current_slot)
-                            : ctx->opts->load_state_path;
-                    bus->load_state(*cpu, target);
+                    const auto target = dragon::resolve_state_path(
+                        ctx->opts->rom_path, ctx->opts->save_state_path, ctx->opts->load_state_path,
+                        ctx->current_slot, ctx->opts->state_slot, false);
+                    if (bus->load_state(*cpu, target)) {
+                        ctx->input.notify("Estado cargado (ranura " +
+                                          std::to_string(ctx->current_slot) + ")");
+                    } else {
+                        ctx->input.notify("No hay estado en la ranura " +
+                                          std::to_string(ctx->current_slot));
+                    }
                 } else if (ev.key.scancode == SDL_SCANCODE_F8) {
                     ctx->aspect_ratio = !ctx->aspect_ratio;
                 } else if (ev.key.scancode == SDL_SCANCODE_F9) {
@@ -209,33 +226,8 @@ void on_frame_hook(MdCpuState* cpu, Bus* bus, void* user_data) {
         }
 
         uint16_t buttons = scripted;
-        const bool* keys = SDL_GetKeyboardState(nullptr);
-        if (keys) {
-            if (keys[SDL_SCANCODE_UP] || keys[SDL_SCANCODE_W])
-                buttons |= kBtnUp;
-            if (keys[SDL_SCANCODE_DOWN] || keys[SDL_SCANCODE_S])
-                buttons |= kBtnDown;
-            if (keys[SDL_SCANCODE_LEFT] || keys[SDL_SCANCODE_A])
-                buttons |= kBtnLeft;
-            if (keys[SDL_SCANCODE_RIGHT] || keys[SDL_SCANCODE_D])
-                buttons |= kBtnRight;
-            if (keys[SDL_SCANCODE_Z] || keys[SDL_SCANCODE_J])
-                buttons |= kBtnA;
-            if (keys[SDL_SCANCODE_X] || keys[SDL_SCANCODE_K])
-                buttons |= kBtnB;
-            if (keys[SDL_SCANCODE_C] || keys[SDL_SCANCODE_L])
-                buttons |= kBtnC;
-            if (keys[SDL_SCANCODE_Q] || keys[SDL_SCANCODE_U])
-                buttons |= kBtnX;
-            if (keys[SDL_SCANCODE_E] || keys[SDL_SCANCODE_I])
-                buttons |= kBtnY;
-            if (keys[SDL_SCANCODE_R] || keys[SDL_SCANCODE_O])
-                buttons |= kBtnZ;
-            if (keys[SDL_SCANCODE_RETURN])
-                buttons |= kBtnStart;
-            if (keys[SDL_SCANCODE_RSHIFT] || keys[SDL_SCANCODE_BACKSPACE])
-                buttons |= kBtnMode;
-        }
+        buttons |= static_cast<uint16_t>(ctx->input.poll());
+
         bus->set_controller_state(0, buttons);
 
         const uint32_t w = bus->vdp().active_width();
@@ -293,6 +285,7 @@ void on_frame_hook(MdCpuState* cpu, Bus* bus, void* user_data) {
             SDL_SetRenderDrawColor(ctx->renderer, 0, 0, 0, 255);
             SDL_RenderClear(ctx->renderer);
             SDL_RenderTexture(ctx->renderer, ctx->texture, nullptr, &dst_rect);
+            ctx->input.render(ctx->renderer);
             SDL_RenderPresent(ctx->renderer);
         }
 
@@ -400,7 +393,7 @@ int run_md_app(const RunnerOptions& opts) {
 
 #if defined(DRAGON_HAVE_SDL3)
     if (!opts.headless) {
-        if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_EVENTS)) {
+        if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_EVENTS | SDL_INIT_GAMEPAD)) {
             std::fprintf(stderr, "error: SDL_Init failed: %s\n", SDL_GetError());
             return 1;
         }
