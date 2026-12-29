@@ -61,6 +61,7 @@ void Bus::reset(MdCpuState& cpu) noexcept {
     ctrl_[1] = ControllerPort{};
     last_sync_cycles_ = 0;
     z80_cycle_rem_ = 0;
+    stack_floor_ = 0xFFFFU;
     cpu_reset(cpu, *this);
 }
 
@@ -425,21 +426,25 @@ size_t Bus::drain_audio_samples(int16_t* dst, size_t max_frames) noexcept {
 }
 
 void Bus::register_recomp_functions(const MdRecompFuncEntry* entries, size_t count) {
-    recomp_table_.clear();
-    recomp_table_.reserve(count);
+    std::vector<std::pair<uint32_t, MdRecompFunc>> table;
+    table.reserve(count);
     for (size_t i = 0; i < count; ++i) {
-        recomp_table_[entries[i].addr & 0x00FFFFFFU] = entries[i].func;
+        table.emplace_back(entries[i].addr & 0x00FFFFFFU, entries[i].func);
     }
+    recomp_table_.assign(std::move(table));
 }
 
 MdRecompFunc Bus::lookup_function(uint32_t addr) const noexcept {
-    const auto it = recomp_table_.find(addr & 0x00FFFFFFU);
-    return (it != recomp_table_.end()) ? it->second : nullptr;
+    return recomp_table_.find(addr & 0x00FFFFFFU);
 }
 
-void Bus::log_fallback(uint32_t target, uint32_t from_pc) noexcept {
-    if (fallbacks_.size() < 4096U) {
-        fallbacks_.push_back({target & 0x00FFFFFFU, from_pc & 0x00FFFFFFU});
+void Bus::record_fallback(uint32_t addr, uint32_t from_pc) noexcept {
+    // Without a recompiled table every dispatch is interpreted by design.
+    if (recomp_table_.empty()) {
+        return;
+    }
+    if (fallback_log_.insert(addr & 0x00FFFFFFU)) {
+        dragon::print_fallback({addr & 0x00FFFFFFU, from_pc & 0x00FFFFFFU, -1, -1});
     }
 }
 

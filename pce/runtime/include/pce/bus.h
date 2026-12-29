@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 
+#include "dragon/fallback.h"
 #include "pce/cartridge.h"
 #include "pce/cpu_state.h"
 #include "pce/psg.h"
@@ -115,6 +116,7 @@ private:
     size_t dispatch_count_ = 0;
     bool log_fallbacks_ = false;
     uint64_t fallback_count_ = 0;
+    dragon::FallbackLog fallback_log_;
     bool stop_requested_ = false;
     FrameCallback frame_callback_ = nullptr;
     void* frame_callback_user_ = nullptr;

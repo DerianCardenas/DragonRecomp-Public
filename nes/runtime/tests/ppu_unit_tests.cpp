@@ -1,6 +1,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 
 #include "nes/frontend.h"
 #include "nes/runtime.h"
@@ -274,9 +275,39 @@ void test_oam_dma_and_controllers() {
     assert((bus.read(0x4016U) & 0x01U) == 1U);
 }
 
+// The MMC3 counter is clocked once per rendered scanline, pre-render included:
+// 241 clocks per frame (https://www.nesdev.org/wiki/MMC3).
+void test_scanline_irq_clocks_on_prerender_line() {
+    Ppu ppu;
+    int clocks = 0;
+    ppu.set_scanline_irq_callback([](void* user) noexcept { ++*static_cast<int*>(user); }, &clocks,
+                                  true);
+    ppu.write_register(0U, 0x08U);  // sprites at $1000
+    ppu.write_register(1U, 0x18U);  // rendering on
+
+    const uint64_t frame_dots = 262ULL * Ppu::kDotsPerScanline;
+    ppu.step_dots(frame_dots);  // settle
+    clocks = 0;
+    ppu.step_dots(frame_dots * 2ULL);
+    assert(clocks >= 2 * 241 - 1 && clocks <= 2 * 241);  // odd frame is one dot short
+
+    // The scheduler must wake up for the pre-render clock too.
+    while (!(ppu.scanline() == 261U && ppu.dot() == 10U)) {
+        ppu.step_dot();
+    }
+    ppu.consume_frame_complete();
+    ppu.consume_nmi();
+    assert(ppu.dots_until_next_event() == 250U);
+}
+
 }  // namespace
 
 int main() {
+    if (std::getenv("NES_PPU_ONLY") != nullptr) {
+        test_scanline_irq_clocks_on_prerender_line();
+        return 0;
+    }
+    test_scanline_irq_clocks_on_prerender_line();
     test_vblank_and_nmi_timing();
     test_loopy_scroll_and_addr_updates();
     test_ppudata_read_buffer_and_palette_mirroring();

@@ -38,7 +38,11 @@ struct GameEntry {
     int64_t last_played = 0;  // unix seconds, 0 = never
     std::filesystem::path cover_path;
     GameSettings settings;
+    // Runtime-only cache of resolve_host_executable(), empty when there is no
+    // binary for this host; not saved. See GameLibrary::refresh_status().
+    std::filesystem::path host_executable;
 
+    bool is_ready() const noexcept { return !host_executable.empty(); }
     bool is_portable() const noexcept {
         return !package_dir.empty() || !executable_linux.empty() || !executable_windows.empty();
     }
@@ -100,6 +104,11 @@ public:
 
     // Resolves the executable path appropriate for the current host OS (Linux or Windows).
     static std::filesystem::path resolve_host_executable(const GameEntry& entry);
+
+    // Looks on disk for every entry's host executable. load() and the add_*
+    // functions do it themselves; call it when files may have changed outside.
+    void refresh_status();
+    void refresh_status(const std::string& sha1);
 
     bool remove(const std::string& sha1);
     GameEntry* find(const std::string& sha1);

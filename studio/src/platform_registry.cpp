@@ -187,7 +187,7 @@ std::vector<PlatformDescriptor> build_registry() {
             .console_tab = 7,
             .single_file_recomp = false,
             .needs_gpu3d = true,
-            .honours_interpreter_only = false,
+            .honours_interpreter_only = true,
         },
         {
             .platform = RomPlatform::PSP,
@@ -209,7 +209,7 @@ std::vector<PlatformDescriptor> build_registry() {
             .needs_gpu3d = true,
             .needs_mips = true,
             .needs_zlib = true,
-            .honours_interpreter_only = false,
+            .honours_interpreter_only = true,
         },
         {
             // PS1 keeps its own software rasteriser (ps1/runtime/src/gpu.cpp),
@@ -231,7 +231,7 @@ std::vector<PlatformDescriptor> build_registry() {
             .console_tab = 9,
             .single_file_recomp = false,
             .needs_mips = true,
-            .honours_interpreter_only = false,
+            .honours_interpreter_only = true,
         },
     };
 

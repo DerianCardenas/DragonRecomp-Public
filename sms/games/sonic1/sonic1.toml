@@ -1,0 +1,26 @@
+# Sonic The Hedgehog (Sega Master System, USA/Europe)
+# Schema: docs/SPEC.md §5.
+#
+# Verified 2026-12-26: `--verify` matches the interpreter for 1800 frames with
+# Start/button 1 pressed at frame 200 (6137 interpreter fallbacks, so pass
+# `--max-fallbacks 8000`).
+#
+# This ROM is what found the interrupt-poll deadline bug. It used to diverge at
+# $D000 from frame 4 on, and the divergence grew with the frame count (17/22/36
+# work RAM bytes at 60/300/900, all of them counters off by one or two, plus 3
+# CRAM bytes and 378 framebuffer bytes by 900). Bus::sync_hardware() reset the
+# deadline to `cycles + one scanline`, and Sonic reaches the VDP ports
+# constantly, so every I/O access pushed the next interrupt check a whole
+# scanline further out and the recompiled machine ran past interrupts the VDP
+# had already asserted. The deadline now lives in the poll path, on a fixed
+# grid.
+
+[game]
+name     = "Sonic The Hedgehog"
+platform = "sms"
+rom      = "../../../roms/sms/sonic1.sms"
+sha1     = "6b9677e4a9abb37765d6db4658f4324251807e07"
+
+[output]
+dir         = "generated"
+split_every = 200

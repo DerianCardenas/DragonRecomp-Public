@@ -3,6 +3,7 @@
 #include <string>
 
 #include "dragon/config.h"
+#include "dragon/report_writer.h"
 #include "ps1/loader.h"
 #include "psxrecomp/disassembler.h"
 #include "psxrecomp/emitter.h"
@@ -59,6 +60,20 @@ int main(int argc, char** argv) {
     const auto cfg = dragon::psxrecomp::disassemble_ps1(img, config);
     const auto emitted =
         dragon::psxrecomp::emit_ps1_c99(cfg, config, out_dir, img.sha1_hex, rom_path.string());
+
+    try {
+        dragon::write_report(out_dir, {"psxrecomp",
+                                       config.platform,
+                                       config.name,
+                                       img.sha1_hex,
+                                       config.interpreter_only,
+                                       emitted.functions_emitted,
+                                       emitted.instructions_emitted,
+                                       {}});
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "psxrecomp: cannot write report.toml: %s\n", e.what());
+        return 1;
+    }
 
     std::printf("psxrecomp: '%s' (%s)\n", img.title.c_str(), rom_path.string().c_str());
     std::printf("  Boot ID:            %s\n",

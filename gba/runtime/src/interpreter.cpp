@@ -4,6 +4,8 @@
 #include <cmath>
 #include <cstring>
 
+#include "gba/cycles.h"
+
 namespace dragon::gba {
 
 void cpu_init(CpuState& cpu, Bus* bus) noexcept {
@@ -623,7 +625,7 @@ void step_arm(CpuState& cpu, Bus& bus, uint32_t pc, uint32_t inst) noexcept {
         if (set_flags) {
             gba_set_nz(&cpu, res);
         }
-        cpu.cycles += 3ULL;
+        cpu.cycles += kMulCycles;
         return;
     }
 
@@ -655,7 +657,7 @@ void step_arm(CpuState& cpu, Bus& bus, uint32_t pc, uint32_t inst) noexcept {
             cpu.n = static_cast<uint8_t>((cpu.r[rd_hi] >> 31U) & 1U);
             cpu.z = (prod == 0ULL) ? 1U : 0U;
         }
-        cpu.cycles += 4ULL;
+        cpu.cycles += kMulLongCycles;
         return;
     }
 

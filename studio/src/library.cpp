@@ -439,6 +439,7 @@ bool GameLibrary::load() {
             entries_.push_back(std::move(e));
         }
     }
+    refresh_status();
     return true;
 }
 
@@ -535,6 +536,7 @@ GameEntry* GameLibrary::add_portable(const RomInfo& info, const std::filesystem:
     if (mode != GameMode::Unknown) {
         e->mode = mode;
     }
+    e->host_executable = resolve_host_executable(*e);
     return e;
 }
 
@@ -585,6 +587,7 @@ GameEntry* GameLibrary::add_manual_portable(const std::string& title,
         if (existing->mode == GameMode::Unknown) {
             existing->mode = GameMode::Native;
         }
+        existing->host_executable = resolve_host_executable(*existing);
         return existing;
     }
 
@@ -597,6 +600,7 @@ GameEntry* GameLibrary::add_manual_portable(const std::string& title,
     e.executable_windows = exec_windows;
     e.rom_path = rom_path;
     e.mode = GameMode::Native;
+    e.host_executable = resolve_host_executable(e);
     entries_.push_back(std::move(e));
     return &entries_.back();
 }
@@ -835,6 +839,18 @@ std::filesystem::path GameLibrary::resolve_host_executable(const GameEntry& entr
     }
 #endif
     return {};
+}
+
+void GameLibrary::refresh_status() {
+    for (auto& e : entries_) {
+        e.host_executable = resolve_host_executable(e);
+    }
+}
+
+void GameLibrary::refresh_status(const std::string& sha1) {
+    if (GameEntry* e = find(sha1)) {
+        e->host_executable = resolve_host_executable(*e);
+    }
 }
 
 bool GameLibrary::remove(const std::string& sha1) {

@@ -4,6 +4,7 @@
 
 #include "dragon/config.h"
 #include "dragon/file_io.h"
+#include "dragon/report_writer.h"
 #include "dragon/sha1.h"
 #include "nds/cartridge.h"
 #include "ndsrecomp/disassembler.h"
@@ -60,6 +61,21 @@ int main(int argc, char** argv) {
     const auto cfg = dragon::ndsrecomp::disassemble_nds(cart, config);
     const auto emitted =
         dragon::ndsrecomp::emit_nds_c99(cfg, config, out_dir, sha1, rom_path.string());
+
+    try {
+        dragon::write_report(out_dir, {"ndsrecomp",
+                                       config.platform,
+                                       config.name,
+                                       sha1,
+                                       config.interpreter_only,
+                                       emitted.functions_emitted,
+                                       emitted.instructions_emitted,
+                                       {{"basic_blocks", cfg.blocks.size()},
+                                        {"arm9_overlays", cart.arm9_overlays().size()}}});
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "ndsrecomp: cannot write report.toml: %s\n", e.what());
+        return 1;
+    }
 
     std::printf("ndsrecomp: '%s' (%s)\n", cart.header().title.c_str(), rom_path.string().c_str());
     std::printf("  Game Code:          %s (Maker %s)\n", cart.header().game_code.c_str(),

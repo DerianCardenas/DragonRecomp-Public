@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "dragon/fallback.h"
 #include "dragon/state_io.h"
 #include "ps1/cdrom.h"
 #include "ps1/gpu.h"
@@ -56,6 +57,11 @@ public:
     Ps1Bus();
     void reset();
     void load_image(const LoadedPs1Image& img);
+
+    // Records an indirect target with no compiled function: prints the canonical
+    // FALLBACK line the first time and counts distinct targets (dragon/fallback.h).
+    void record_fallback(uint32_t addr, uint32_t from_pc) noexcept;
+    uint32_t fallback_count() const noexcept { return fallback_log_.count(); }
 
     uint8_t read8(uint32_t addr) noexcept;
     uint16_t read16(uint32_t addr) noexcept;
@@ -147,6 +153,7 @@ private:
     bool sio_rx_ready_ = false;
     int sio_step_ = 0;
     uint8_t sio_device_ = 0;
+    dragon::FallbackLog fallback_log_;
 };
 
 }  // namespace dragon::ps1

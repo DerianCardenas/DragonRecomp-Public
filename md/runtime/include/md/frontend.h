@@ -15,6 +15,7 @@ namespace dragon::md {
 enum class RunMode {
     Interpreter,
     Recompiled,
+    Verify,
 };
 
 struct RunnerOptions {
@@ -26,6 +27,7 @@ struct RunnerOptions {
     std::filesystem::path save_state_path;
     std::filesystem::path dump_ppm_path;
     RunMode mode = RunMode::Interpreter;
+    uint64_t max_fallbacks = 0;  // tolerated by RunMode::Verify
     bool headless = false;
     uint64_t headless_frames = 0;
     uint64_t press_start_frame = 0;

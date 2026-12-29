@@ -14,6 +14,83 @@ inline uint32_t jump_target(uint32_t pc, uint32_t raw) noexcept {
     return ((pc + 4U) & 0xF0000000U) | ((raw & 0x03FFFFFFU) << 2U);
 }
 
+// The instructions a PlayStation 1 can execute: MIPS I integer, COP0 and the
+// COP2 (GTE) transfers. No branch-likely, conditional moves, sync, ll/sc,
+// cache, FPU, VFPU or 64-bit operations.
+// https://problemkaputt.de/psx-spx.htm#cpuopcodeencoding
+bool is_r3000a_op(MipsOp op) noexcept {
+    switch (op) {
+        case MipsOp::Nop:
+        case MipsOp::Sll:
+        case MipsOp::Srl:
+        case MipsOp::Sra:
+        case MipsOp::Sllv:
+        case MipsOp::Srlv:
+        case MipsOp::Srav:
+        case MipsOp::J:
+        case MipsOp::Jal:
+        case MipsOp::Jr:
+        case MipsOp::Jalr:
+        case MipsOp::Beq:
+        case MipsOp::Bne:
+        case MipsOp::Blez:
+        case MipsOp::Bgtz:
+        case MipsOp::Bltz:
+        case MipsOp::Bgez:
+        case MipsOp::Bltzal:
+        case MipsOp::Bgezal:
+        case MipsOp::Add:
+        case MipsOp::Addu:
+        case MipsOp::Sub:
+        case MipsOp::Subu:
+        case MipsOp::Addi:
+        case MipsOp::Addiu:
+        case MipsOp::And:
+        case MipsOp::Or:
+        case MipsOp::Xor:
+        case MipsOp::Nor:
+        case MipsOp::Andi:
+        case MipsOp::Ori:
+        case MipsOp::Xori:
+        case MipsOp::Lui:
+        case MipsOp::Slt:
+        case MipsOp::Sltu:
+        case MipsOp::Slti:
+        case MipsOp::Sltiu:
+        case MipsOp::Mult:
+        case MipsOp::Multu:
+        case MipsOp::Div:
+        case MipsOp::Divu:
+        case MipsOp::Mfhi:
+        case MipsOp::Mthi:
+        case MipsOp::Mflo:
+        case MipsOp::Mtlo:
+        case MipsOp::Lb:
+        case MipsOp::Lbu:
+        case MipsOp::Lh:
+        case MipsOp::Lhu:
+        case MipsOp::Lw:
+        case MipsOp::Lwl:
+        case MipsOp::Lwr:
+        case MipsOp::Sb:
+        case MipsOp::Sh:
+        case MipsOp::Sw:
+        case MipsOp::Swl:
+        case MipsOp::Swr:
+        case MipsOp::Syscall:
+        case MipsOp::Break:
+        case MipsOp::Mfc0:
+        case MipsOp::Mtc0:
+        case MipsOp::Rfe:
+        case MipsOp::Cop2:
+        case MipsOp::Lwc2:
+        case MipsOp::Swc2:
+            return true;
+        default:
+            return false;
+    }
+}
+
 }  // namespace
 
 DecodedMips decode_mips(uint32_t raw, uint32_t pc, MipsProfile profile) noexcept {
@@ -634,6 +711,21 @@ DecodedMips decode_mips(uint32_t raw, uint32_t pc, MipsProfile profile) noexcept
 
         default:
             break;
+    }
+
+    // One gate for the whole profile, so an opcode added above for Allegrex or
+    // the VR4300 cannot leak into PS1 code. A rejected word keeps its raw fields
+    // and loses every control-flow flag.
+    if (profile == MipsProfile::R3000A && !is_r3000a_op(d.op)) {
+        d.op = MipsOp::Unknown;
+        d.target = 0;
+        d.has_delay_slot = false;
+        d.is_branch = false;
+        d.is_branch_likely = false;
+        d.is_call = false;
+        d.is_jump = false;
+        d.is_indirect_jump = false;
+        d.is_return = false;
     }
 
     return d;

@@ -1,21 +1,19 @@
 #include "psp/frontend.h"
+#include "dragon/host_options.h"
+#include "dragon/verify.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
-#include <thread>
 #include <vector>
 
-#include "dragon/save_state.h"
 #include "psp/runtime.h"
 
 #ifdef DRAGON_HAVE_SDL3
-#include <SDL3/SDL.h>
-
-#include "dragon/frontend/host_input.h"
+#include "dragon/frontend/sdl_host.h"
 #endif
 
 namespace dragon::psp {
@@ -23,25 +21,25 @@ namespace dragon::psp {
 void parse_runner_args(int argc, char** argv, RunnerOptions& opts) {
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
-        if ((arg == "--rom" || arg == "-r") && i + 1 < argc) {
+        if (dragon::parse_display_flag(argc, argv, i, opts)) {
+            continue;
+        }
+        if (arg == "--verify") {
+            opts.verify = true;
+        } else if (arg == "--max-fallbacks" && i + 1 < argc) {
+            opts.max_fallbacks = std::strtoull(argv[++i], nullptr, 10);
+        } else if ((arg == "--rom" || arg == "-r") && i + 1 < argc) {
             opts.rom_path = argv[++i];
         } else if (arg == "--save-state" && i + 1 < argc) {
             opts.save_state_path = argv[++i];
         } else if (arg == "--load-state" && i + 1 < argc) {
             opts.load_state_path = argv[++i];
-        } else if ((arg == "--state-slot" || arg == "--slot" || arg == "--save-path") &&
-                   i + 1 < argc) {
+        } else if (arg == "--save-path" && i + 1 < argc) {
             ++i;
         } else if (arg == "--dump-ppm" && i + 1 < argc) {
             opts.dump_ppm_path = argv[++i];
         } else if (arg == "--headlessframes" && i + 1 < argc) {
             opts.headless_frames = std::atoi(argv[++i]);
-        } else if (arg == "--scale" && i + 1 < argc) {
-            opts.scale = std::clamp(std::atoi(argv[++i]), 1, 6);
-        } else if (arg == "--fullscreen") {
-            opts.fullscreen = true;
-        } else if (arg == "--crt") {
-            opts.crt_filter = true;
         } else if (arg == "--recomp") {
             opts.recomp_mode = true;
         } else if (arg == "--interp") {
@@ -54,8 +52,81 @@ void parse_runner_args(int argc, char** argv, RunnerOptions& opts) {
     }
 }
 
+namespace {
+
+int run_verify_mode(const RunnerOptions& opts, const PspRecompFuncEntry* recomp_table,
+                    size_t recomp_count) {
+    if (recomp_table == nullptr || recomp_count == 0U) {
+        std::fprintf(stderr, "verify error: this binary has no recompiled code\n");
+        return 1;
+    }
+    const uint64_t frames = opts.headless_frames > 0 ? static_cast<uint64_t>(opts.headless_frames)
+                                                     : dragon::kDefaultVerifyFrames;
+
+    const auto recomp = std::make_unique<PspRuntime>();
+    const auto interp = std::make_unique<PspRuntime>();
+    recomp->register_recomp_functions(recomp_table, recomp_count);
+    for (PspRuntime* m : {recomp.get(), interp.get()}) {
+        m->set_recomp_mode(m == recomp.get());
+        std::string err;
+        if (!m->load_file(opts.rom_path, err)) {
+            std::fprintf(stderr, "psp_runtime: failed to load '%s': %s\n",
+                         opts.rom_path.string().c_str(), err.c_str());
+            return 1;
+        }
+        // Each machine gets an empty memory stick, so neither sees the other's saves.
+        const auto save_dir = std::filesystem::temp_directory_path() /
+                              (m == recomp.get() ? "dragon_verify_a" : "dragon_verify_b");
+        std::error_code ec;
+        std::filesystem::remove_all(save_dir, ec);
+        m->hle().set_save_dir(save_dir);
+        if (!opts.load_state_path.empty() && !m->load_state(opts.load_state_path)) {
+            std::fprintf(stderr, "verify error: cannot load %s\n",
+                         opts.load_state_path.string().c_str());
+            return 1;
+        }
+    }
+    for (uint64_t f = 0; f < frames; ++f) {
+        recomp->run_frame();
+    }
+    // Catch the interpreter up to the exact cycle the recompiled machine
+    // stopped at, rather than calling run_frame() the same number of times:
+    // run_frame can return early on a vblank yield or an idle guest with no
+    // runnable thread, and that happens at a different absolute cycle count
+    // for each machine even when both execute identical code (specs/003).
+    // Keep calling run_frame(), which naturally resumes past its own yield
+    // points, until the cumulative cycle count reaches the recompiled
+    // machine's.
+    const uint64_t target_cycle = recomp->cpu().cycles;
+    while (interp->cpu().cycles < target_cycle) {
+        const uint64_t before = interp->cpu().cycles;
+        interp->run_frame();
+        if (interp->cpu().cycles <= before) {
+            break;  // halted or stuck: no further progress possible
+        }
+    }
+    const auto regions = [](PspRuntime& rt) {
+        using dragon::memory_region;
+        return std::vector<dragon::MemoryRegion>{
+            memory_region("RAM", rt.bus().main_ram(), PspBus::kMainRamSize),
+            memory_region("VRAM", rt.bus().vram(), PspBus::kVramSize),
+            memory_region("framebuffer", rt.framebuffer(),
+                          size_t{PspGe::kScreenWidth} * PspGe::kScreenHeight)};
+    };
+    // Missed dispatches plus frame-loop resumptions in the interpreter.
+    const uint64_t fallbacks = recomp->bus().fallback_count() + recomp->interp_fallbacks();
+    return dragon::report_verify(regions(*recomp), regions(*interp), frames, fallbacks,
+                                 opts.max_fallbacks);
+}
+
+}  // namespace
+
 int run_psp_app(const RunnerOptions& opts, const PspRecompFuncEntry* recomp_table,
                 size_t recomp_count) {
+    if (opts.verify) {
+        return run_verify_mode(opts, recomp_table, recomp_count);
+    }
+
     PspRuntime rt;
     if (recomp_table && recomp_count > 0) {
         rt.register_recomp_functions(recomp_table, recomp_count);
@@ -93,124 +164,50 @@ int run_psp_app(const RunnerOptions& opts, const PspRecompFuncEntry* recomp_tabl
     std::fprintf(stderr, "psp_runtime: SDL3 not available; pass --headlessframes <N>\n");
     return 1;
 #else
-    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD)) {
-        std::fprintf(stderr, "psp_runtime: SDL_Init failed: %s\n", SDL_GetError());
-        return 1;
-    }
-
-    const int win_w = static_cast<int>(PspGe::kScreenWidth) * opts.scale;
-    const int win_h = static_cast<int>(PspGe::kScreenHeight) * opts.scale;
-    const std::string title =
+    dragon::frontend::HostConfig config;
+    config.title =
         !opts.window_title.empty()
             ? opts.window_title
             : ("DragonRecomp PSP — " +
                (rt.image().title.empty() ? opts.rom_path.stem().string() : rt.image().title));
+    config.console_id = "psp";
+    config.window_width = static_cast<int>(PspGe::kScreenWidth) * opts.scale;
+    config.window_height = static_cast<int>(PspGe::kScreenHeight) * opts.scale;
+    config.fullscreen = opts.fullscreen;
+    config.target_aspect =
+        static_cast<float>(PspGe::kScreenWidth) / static_cast<float>(PspGe::kScreenHeight);
+    config.aspect_ratio = opts.aspect_ratio;
+    config.crt_filter = opts.crt_filter;
+    config.crt_line_alpha = 56;
+    config.audio_rate = opts.mute ? 0 : static_cast<int>(PspAudio::kSampleRate);
+    config.audio_max_queued_bytes = static_cast<int>(PspAudio::kSampleRate / 4U) * 4;
+    config.frame_ns = 16'667'000ULL;
+    config.rom_path = opts.rom_path;
+    config.save_state_path = opts.save_state_path;
+    config.load_state_path = opts.load_state_path;
+    config.state_slot = opts.state_slot;
 
-    SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE;
-    if (opts.fullscreen)
-        flags |= SDL_WINDOW_FULLSCREEN;
-
-    SDL_Window* window = SDL_CreateWindow(title.c_str(), win_w, win_h, flags);
-    SDL_Renderer* renderer = window ? SDL_CreateRenderer(window, nullptr) : nullptr;
-    if (!window || !renderer) {
-        std::fprintf(stderr, "psp_runtime: SDL window/renderer failed: %s\n", SDL_GetError());
-        if (renderer)
-            SDL_DestroyRenderer(renderer);
-        if (window)
-            SDL_DestroyWindow(window);
-        SDL_Quit();
+    dragon::SdlHost host;
+    if (!host.open(config)) {
         return 1;
     }
 
-    SDL_Texture* tex = SDL_CreateTexture(
-        renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING,
-        static_cast<int>(PspGe::kScreenWidth), static_cast<int>(PspGe::kScreenHeight));
-    SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_NEAREST);
-
-    // Audio stream (44.1 kHz stereo S16)
-    SDL_AudioStream* audio_stream = nullptr;
-    if (!opts.mute) {
-        SDL_AudioSpec spec{};
-        spec.format = SDL_AUDIO_S16;
-        spec.channels = 2;
-        spec.freq = static_cast<int>(PspAudio::kSampleRate);
-        audio_stream =
-            SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
-        if (audio_stream)
-            SDL_ResumeAudioStreamDevice(audio_stream);
-    }
-
-    // Spec 011: per-game bindings, the F1 control overlay and every connected pad come
-    // from the shared layer now; this frontend used to open just the first pad itself.
-    dragon::frontend::HostInput host_input;
-    host_input.ensure("psp", opts.rom_path, false);
-
-    bool running = true;
-    bool fullscreen = opts.fullscreen;
-    bool crt_filter = opts.crt_filter;
-    int save_slot = 0;
     std::vector<int16_t> audio_buf(735U * 2U);  // ~1 frame at 44100 Hz / 60 Hz
+    const auto save = [&](const std::filesystem::path& p) { return rt.save_state(p); };
+    const auto load = [&](const std::filesystem::path& p) { return rt.load_state(p); };
 
-    using Clock = std::chrono::steady_clock;
-    constexpr auto kFrameTime = std::chrono::microseconds(16667);
-
-    while (running && !rt.hle().exit_requested()) {
-        const auto frame_start = Clock::now();
-        SDL_Event ev;
-        while (SDL_PollEvent(&ev)) {
-            // The overlay gets every event first: while it is open, or while it is
-            // waiting for a key to assign, the game must not also see that input. Pads
-            // connected and disconnected mid-game are handled in there too.
-            if (host_input.handle_event(ev)) {
-                continue;
-            }
-            if (ev.type == SDL_EVENT_QUIT) {
-                running = false;
-            } else if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat) {
-                const SDL_Keycode key = ev.key.key;
-                if (key == SDLK_ESCAPE) {
-                    running = false;
-                } else if (key == SDLK_F11) {
-                    fullscreen = !fullscreen;
-                    SDL_SetWindowFullscreen(window, fullscreen);
-                } else if (key == SDLK_F9) {
-                    crt_filter = !crt_filter;
-                } else if (key == SDLK_F5) {
-                    if (rt.save_state(
-                            dragon::resolve_state_path(opts.rom_path, opts.save_state_path,
-                                                       opts.load_state_path, save_slot, 0, true))) {
-                        host_input.notify("Estado guardado (ranura " + std::to_string(save_slot) +
-                                          ")");
-                    } else {
-                        host_input.notify("No se pudo guardar el estado");
-                    }
-                } else if (key == SDLK_F7) {
-                    if (rt.load_state(dragon::resolve_state_path(
-                            opts.rom_path, opts.save_state_path, opts.load_state_path, save_slot, 0,
-                            false))) {
-                        host_input.notify("Estado cargado (ranura " + std::to_string(save_slot) +
-                                          ")");
-                    } else {
-                        host_input.notify("No hay estado en la ranura " +
-                                          std::to_string(save_slot));
-                    }
-                } else if (key >= SDLK_0 && key <= SDLK_9) {
-                    save_slot = static_cast<int>(key - SDLK_0);
-                }
-            }
-        }
-
+    while (!rt.hle().exit_requested() && host.pump(save, load)) {
         // Poll keyboard & gamepad input
+        dragon::frontend::HostInput& input = host.input();
         PspInputState inp{};
-        inp.buttons |= static_cast<uint32_t>(host_input.poll());
-
+        inp.buttons |= static_cast<uint32_t>(input.poll());
         // Analog stick: TFGH on the keyboard, or any connected pad's left stick. The
         // buttons themselves come from the shared bindings above; only the stick's analog
         // value has to be read here, since a binding maps to a button, not to a value.
         const bool* ks = SDL_GetKeyboardState(nullptr);
         int ax = 128;
         int ay = 128;
-        if (ks != nullptr && !host_input.overlay_visible()) {
+        if (ks != nullptr && !input.overlay_visible()) {
             if (ks[SDL_SCANCODE_T])
                 ay = 0;
             if (ks[SDL_SCANCODE_G])
@@ -220,9 +217,9 @@ int run_psp_app(const RunnerOptions& opts, const PspRecompFuncEntry* recomp_tabl
             if (ks[SDL_SCANCODE_H])
                 ax = 255;
         }
-        if (host_input.pads_connected() && !host_input.overlay_visible()) {
+        if (input.pads_connected() && !input.overlay_visible()) {
             dragon::frontend::PadState pad_state;
-            host_input.read_pads(pad_state);
+            input.read_pads(pad_state);
             ax = std::clamp(128 + (pad_state.axes[dragon::input::axis::kLeftX] / 256), 0, 255);
             ay = std::clamp(128 + (pad_state.axes[dragon::input::axis::kLeftY] / 256), 0, 255);
         }
@@ -233,58 +230,15 @@ int run_psp_app(const RunnerOptions& opts, const PspRecompFuncEntry* recomp_tabl
         rt.run_frame();
 
         // Feed audio stream
-        if (audio_stream) {
-            const int queued = SDL_GetAudioStreamQueued(audio_stream);
-            if (queued < static_cast<int>(PspAudio::kSampleRate / 4U) * 4) {
-                rt.audio().pop_stereo(audio_buf.data(), 735U);
-                SDL_PutAudioStreamData(audio_stream, audio_buf.data(),
-                                       static_cast<int>(audio_buf.size() * sizeof(int16_t)));
-            }
+        if (host.audio_wants_more()) {
+            rt.audio().pop_stereo(audio_buf.data(), 735U);
+            host.queue_audio(audio_buf.data(), audio_buf.size());
         }
 
-        // Present 16:9 letterboxed texture
-        SDL_UpdateTexture(tex, nullptr, rt.framebuffer(),
-                          static_cast<int>(PspGe::kScreenWidth * sizeof(uint32_t)));
-        SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
-        SDL_RenderClear(renderer);
-
-        int out_w = win_w, out_h = win_h;
-        SDL_GetRenderOutputSize(renderer, &out_w, &out_h);
-        const float aspect =
-            static_cast<float>(PspGe::kScreenWidth) / static_cast<float>(PspGe::kScreenHeight);
-        float dst_w = static_cast<float>(out_w);
-        float dst_h = dst_w / aspect;
-        if (dst_h > static_cast<float>(out_h)) {
-            dst_h = static_cast<float>(out_h);
-            dst_w = dst_h * aspect;
-        }
-        SDL_FRect dst{(static_cast<float>(out_w) - dst_w) * 0.5f,
-                      (static_cast<float>(out_h) - dst_h) * 0.5f, dst_w, dst_h};
-        SDL_RenderTexture(renderer, tex, nullptr, &dst);
-
-        if (crt_filter) {
-            SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
-            SDL_SetRenderDrawColor(renderer, 0, 0, 0, 56);
-            for (float y = dst.y; y < dst.y + dst.h; y += 3.0f) {
-                SDL_RenderLine(renderer, dst.x, y, dst.x + dst.w, y);
-            }
-        }
-
-        host_input.render(renderer);
-        SDL_RenderPresent(renderer);
-
-        const auto elapsed = Clock::now() - frame_start;
-        if (elapsed < kFrameTime) {
-            std::this_thread::sleep_for(kFrameTime - elapsed);
-        }
+        host.present(rt.framebuffer(), static_cast<int>(PspGe::kScreenWidth),
+                     static_cast<int>(PspGe::kScreenHeight));
+        host.pace();
     }
-
-    if (audio_stream)
-        SDL_DestroyAudioStream(audio_stream);
-    SDL_DestroyTexture(tex);
-    SDL_DestroyRenderer(renderer);
-    SDL_DestroyWindow(window);
-    SDL_Quit();
     return 0;
 #endif
 }

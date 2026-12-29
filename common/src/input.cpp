@@ -5,7 +5,7 @@
 #include <fstream>
 #include <sstream>
 
-#include <toml++/toml.hpp>
+#include <toml.hpp>
 
 namespace dragon::input {
 namespace {

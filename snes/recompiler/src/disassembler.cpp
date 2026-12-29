@@ -1,5 +1,7 @@
 #include "snesrecomp/disassembler.h"
 
+#include <algorithm>
+#include <array>
 #include <cstdio>
 #include <queue>
 #include <sstream>
@@ -128,6 +130,25 @@ bool is_block_terminator(const Instruction& instr, const ProgramCFG& cfg) noexce
             return false;
     }
 }
+
+}  // namespace
+
+namespace {
+
+// Modes saved by the PHPs seen so far on one path, so that nested PHP/PLP pairs resolve.
+// Past the capacity the oldest entry is dropped; the guard emitted after PLP covers it.
+struct PhpStack {
+    std::array<uint8_t, 8> flags{};
+    size_t depth = 0U;
+
+    void push(uint8_t value) noexcept {
+        if (depth == flags.size()) {
+            std::shift_left(flags.begin(), flags.end(), 1);
+            --depth;
+        }
+        flags[depth++] = value;
+    }
+};
 
 }  // namespace
 
@@ -266,7 +287,7 @@ ProgramCFG analyze_snes_rom(const snes::Cartridge& cart, const GameConfig& confi
     struct TraceItem {
         BlockKey bkey;
         int carry_state = -1;
-        int php_mode = -1;
+        PhpStack php{};
         bool plp_unknown = false;
     };
 
@@ -293,18 +314,18 @@ ProgramCFG analyze_snes_rom(const snes::Cartridge& cart, const GameConfig& confi
             bool return_mode_ambiguous = false;
             CpuModeState observed_return_mode{};
 
-            auto enqueue_leader = [&](BlockKey bkey, int carry_state = -1, int php_mode = -1,
+            auto enqueue_leader = [&](BlockKey bkey, int carry_state = -1, const PhpStack& php = {},
                                       bool plp_unknown = false) {
                 if (!is_valid_code_address(cart, config, bank, bkey.addr)) {
                     return;
                 }
                 block_leaders.insert(bkey);
                 if (queued_leaders.insert(bkey).second) {
-                    trace_queue.push(TraceItem{bkey, carry_state, php_mode, plp_unknown});
+                    trace_queue.push(TraceItem{bkey, carry_state, php, plp_unknown});
                 }
             };
 
-            enqueue_leader(BlockKey{fkey.addr, fkey.mode}, -1, -1, false);
+            enqueue_leader(BlockKey{fkey.addr, fkey.mode});
 
             while (!trace_queue.empty()) {
                 const TraceItem item = trace_queue.front();
@@ -313,7 +334,7 @@ ProgramCFG analyze_snes_rom(const snes::Cartridge& cart, const GameConfig& confi
                 uint16_t pc = item.bkey.addr;
                 CpuModeState cur_mode = item.bkey.mode;
                 int cur_carry = item.carry_state;
-                int cur_php_mode = item.php_mode;
+                PhpStack cur_php = item.php;
                 bool cur_plp_unknown = item.plp_unknown;
 
                 while (is_valid_code_address(cart, config, bank, pc)) {
@@ -361,7 +382,7 @@ ProgramCFG analyze_snes_rom(const snes::Cartridge& cart, const GameConfig& confi
 
                     CpuModeState next_mode = cur_mode;
                     int next_carry = cur_carry;
-                    int next_php_mode = cur_php_mode;
+                    PhpStack next_php = cur_php;
                     bool next_plp_unknown = cur_plp_unknown;
 
                     if (instr.mnemonic == snes::Mnemonic::CLC) {
@@ -369,15 +390,13 @@ ProgramCFG analyze_snes_rom(const snes::Cartridge& cart, const GameConfig& confi
                     } else if (instr.mnemonic == snes::Mnemonic::SEC) {
                         next_carry = 1;
                     } else if (instr.mnemonic == snes::Mnemonic::PHP) {
-                        next_php_mode = static_cast<int>(cur_mode.mode_flags());
+                        next_php.push(cur_mode.mode_flags());
                     } else if (instr.mnemonic == snes::Mnemonic::PLP) {
                         if (cur_mode.e == 0U) {
-                            if (cur_php_mode >= 0) {
-                                next_mode.m =
-                                    ((static_cast<uint8_t>(cur_php_mode) & 0x02U) != 0U) ? 1U : 0U;
-                                next_mode.xf =
-                                    ((static_cast<uint8_t>(cur_php_mode) & 0x01U) != 0U) ? 1U : 0U;
-                                next_php_mode = -1;
+                            if (next_php.depth > 0U) {
+                                const uint8_t saved = next_php.flags[--next_php.depth];
+                                next_mode.m = ((saved & 0x02U) != 0U) ? 1U : 0U;
+                                next_mode.xf = ((saved & 0x01U) != 0U) ? 1U : 0U;
                             } else {
                                 next_plp_unknown = true;
                             }
@@ -501,8 +520,8 @@ ProgramCFG analyze_snes_rom(const snes::Cartridge& cart, const GameConfig& confi
                         break;
                     } else if (snes::is_conditional_branch(instr.mnemonic)) {
                         enqueue_leader(BlockKey{instr.operand_u16(), next_mode}, next_carry,
-                                       next_php_mode, next_plp_unknown);
-                        enqueue_leader(BlockKey{next_pc, next_mode}, next_carry, next_php_mode,
+                                       next_php, next_plp_unknown);
+                        enqueue_leader(BlockKey{next_pc, next_mode}, next_carry, next_php,
                                        next_plp_unknown);
                         break;
                     } else if (instr.mnemonic == snes::Mnemonic::BRA ||
@@ -510,7 +529,7 @@ ProgramCFG analyze_snes_rom(const snes::Cartridge& cart, const GameConfig& confi
                                (instr.mnemonic == snes::Mnemonic::JMP &&
                                 instr.mode == snes::AddrMode::Abs)) {
                         enqueue_leader(BlockKey{instr.operand_u16(), next_mode}, next_carry,
-                                       next_php_mode, next_plp_unknown);
+                                       next_php, next_plp_unknown);
                         break;
                     } else if (is_block_terminator(instr, cfg)) {
                         break;
@@ -519,7 +538,7 @@ ProgramCFG analyze_snes_rom(const snes::Cartridge& cart, const GameConfig& confi
                     pc = next_pc;
                     cur_mode = next_mode;
                     cur_carry = next_carry;
-                    cur_php_mode = next_php_mode;
+                    cur_php = next_php;
                     cur_plp_unknown = next_plp_unknown;
                 }
             }

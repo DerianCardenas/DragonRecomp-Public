@@ -16,6 +16,7 @@ namespace dragon::pce {
 enum class RunMode : uint8_t {
     Interpreter = 0,
     Recompiled = 1,
+    Verify,
 };
 
 struct RunnerOptions {
@@ -28,6 +29,7 @@ struct RunnerOptions {
     std::filesystem::path dump_ppm_path;
 
     RunMode mode = RunMode::Interpreter;
+    uint64_t max_fallbacks = 0;  // tolerated by RunMode::Verify
     const PceRecompFuncEntry* dispatch_table = nullptr;
     size_t dispatch_count = 0;
 

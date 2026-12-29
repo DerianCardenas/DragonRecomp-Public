@@ -10,6 +10,8 @@
 #include <span>
 #include <vector>
 
+#include "dragon/fallback.h"
+#include "dragon/verify.h"
 #include "gb/apu.h"
 #include "gb/cartridge.h"
 #include "gb/cpu_state.h"
@@ -54,6 +56,9 @@ public:
 
     // Timer advancement (in T-cycles)
     void step_timers(uint32_t t_cycles) noexcept;
+    // Catches DIV/TIMA/RTC up to `cpu_cycles`. Recompiled C99 never calls
+    // `cpu_step`, so this is the only thing that moves the divider there.
+    void sync_timers(uint64_t cpu_cycles) noexcept;
 
     // Interrupt helpers
     uint8_t interrupt_flags() const noexcept {
@@ -147,6 +152,31 @@ public:
     }
     RecompFunc lookup_function(uint16_t addr, uint8_t bank) const noexcept;
     void log_fallback(uint16_t addr, uint8_t bank, uint16_t from_pc);
+    uint32_t fallback_count() const noexcept { return fallback_log_.count(); }
+    // Deepest address the stack pointer has reached, sampled at every guest
+    // write (every PUSH goes through `cpu_push` -> `gb_bus_write`, with the
+    // stack pointer already lowered). --verify uses it to tell dead stack
+    // scratch from game data the stack never covered.
+    void note_stack(uint16_t sp) noexcept {
+        if (sp < stack_floor_) {
+            stack_floor_ = sp;
+        }
+    }
+    uint16_t stack_floor() const noexcept { return stack_floor_; }
+
+    // Guest memory compared by --verify. WRAMX is banked into $D000-$DFFF, so
+    // only its first bank carries a guest address; past that the computed
+    // address lands outside work RAM and the bytes are always compared.
+    std::vector<dragon::MemoryRegion> memory_regions() const {
+        using dragon::memory_region;
+        using dragon::memory_region_at;
+        return {memory_region_at(0xC000U, "WRAM0", wram_bank0_),
+                memory_region_at(0xD000U, "WRAMX", wram_banks_),
+                memory_region("VRAM0", vram_bank0_),
+                memory_region("VRAM1", vram_bank1_),
+                memory_region_at(0xFF80U, "HRAM", hram_),
+                memory_region("framebuffer", ppu_.framebuffer())};
+    }
 
 private:
     bool flat_ram_mode_ = false;
@@ -154,12 +184,14 @@ private:
 
     const RecompFuncEntry* dispatch_entries_ = nullptr;
     size_t dispatch_count_ = 0;
-    std::set<std::pair<uint16_t, uint8_t>> logged_fallbacks_;
+    dragon::FallbackLog fallback_log_;
 
     Ppu ppu_;
     uint64_t last_ppu_sync_cycles_ = 0;
     Apu apu_;
     uint64_t last_apu_sync_cycles_ = 0;
+    uint64_t last_timer_sync_cycles_ = 0;
+    uint16_t stack_floor_ = 0xFFFFU;
     FrameCallback frame_cb_ = nullptr;
     void* frame_user_data_ = nullptr;
 

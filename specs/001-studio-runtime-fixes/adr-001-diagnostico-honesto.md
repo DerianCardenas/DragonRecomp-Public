@@ -32,6 +32,10 @@ spec futura.
 - Se deja de escribir "reparado" en `*_feedback.toml`.
 - Deuda futura: si se quiere un diagnóstico de verdad, se abre nueva spec
   (opción 2), ahora sobre una base honesta.
+- Actualización (2026-12-26): la opción 2 está implementada detrás de
+  `DRAGON_SIGNAL_DIAGNOSIS=1`, apagada por defecto
+  (`studio/include/studio/signal_diagnosis.h`). La decisión por defecto sigue
+  siendo la opción 1.
 
 ## Spec relacionada
 `specs/001-studio-runtime-fixes/`

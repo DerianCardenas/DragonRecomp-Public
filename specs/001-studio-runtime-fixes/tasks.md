@@ -142,9 +142,49 @@ Requiere A y B listos.
 ---
 
 ## Pendiente (fuera de scope)
-- [ ] Revisión a fondo del emisor SNES (variantes M/X), PPU (NES/SNES) y
-      APU/SPC700 — no cubiertos en la revisión; abrir spec aparte.
-- [ ] Diagnóstico "real" basado en señales (opción 2 de ADR-001) — feature
-      futura sobre la base honesta.
-- [ ] `runtime_poll` tras cada instrucción interpretada en el dispatch SNES
-      (coste) — optimización, no bug; evaluar si vale la pena.
+
+Retomado fuera de la metodología de specs (2026-12-26).
+
+- [x] Revisión a fondo del emisor SNES (variantes M/X), PPU (NES/SNES) y
+      APU/SPC700. Cada corrección tiene un CTest que fallaba antes y cita su
+      fuente. Commits `4090349`, `4e76ba1`, `c8c1774`, `635c21b`, `57a1606`.
+  - Emisor SNES: M/X se daban por hechos tras `PLP`, `XCE` y `JSR (abs,X)`;
+    `PHP` anidados; punteros de página directa en emulación; `WAI`.
+  - PPU SNES: ventanas, `CGWSEL`/matemática de color, prioridades de los modos
+    2-6, latch de scroll, línea vertical, recorte del modo 7 y `$2137`.
+  - PPU/APU NES: IRQ de MMC3 sin reloj en pre-render (las pantallas partidas
+    de SMB3, Mega Man 3 y Street Fighter 2010 quedaban una línea más abajo),
+    IRQ de cuadro al encender, triángulo parado y estimación de IRQ del DMC.
+  - APU SNES: ADSR/GAIN no se aplicaban; envoltura BRR a 15 bits; volumen 6 dB
+    bajo; `ENDX`, `KOFF`, pitch 0; timers; `BRK`, `DIV` y ciclos del SPC700;
+    el SPC700 corría un 11 % rápido (1 ciclo cada 18,84 maestros, no 20,97).
+  - Sin implementar (faltan funciones, no se abordaron): en la PPU SNES,
+    mosaico, offset-per-tile, BG del modo 6, alta resolución, color directo,
+    EXTBG y límites de 32 sprites/34 tiles; en el DSP, eco, ruido, modulación
+    de pitch, interpolación gaussiana y `FLG`. El DSP avanza al ritmo del audio
+    del anfitrión, no del tiempo emulado: sin audio `ENDX`/`ENVX` no cambian.
+  - Sin verificar: compilación MinGW/Windows y el sonido de oído (solo se
+    midieron niveles en SMW, Zelda y All-Stars).
+- [x] Diagnóstico "real" basado en señales (opción 2 de ADR-001), apagado por
+      defecto (`DRAGON_SIGNAL_DIAGNOSIS=1`). Solo juzga síntomas visibles en un
+      arranque sin ventana (pantalla gris/azul, congelado al arrancar, cierre al
+      abrir); el audio no es señal porque los runners no lo generan sin ventana.
+      La sonda bloquea el hilo que la llama mientras ejecuta (hasta 4 pasadas,
+      30 s de límite cada una). Commit `2cc70f8`.
+  - Sin verificar: con un juego recompilado que falle de verdad (con juegos
+    reales solo se comprobó que la sonda da "arranca y anima"), ni la rama de
+    Windows del lanzador con límite de tiempo.
+- **Descartado**: `runtime_poll` tras cada instrucción interpretada en el
+  dispatch SNES. Medido el 2026-12-26 (GCC `-O2`, un núcleo fijado, 900
+  cuadros, mejor de 3) sondeando solo en cambio de scanline o con NMI/IRQ
+  pendiente. El resultado era idéntico (instrucciones, ciclos y framebuffer):
+
+  | Juego | Cada instrucción | Condicionado | Ganancia |
+  |---|---|---|---|
+  | Super Mario World | 9,30 M instr/s | 9,45 M instr/s | 1,7 % |
+  | Zelda ALttP | 5,72 M instr/s | 5,77 M instr/s | 0,8 % |
+  | Super Mario All-Stars | 9,91 M instr/s | 10,09 M instr/s | 1,8 % |
+
+  El intérprete ya va 8-10 veces por encima del tiempo real. La condición
+  dependería de que NMI/IRQ solo se levanten al cambiar de scanline, algo que
+  una IRQ horizontal precisa rompería en silencio. No compensa.

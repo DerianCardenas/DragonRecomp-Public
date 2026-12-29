@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -323,6 +324,38 @@ void test_unterminated_elf_section_name_is_bounded() {
     CHECK(img.module_info_addr == 0U);
 }
 
+void test_cso_blocks_are_cached() {
+#ifdef DRAGON_HAVE_ZLIB
+    // Two stored (uncompressed) blocks, described by hand.
+    std::vector<uint8_t> blocks(4096U, 0xAA);
+    std::fill(blocks.begin() + 2048, blocks.end(), 0xBB);
+    const auto path = write_temp("dragon_psp_cso_cache_test.cso", blocks);
+    LoadedPspImage img;
+    img.source_path = path;
+    img.is_cso = true;
+    img.cso_block_size = 2048U;
+    img.cso_index = {0x80000000U, 0x80000800U, 0x80001000U};
+    img.disc_total_bytes = 4096U;
+
+    std::array<uint8_t, 4> out{};
+    CHECK(img.read_disc_bytes(2046U, out.data(), out.size()));  // spans both blocks
+    CHECK(out[0] == 0xAA && out[1] == 0xAA && out[2] == 0xBB && out[3] == 0xBB);
+
+    // With the file gone empty, both blocks still come from the cache.
+    {
+        std::ofstream truncate(path, std::ios::binary | std::ios::trunc);
+    }
+    out = {};
+    CHECK(img.read_disc_bytes(2046U, out.data(), out.size()));
+    CHECK(out[0] == 0xAA && out[3] == 0xBB);
+
+    // Drop the cached handle before deleting: Windows refuses to remove a
+    // file that is still open, and the image keeps the disc open on purpose.
+    img.disc_cache.reset();
+    std::filesystem::remove(path);
+#endif
+}
+
 void test_malformed_cso_headers_rejected_before_allocation() {
     auto check_rejected = [](uint64_t total_bytes, uint32_t block_size) {
         std::vector<uint8_t> cso(40U, 0U);
@@ -460,6 +493,7 @@ int main() {
     test_missing_export_falls_back_to_elf_entry();
     test_prx_relocations_multi_hi16_and_dedup();
     test_unterminated_elf_section_name_is_bounded();
+    test_cso_blocks_are_cached();
     test_malformed_cso_headers_rejected_before_allocation();
     test_optional_real_psp_rom();
     if (g_failures == 0) {

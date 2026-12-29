@@ -1,0 +1,17 @@
+# Alex Kidd in Miracle World (Sega Master System, UE v1.1)
+# Schema: docs/SPEC.md §5.
+#
+# Verified 2026-12-26: `--verify` matches the interpreter for 1800 frames with
+# Start/button 1 pressed at frame 200. Indirect jumps run in the interpreter
+# (0 fallbacks in the first 60 frames, 10632 by frame 1800), so pass
+# `--max-fallbacks 20000`.
+
+[game]
+name     = "Alex Kidd in Miracle World"
+platform = "sms"
+rom      = "../../../roms/sms/alexkidd_mw.sms"
+sha1     = "6d052e0cca3f2712434efd856f733c03011be41c"
+
+[output]
+dir         = "generated"
+split_every = 200

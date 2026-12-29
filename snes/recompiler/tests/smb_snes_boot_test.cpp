@@ -40,7 +40,9 @@ void on_smb_snes_frame(void* user_data, uint64_t frame_index) {
         ctx->bus->set_controller_state(0U, 0U);
     }
 
-    if (frame_index == 110ULL) {
+    // The intro logo fades in while the sound driver uploads, so this depends on the
+    // SPC700 running at its real 1.024 MHz.
+    if (frame_index == 180ULL) {
         ctx->title_stats = dragon::snes::analyze_framebuffer(ctx->bus->ppu().framebuffer());
         ctx->title_fallbacks = ctx->bus->fallback_count();
         ctx->checked_title = true;
@@ -138,7 +140,7 @@ int main() {
 
     std::printf(
         "smb_snes_boot_test:\n"
-        "  Title screen (frame 110): distinct_colors=%zu non_backdrop=%zu fallbacks=%zu\n"
+        "  Title screen (frame 180): distinct_colors=%zu non_backdrop=%zu fallbacks=%zu\n"
         "  Gameplay     (frame 220): distinct_colors=%zu non_backdrop=%zu fallbacks=%zu\n",
         ctx.title_stats.distinct_colors, ctx.title_stats.non_backdrop_pixels, ctx.title_fallbacks,
         ctx.gameplay_stats.distinct_colors, ctx.gameplay_stats.non_backdrop_pixels,

@@ -1,10 +1,13 @@
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <vector>
 
+#include "psp/frontend.h"
 #include "psp/interpreter.h"
 #include "psp/runtime.h"
 
@@ -21,6 +24,23 @@ int g_failures = 0;
             ++g_failures;                                                        \
         }                                                                        \
     } while (0)
+
+// Save-state fixtures live in a directory unique to this process. With fixed names in
+// the system temp directory, two concurrent runs of this suite (a second `ctest`, a CI
+// shard) removed each other's files mid-read: the corrupt-payload case then re-read a
+// zero-length file and indexed past the end of `bytes`.
+const std::filesystem::path& temp_dir() {
+    static const std::filesystem::path dir = [] {
+        std::error_code ec;
+        std::random_device rd;
+        char name[64];
+        std::snprintf(name, sizeof(name), "dragon_psp_test_%08x%08x", rd(), rd());
+        auto path = std::filesystem::temp_directory_path(ec) / name;
+        std::filesystem::create_directories(path, ec);
+        return path;
+    }();
+    return dir;
+}
 
 uint32_t enc_r(uint8_t op, uint8_t rs, uint8_t rt, uint8_t rd, uint8_t sa, uint8_t funct) {
     return (static_cast<uint32_t>(op) << 26U) | (static_cast<uint32_t>(rs) << 21U) |
@@ -128,7 +148,7 @@ void test_save_state_roundtrip() {
     PspRuntime rt;
     rt.cpu().gpr[4] = 0xCAFEBABEU;
     rt.bus().write32(0x08810000U, 0x12345678U);
-    const auto path = std::filesystem::temp_directory_path() / "dragon_psp_test.drst";
+    const auto path = temp_dir() / "roundtrip.drst";
     CHECK(rt.save_state(path));
 
     PspRuntime rt2;
@@ -143,7 +163,7 @@ void test_save_state_truncated_and_corrupt_load_is_non_destructive() {
     PspRuntime rt;
     rt.cpu().gpr[4] = 0xCAFEBABEU;
     rt.bus().write32(0x08810000U, 0x12345678U);
-    const auto path = std::filesystem::temp_directory_path() / "dragon_psp_test_trunc.drst";
+    const auto path = temp_dir() / "trunc.drst";
     CHECK(rt.save_state(path));
 
     // Truncated file: load must fail and must not touch live state.
@@ -153,7 +173,7 @@ void test_save_state_truncated_and_corrupt_load_is_non_destructive() {
             std::ifstream in(path, std::ios::binary);
             bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
         }
-        const auto trunc_path = std::filesystem::temp_directory_path() / "dragon_psp_test_trunc_half.drst";
+        const auto trunc_path = temp_dir() / "trunc_half.drst";
         {
             std::ofstream out(trunc_path, std::ios::binary);
             out.write(reinterpret_cast<const char*>(bytes.data()),
@@ -176,7 +196,7 @@ void test_save_state_truncated_and_corrupt_load_is_non_destructive() {
         }
         CHECK(bytes.size() > 20U);
         bytes[20] ^= 0xFFU;  // flip a byte inside the CPU state payload, after the header
-        const auto corrupt_path = std::filesystem::temp_directory_path() / "dragon_psp_test_corrupt.drst";
+        const auto corrupt_path = temp_dir() / "corrupt.drst";
         {
             std::ofstream out(corrupt_path, std::ios::binary);
             out.write(reinterpret_cast<const char*>(bytes.data()),
@@ -212,7 +232,7 @@ void test_save_state_v2_peripherals_roundtrip() {
     CHECK(rt.audio().reserve_channel(3, 1024, 0) == 3);
     CHECK(rt.audio().output_samples(3, 0x7000, 0x7000, pcm, 2) == 2);
 
-    const auto path = std::filesystem::temp_directory_path() / "dragon_psp_test_v2.drst";
+    const auto path = temp_dir() / "v2.drst";
     CHECK(rt.save_state(path));
 
     PspRuntime rt2;
@@ -240,13 +260,90 @@ void test_save_state_v2_peripherals_roundtrip() {
 
 }  // namespace
 
+namespace {
+
+// Fails the test binary; unlike assert() it also fires in release builds.
+void verify_require(bool ok, const char* what) {
+    if (!ok) {
+        std::fprintf(stderr, "verify test failed: %s\n", what);
+        std::abort();
+    }
+}
+
+std::filesystem::path write_verify_rom(const char* name, const std::vector<uint8_t>& rom) {
+    const auto path = std::filesystem::temp_directory_path() / name;
+    std::ofstream out(path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(rom.data()), static_cast<std::streamsize>(rom.size()));
+    verify_require(out.good(), "write ROM");
+    return path;
+}
+
+uint8_t g_verify_corruption = 0;
+
+// Plays the part of the recompiled code; a non-zero corruption makes it diverge.
+void verify_stand_in(PspCpuState* cpu) {
+    auto* rt = static_cast<PspRuntime*>(cpu->runtime);
+    PspInterpreter::step(*rt, *cpu);
+    if (cpu->pc != 0x08804000U) {
+        PspInterpreter::step(*rt, *cpu);  // back to the entry
+    }
+    if (g_verify_corruption != 0U) {
+        rt->bus().write8(0x08900000U, g_verify_corruption);
+    }
+}
+
+void test_verify_mode() {
+    std::vector<uint8_t> rom(0x108, 0x00);
+    const auto word = [&rom](size_t at, uint32_t value) {
+        for (int i = 0; i < 4; ++i)
+            rom[at + i] = static_cast<uint8_t>(value >> (i * 8));
+    };
+    // ELF32 MIPS executable with one loadable segment: "j entry; nop".
+    word(0, 0x464C457F);
+    rom[4] = 1;  // 32-bit
+    rom[5] = 1;  // little-endian
+    rom[6] = 1;
+    word(16, 0x00080002);  // ET_EXEC, EM_MIPS
+    word(20, 1);
+    word(24, 0x08804000);  // entry
+    word(28, 52);          // program headers
+    word(40, 0x00200034);  // header sizes
+    word(44, 1);           // one program header
+    word(52, 1);           // PT_LOAD
+    word(56, 0x100);
+    word(60, 0x08804000);
+    word(64, 0x08804000);
+    word(68, 8);
+    word(72, 8);
+    word(76, 7);
+    word(0x100, 0x0A201000);
+    RunnerOptions opts;
+    opts.rom_path = write_verify_rom("dragon_psp_verify.elf", rom);
+    opts.headless_frames = 3;
+    opts.verify = true;
+    verify_require(run_psp_app(opts) == 1, "no recompiled code");
+
+    static const PspRecompFuncEntry table[] = {{0x08804000U, verify_stand_in}};
+    verify_require(run_psp_app(opts, table, 1) == 0, "identical runs");
+    g_verify_corruption = 1;
+    verify_require(run_psp_app(opts, table, 1) == 1, "diverging RAM");
+    std::filesystem::remove(opts.rom_path);
+}
+
+}  // namespace
+
 int main() {
+    test_verify_mode();
     test_allegrex_alu_and_ext();
     test_delay_slot_and_branch_likely();
     test_unaligned_and_fpu();
     test_save_state_roundtrip();
     test_save_state_truncated_and_corrupt_load_is_non_destructive();
     test_save_state_v2_peripherals_roundtrip();
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(temp_dir(), ec);
+    }
     if (g_failures == 0) {
         std::printf("psp_cpu_unit_tests: ALL PASSED\n");
         return 0;

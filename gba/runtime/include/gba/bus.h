@@ -8,6 +8,8 @@
 #include <utility>
 #include <vector>
 
+#include "dragon/fallback.h"
+#include "dragon/verify.h"
 #include "gba/apu.h"
 #include "gba/cartridge.h"
 #include "gba/cpu_state.h"
@@ -101,6 +103,34 @@ public:
     }
     RecompFunc lookup_function(uint32_t addr, uint8_t thumb) const noexcept;
     void log_fallback(uint32_t addr, uint8_t thumb, uint32_t from_pc);
+    uint32_t fallback_count() const noexcept { return fallback_log_.count(); }
+    // Lowest stack pointer seen inside IWRAM, where the BIOS and nearly every
+    // game put the stack. --verify uses it to tell dead stack scratch (bytes
+    // the stack wrote and then left behind, below the current SP) from game
+    // data the stack never covered. A stack pointer outside IWRAM -- the reset
+    // value, or a game that moved its stack to EWRAM -- is ignored, and the
+    // window then stays empty rather than skipping the wrong bytes.
+    void note_stack(uint32_t sp) noexcept {
+        if (sp >= kIwramBase && sp < kIwramBase + iwram_.size() && sp < stack_floor_) {
+            stack_floor_ = sp;
+        }
+    }
+    uint32_t stack_floor() const noexcept { return stack_floor_; }
+
+    // Guest memory compared by --verify. EWRAM and IWRAM carry their guest base
+    // so the dead-stack window can apply to them; the rest has no guest address
+    // of its own and is always compared byte for byte.
+    std::vector<dragon::MemoryRegion> memory_regions() const {
+        using dragon::memory_region;
+        using dragon::memory_region_at;
+        return {memory_region_at(kEwramBase, "EWRAM", ewram_),
+                memory_region_at(kIwramBase, "IWRAM", iwram_), memory_region("VRAM", ppu_.vram()),
+                memory_region("palette", ppu_.palette_ram()),
+                memory_region("framebuffer", ppu_.framebuffer())};
+    }
+
+    // Nesting level of recompiled IRQ handlers (gba_runtime_dispatch_irq).
+    int& irq_depth() noexcept { return irq_depth_; }
 
     bool has_battery() const noexcept { return save_type_ != SaveType::None; }
     bool load_battery_ram(const std::filesystem::path& path);
@@ -206,8 +236,11 @@ private:
     void init_bios() noexcept;
 
     std::array<uint8_t, 0x4000> bios_{};
+    static constexpr uint32_t kEwramBase = 0x02000000U;
+    static constexpr uint32_t kIwramBase = 0x03000000U;
     std::array<uint8_t, 0x40000> ewram_{};
     std::array<uint8_t, 0x8000> iwram_{};
+    uint32_t stack_floor_ = 0xFFFFFFFFU;
     std::vector<uint8_t> rom_;
     std::array<uint8_t, 0x20000> save_ram_{};  // Up to 128 KiB Flash / 64 KiB SRAM
     std::array<uint8_t, 0x2000> eeprom_{};     // Up to 8 KiB EEPROM
@@ -264,7 +297,8 @@ private:
 
     const RecompFuncEntry* dispatch_table_ = nullptr;
     size_t dispatch_count_ = 0;
-    std::set<std::pair<uint32_t, uint8_t>> logged_fallbacks_;
+    dragon::FallbackLog fallback_log_;
+    int irq_depth_ = 0;
 };
 
 }  // namespace dragon::gba

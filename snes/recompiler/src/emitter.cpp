@@ -87,6 +87,35 @@ bool has_x16_extra_cycle(snes::Mnemonic m) noexcept {
     }
 }
 
+// The pointer fetch only differs from a plain bank-0 read in emulation mode.
+std::string dp_pointer_expr(const Instruction& instr, bool indexed) {
+    char buf[96];
+    if (instr.state.e != 0U) {
+        std::snprintf(buf, sizeof(buf), "cpu_read_dp_ptr16(cpu, 0x%02Xu, %s)", instr.op1,
+                      indexed ? "cpu->x" : "0u");
+    } else {
+        std::snprintf(buf, sizeof(buf), "bus_read16_bank0(cpu, (uint16_t)(cpu->d + 0x%02Xu%s))",
+                      instr.op1, indexed ? " + cpu->x" : "");
+    }
+    return buf;
+}
+
+// Code after an instruction that may change M/X/E in a way static analysis cannot prove was
+// decoded for `instr.next_state`. When the CPU disagrees, carry on through the dispatcher,
+// which picks the matching variant or interprets.
+void emit_mode_guard(std::ostream& out, const Instruction& instr) {
+    char buf[256];
+    const uint16_t next_pc = static_cast<uint16_t>(instr.addr + instr.length);
+    const uint32_t from_addr24 = (static_cast<uint32_t>(instr.bank) << 16U) | instr.addr;
+    std::snprintf(buf, sizeof(buf),
+                  "    if (cpu_mode_flags(cpu) != 0x%02Xu) {\n"
+                  "        runtime_dispatch(cpu, 0x%02Xu, 0x%04Xu, 0x%06Xu);\n"
+                  "        return;\n"
+                  "    }\n",
+                  instr.next_state.mode_flags(), instr.bank, next_pc, from_addr24);
+    out << buf;
+}
+
 void emit_addr_calculation(std::ostream& out, const Instruction& instr) {
     char buf[256];
     const bool eff_x = instr.state.eff_x();
@@ -148,11 +177,8 @@ void emit_addr_calculation(std::ostream& out, const Instruction& instr) {
 
         case snes::AddrMode::DPInd:
             if (instr.mnemonic != snes::Mnemonic::PEI) {
-                std::snprintf(buf, sizeof(buf),
-                              "    base16 = bus_read16_bank0(cpu, (uint16_t)(cpu->d + 0x%02Xu));\n"
-                              "    addr = snes_addr24(cpu->db, base16);\n",
-                              instr.op1);
-                out << buf;
+                out << "    base16 = " << dp_pointer_expr(instr, false) << ";\n"
+                    << "    addr = snes_addr24(cpu->db, base16);\n";
             }
             break;
 
@@ -164,20 +190,13 @@ void emit_addr_calculation(std::ostream& out, const Instruction& instr) {
             break;
 
         case snes::AddrMode::DPXInd:
-            std::snprintf(
-                buf, sizeof(buf),
-                "    base16 = bus_read16_bank0(cpu, (uint16_t)(cpu->d + 0x%02Xu + cpu->x));\n"
-                "    addr = snes_addr24(cpu->db, base16);\n",
-                instr.op1);
-            out << buf;
+            out << "    base16 = " << dp_pointer_expr(instr, true) << ";\n"
+                << "    addr = snes_addr24(cpu->db, base16);\n";
             break;
 
         case snes::AddrMode::DPIndY:
-            std::snprintf(buf, sizeof(buf),
-                          "    base16 = bus_read16_bank0(cpu, (uint16_t)(cpu->d + 0x%02Xu));\n"
-                          "    addr = (snes_addr24(cpu->db, base16) + cpu->y) & 0xFFFFFFu;\n",
-                          instr.op1);
-            out << buf;
+            out << "    base16 = " << dp_pointer_expr(instr, false) << ";\n"
+                << "    addr = (snes_addr24(cpu->db, base16) + cpu->y) & 0xFFFFFFu;\n";
             if (instr.page_cross_penalty) {
                 if (!eff_x) {
                     out << "    cpu->master_cycles += 6u;\n";
@@ -859,7 +878,10 @@ void emit_instruction(std::ostream& out, const Instruction& instr, const Program
             break;
 
         case snes::Mnemonic::XCE:
+            // The carry that drives XCE is not always known statically.
+            // http://www.6502.org/tutorials/65c816opcodes.html#6.10.4
             out << "    cpu_xce(cpu);\n";
+            emit_mode_guard(out, instr);
             break;
 
         case snes::Mnemonic::SEP:
@@ -954,7 +976,12 @@ void emit_instruction(std::ostream& out, const Instruction& instr, const Program
             break;
 
         case snes::Mnemonic::PLP:
+            // PLP restores whatever the guest pushed; in emulation mode M/X stay forced.
+            // http://www.6502.org/tutorials/65c816opcodes.html#6.8.3
             out << "    cpu_unpack_flags(cpu, cpu_pop8(cpu));\n";
+            if (instr.state.e == 0U) {
+                emit_mode_guard(out, instr);
+            }
             break;
 
         case snes::Mnemonic::PHB:
@@ -1187,6 +1214,7 @@ void emit_instruction(std::ostream& out, const Instruction& instr, const Program
                               push_addr, bank, instr.operand_u16(), bank, instr_addr24, bank,
                               next_pc, bank, instr_addr24);
                 out << buf;
+                emit_mode_guard(out, instr);
             }
             break;
 
@@ -1401,7 +1429,6 @@ bool ends_with_control_flow(const Instruction& instr, const ProgramCFG& cfg,
         case snes::Mnemonic::RTI:
         case snes::Mnemonic::BRK:
         case snes::Mnemonic::COP:
-        case snes::Mnemonic::WAI:
         case snes::Mnemonic::STP:
             return true;
         default:

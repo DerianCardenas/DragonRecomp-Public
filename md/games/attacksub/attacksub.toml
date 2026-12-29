@@ -1,0 +1,23 @@
+# 688 Attack Sub (Sega Genesis, USA/Europe)
+# Schema: docs/SPEC.md §5.
+#
+# Verified 2026-12-26: `--verify` matches the interpreter at every frame count
+# tested -- 60, 120, 180, 236, 249, 250, 251, 270, 296-302 and 900 -- with Start
+# pressed at frame 200 and no interpreter fallbacks.
+#
+# This ROM is what turned up four separate Genesis bugs, all fixed: the emitter's
+# flat JMP/JSR cycle costs, a poll that stacked a stale return address, a poll
+# deadline that slid instead of keeping its grid, and fallback instructions that
+# did not poll (the game re-enables the V-int from
+# `MOVE.W #$8174,($00C00004).L` at $00B41A and the handler must run at the very
+# next instruction).
+
+[game]
+name     = "688 Attack Sub"
+platform = "genesis"
+rom      = "../../../roms/md/attacksub.md"
+sha1     = "6795b9fc9a21167d94a0b4c9c38d4e11214e1ea7"
+
+[output]
+dir         = "generated"
+split_every = 200

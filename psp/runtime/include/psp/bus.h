@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+#include "dragon/fallback.h"
+
 namespace dragon::psp {
 
 struct LoadedPspImage;
@@ -21,6 +23,11 @@ public:
     PspBus();
     void reset();
     void load_image(const LoadedPspImage& img);
+
+    // Records an indirect target with no compiled function: prints the canonical
+    // FALLBACK line the first time and counts distinct targets (dragon/fallback.h).
+    void record_fallback(uint32_t addr, uint32_t from_pc) noexcept;
+    uint32_t fallback_count() const noexcept { return fallback_log_.count(); }
 
     // Normalize PSP KUSEG/KSEG0/KSEG1/uncached mirror addresses into physical space.
     static inline uint32_t normalize_addr(uint32_t addr) noexcept { return addr & 0x3FFFFFFFU; }
@@ -60,6 +67,7 @@ private:
     std::vector<uint8_t> main_ram_;
     uint32_t heap_cursor_ = 0x09000000U;
     uint32_t heap_limit_ = 0x0BF00000U;
+    dragon::FallbackLog fallback_log_;
 };
 
 }  // namespace dragon::psp

@@ -1,0 +1,20 @@
+# Catrap (Game Boy, USA)
+# Schema: docs/SPEC.md §5.
+#
+# Verified 2026-12-26: `--verify` matches the interpreter for 900 frames with
+# Start pressed at frame 200 (31 interpreter fallbacks, so pass
+# `--max-fallbacks 40`).
+#
+# It used to diverge at $DE71 from frame 6 on. The wait loop at $40A9 in bank 2
+# polls $FF04 every 20 cycles, and recompiled code never advanced DIV/TIMA, so
+# the two machines left the loop on different iterations.
+
+[game]
+name     = "Catrap"
+platform = "gb"
+rom      = "../../../roms/gb/catrap.gb"
+sha1     = "96d86bfeae8701de38c99e7aaf4da14a91ae84b4"
+
+[output]
+dir         = "generated"
+split_every = 200

@@ -6,11 +6,14 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
 #include "studio/rom_detector.h"
+#include "studio/signal_diagnosis.h"
 
 namespace dragon::studio {
 
@@ -130,6 +133,40 @@ public:
     bool optimize_and_recompile();
     DiagnosticResult diagnose_and_repair(DiagnosticSymptom symptom);
 
+    // Feature flag (default: DRAGON_SIGNAL_DIAGNOSIS=1). When on, boot symptoms are
+    // diagnosed by probing the compiled game; see studio/signal_diagnosis.h.
+    void set_signal_diagnosis(bool enabled) { signal_diagnosis_ = enabled; }
+    bool signal_diagnosis() const { return signal_diagnosis_.load(); }
+    void set_game_probe_for_testing(GameProbe probe) { game_probe_ = std::move(probe); }
+    void set_output_binary_for_testing(const std::filesystem::path& binary) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        output_binary_ = binary;
+    }
+
+    // Auto-learner building blocks, static so tests can drive them directly.
+    // Parses one stderr line of a running game (the `FALLBACK` record of
+    // dragon/fallback.h, identical for all ten consoles).
+    static std::optional<FallbackEvent> parse_fallback_line(std::string_view line);
+    // True when the address can seed a recompiled function for this ROM.
+    // `rom_bytes` is only consulted for GBA and may be empty.
+    static bool is_learnable_fallback(const RomInfo& rom, const FallbackEvent& ev,
+                                      const std::vector<uint8_t>& rom_bytes = {});
+    // The `[[entry_points]]` block appended to game.toml for a learned address.
+    static std::string format_learned_entry(RomPlatform platform, const FallbackEvent& ev);
+
+    // Incremental builds (Spec 008, task 5.2). The recompiler emits into
+    // `staging`; only files whose bytes differ replace those in `gen_dir`, so
+    // the object files of unchanged sources stay newer than them. Sources that
+    // are no longer emitted are removed with their objects, and so is
+    // `staging`. Returns the number of files written.
+    static size_t sync_generated_sources(const std::filesystem::path& staging,
+                                         const std::filesystem::path& gen_dir);
+    // Removes the objects in `gen_dir` when they were built by another compiler
+    // command or against other runtime headers than `flags` + `include_dirs`.
+    static void discard_objects_if_build_changed(
+        const std::filesystem::path& gen_dir, const std::string& flags,
+        const std::vector<std::filesystem::path>& include_dirs);
+
     // Pipeline steps (public for testing and direct invocation)
     bool generate_initial_toml(const RomInfo& rom, const std::filesystem::path& toml_path);
     bool compile_c_to_binary(const RomInfo& rom, const std::filesystem::path& gen_dir,
@@ -139,8 +176,19 @@ public:
 
 private:
     void run_worker(RomInfo rom);
-    void monitor_game_process(int pid, int stderr_fd, RomPlatform platform);
+    void monitor_game_process(int pid, int stderr_fd);
     void append_log(LogLevel level, const std::string& msg);
+
+    enum class InterpreterSwitch { Changed, AlreadyOn, Failed };
+    InterpreterSwitch switch_to_interpreter(const RomInfo& rom,
+                                            const std::filesystem::path& toml_path);
+    // Returns false when signals cannot judge this symptom, leaving `res` untouched.
+    bool diagnose_from_signals(DiagnosticSymptom symptom, const RomInfo& rom,
+                               const std::filesystem::path& cache_base, DiagnosticResult& res);
+    // Relaunches the stopped game if nothing is recompiling and records the attempt.
+    void finish_diagnosis(const DiagnosticResult& res, const RomInfo& rom,
+                          const std::filesystem::path& toml_path, bool was_running);
+    bool is_busy() const;
 
     mutable std::mutex mutex_;
     std::atomic<PipelineStage> stage_{PipelineStage::Idle};
@@ -171,6 +219,8 @@ private:
 
     std::vector<FallbackEvent> captured_fallbacks_;
     std::vector<FallbackEvent> unapplied_fallbacks_;
+    std::atomic<bool> signal_diagnosis_{false};
+    GameProbe game_probe_;
 };
 
 }  // namespace dragon::studio

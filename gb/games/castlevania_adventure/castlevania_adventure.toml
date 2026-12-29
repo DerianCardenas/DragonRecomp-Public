@@ -1,0 +1,19 @@
+# Castlevania: The Adventure (Game Boy, USA)
+# Schema: docs/SPEC.md §5.
+#
+# Verified 2026-12-26: `--verify` matches the interpreter for 900 frames with
+# Start pressed at frame 200 (6 interpreter fallbacks, 15 dead stack bytes
+# skipped at $DFD3-$DFFE).
+#
+# It used to diverge at $C244 from frame 6 on: recompiled code never advanced
+# DIV/TIMA, and `--verify` compared stack scratch below both stack pointers.
+
+[game]
+name     = "Castlevania: The Adventure"
+platform = "gb"
+rom      = "../../../roms/gb/castlevania_adventure.gb"
+sha1     = "f646035b495efc2970055ea9d18c040e9afec79c"
+
+[output]
+dir         = "generated"
+split_every = 200

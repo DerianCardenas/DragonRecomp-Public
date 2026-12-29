@@ -21,10 +21,18 @@ inline uint32_t mask_region(uint32_t addr) noexcept {
 }  // namespace
 
 Ps1Bus::Ps1Bus() : main_ram_(kMainRamSize, 0U), bios_(kBiosSize, 0U) {
+    cdrom_.attach_spu(&spu_);
     reset();
 }
 
+void Ps1Bus::record_fallback(uint32_t addr, uint32_t from_pc) noexcept {
+    if (fallback_log_.insert(addr)) {
+        dragon::print_fallback({addr, from_pc, -1, -1});
+    }
+}
+
 void Ps1Bus::reset() {
+    fallback_log_.reset();
     std::fill(main_ram_.begin(), main_ram_.end(), uint8_t{0});
     scratchpad_.fill(0U);
     std::fill(bios_.begin(), bios_.end(), uint8_t{0});

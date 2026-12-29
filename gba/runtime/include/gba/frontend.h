@@ -18,6 +18,7 @@ namespace dragon::gba {
 enum class RunMode : uint8_t {
     Recompiled,
     Interpreter,
+    Verify,
 };
 
 struct FrameStats {
@@ -35,6 +36,7 @@ struct RunnerOptions {
     int state_slot = 1;
     std::string expected_sha1;
     RunMode mode = RunMode::Interpreter;
+    uint64_t max_fallbacks = 0;  // tolerated by RunMode::Verify
     bool headless = false;
     uint64_t headless_frames = 0;
     uint64_t press_start_frame = 0;

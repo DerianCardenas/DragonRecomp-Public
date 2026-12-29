@@ -137,10 +137,8 @@ void Apu::TriangleChannel::clock_length() noexcept {
 }
 
 uint8_t Apu::TriangleChannel::output() const noexcept {
-    // Ultrasonic silencing when period < 2 to avoid pops/aliasing; also 0 when counters are 0.
-    if (!enabled || timer_period < 2U || length_counter == 0U || linear_counter == 0U) {
-        return 0U;
-    }
+    // A halted or silenced triangle keeps outputting its last value rather than 0:
+    // https://www.nesdev.org/wiki/APU
     return kTriangleSequence[seq_pos & 0x1FU];
 }
 
@@ -198,7 +196,9 @@ void Apu::reset() noexcept {
     total_cpu_cycles_ = 0ULL;
     frame_counter_cycles_ = 0U;
     five_step_mode_ = false;
-    irq_inhibit_ = true;
+    // Power-on $4017 = 0: the frame IRQ is enabled (the CPU boots with I set).
+    // https://www.nesdev.org/wiki/CPU_power_up_state
+    irq_inhibit_ = false;
     frame_irq_ = false;
     dmc_irq_ = false;
 
@@ -647,8 +647,11 @@ uint32_t Apu::cycles_until_next_irq() const noexcept {
         }
     }
     if (dmc_.irq_enabled && !dmc_.loop && dmc_.bytes_remaining > 0U) {
-        const uint32_t dmc_cyc = static_cast<uint32_t>(dmc_.timer_value) +
-                                 static_cast<uint32_t>(dmc_.bits_remaining) * dmc_.timer_period;
+        // The IRQ is raised when the last byte is fetched, as soon as the current output
+        // cycle empties the buffer. Never overshoot: the scheduler sleeps this long.
+        const uint32_t bits_left = (dmc_.bits_remaining > 0U) ? dmc_.bits_remaining - 1U : 0U;
+        const uint32_t dmc_cyc =
+            static_cast<uint32_t>(dmc_.timer_value) + bits_left * dmc_.timer_period;
         if (dmc_cyc < min_cyc) {
             min_cyc = dmc_cyc;
         }

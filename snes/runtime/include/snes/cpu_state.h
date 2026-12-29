@@ -86,6 +86,22 @@ static inline uint16_t bus_read16_bank_wrap(CpuState* cpu, uint8_t bank, uint16_
     return (uint16_t)(((uint16_t)hi << 8) | lo);
 }
 
+/*
+ * 16-bit pointer of the (dp), (dp,X) and (dp),Y modes. With e=1 and DL=$00 both pointer
+ * bytes stay inside the direct page; [dp] does not wrap and does not use this.
+ * http://www.6502.org/tutorials/65c816opcodes.html#5.9
+ */
+static inline uint16_t cpu_read_dp_ptr16(CpuState* cpu, uint8_t dp, uint16_t index) {
+    if (cpu->e && (cpu->d & 0x00FFu) == 0u) {
+        uint16_t page = (uint16_t)(cpu->d & 0xFF00u);
+        uint8_t off = (uint8_t)(dp + (index & 0x00FFu));
+        uint8_t lo = bus_read(cpu, (uint32_t)(page | off));
+        uint8_t hi = bus_read(cpu, (uint32_t)(page | (uint8_t)(off + 1u)));
+        return (uint16_t)(((uint16_t)hi << 8) | lo);
+    }
+    return bus_read16_bank0(cpu, (uint16_t)(cpu->d + dp + index));
+}
+
 static inline uint32_t bus_read24_bank0(CpuState* cpu, uint16_t addr) {
     uint8_t b0 = bus_read(cpu, (uint32_t)addr);
     uint8_t b1 = bus_read(cpu, (uint32_t)(uint16_t)(addr + 1u));

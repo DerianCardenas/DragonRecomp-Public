@@ -194,12 +194,9 @@ CardAction draw_game_card(SDL_Renderer* renderer, CoverManager& covers, const St
     }
 
     // Green ready-dot in top-right corner when host executable exists
-    const auto host_bin = GameLibrary::resolve_host_executable(g);
-    std::error_code ec;
-    const bool ready = !host_bin.empty() && std::filesystem::exists(host_bin, ec);
     dl->AddCircleFilled(ImVec2(img_q1.x - 14.f, img_q0.y + 14.f), 4.5f,
-                        ready ? ImGui::GetColorU32(ThemeColors::SuccessGreen)
-                              : ImGui::GetColorU32(ThemeColors::WarningAmber));
+                        g.is_ready() ? ImGui::GetColorU32(ThemeColors::SuccessGreen)
+                                     : ImGui::GetColorU32(ThemeColors::WarningAmber));
 
     if (covers.is_downloading(g.sha1)) {
         draw_pill(dl, ImVec2(img_q0.x + 8.f, img_q1.y - 26.f), "Descargando...",
@@ -505,6 +502,15 @@ void StudioApp::render_library() {
         ImGui::PopStyleColor(4);
     }
 
+    // The ready dots are cached; this re-reads them after changes made outside Studio.
+    ImGui::SameLine(0, 8.0f);
+    if (ImGui::GetCursorScreenPos().x + ImGui::CalcTextSize("Refrescar").x + 24.0f > tabs_max_x) {
+        ImGui::NewLine();
+    }
+    if (ImGui::Button("Refrescar")) {
+        library_.refresh_status();
+    }
+
     if (fonts_.body_bold)
         ImGui::PopFont();
     ImGui::PopStyleVar(2);
@@ -638,9 +644,7 @@ void StudioApp::render_library() {
                                                        : "Sin binario";
         draw_inspector_row("Paquete", targets_str, ThemeColors::TextPrimary, fonts_);
 
-        const auto host_bin = GameLibrary::resolve_host_executable(*selected_entry);
-        std::error_code ec;
-        const bool ready = !host_bin.empty() && std::filesystem::exists(host_bin, ec);
+        const bool ready = selected_entry->is_ready();
         draw_inspector_row("Estado", ready ? "Listo" : "Sin binario host",
                            ready ? ThemeColors::SuccessGreen : ThemeColors::WarningAmber, fonts_);
 

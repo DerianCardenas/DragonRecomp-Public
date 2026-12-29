@@ -1,8 +1,10 @@
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <vector>
 
+#include "ps1/frontend.h"
 #include "ps1/gte.h"
 #include "ps1/interpreter.h"
 #include "ps1/runtime.h"
@@ -240,14 +242,11 @@ void test_cdrom_streaming_cadence_paced_per_chunk() {
     bus.write8(0x1F801802U, 0x1FU);
     bus.write8(0x1F801800U, 0U);
 
-    // Issue ReadN (0x06). The very first sector is still delivered
-    // synchronously, matching the pre-existing, already-tested behavior.
+    // Issue ReadN (0x06): INT3 acknowledges the command at once, sectors follow.
     bus.write8(0x1F801801U, 0x06U);
     CHECK(bus.cdrom().has_pending_irq());
 
-    // Drain the sector and acknowledge INT1 (index 1, port 3, clear bits 0-2).
-    for (int i = 0; i < 2048; ++i)
-        (void)bus.read8(0x1F801802U);
+    // Acknowledge it (index 1, port 3, clear bits 0-2).
     bus.write8(0x1F801800U, 1U);
     bus.write8(0x1F801803U, 0x07U);
     CHECK(!bus.cdrom().has_pending_irq());
@@ -267,7 +266,68 @@ void test_cdrom_streaming_cadence_paced_per_chunk() {
 
 }  // namespace
 
+namespace {
+
+// Fails the test binary; unlike assert() it also fires in release builds.
+void verify_require(bool ok, const char* what) {
+    if (!ok) {
+        std::fprintf(stderr, "verify test failed: %s\n", what);
+        std::abort();
+    }
+}
+
+std::filesystem::path write_verify_rom(const char* name, const std::vector<uint8_t>& rom) {
+    const auto path = std::filesystem::temp_directory_path() / name;
+    std::ofstream out(path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(rom.data()), static_cast<std::streamsize>(rom.size()));
+    verify_require(out.good(), "write ROM");
+    return path;
+}
+
+uint8_t g_verify_corruption = 0;
+
+// Plays the part of the recompiled code; a non-zero corruption makes it diverge.
+void verify_stand_in(Ps1CpuState* cpu) {
+    auto* rt = static_cast<Ps1Runtime*>(cpu->runtime);
+    Ps1Interpreter::step(*rt, *cpu);
+    if (cpu->pc != 0x80010000U) {
+        Ps1Interpreter::step(*rt, *cpu);  // back to the entry
+    }
+    if (g_verify_corruption != 0U) {
+        rt->bus().write8(0x80100000U, g_verify_corruption);
+    }
+}
+
+void test_verify_mode() {
+    std::vector<uint8_t> rom(4096, 0x00);
+    const auto word = [&rom](size_t at, uint32_t value) {
+        for (int i = 0; i < 4; ++i)
+            rom[at + i] = static_cast<uint8_t>(value >> (i * 8));
+    };
+    const char magic[] = "PS-X EXE";
+    for (int i = 0; i < 8; ++i)
+        rom[i] = static_cast<uint8_t>(magic[i]);
+    word(0x10, 0x80010000);  // entry
+    word(0x18, 0x80010000);  // load address
+    word(0x1C, 2048);
+    word(2048, 0x08004000);  // j entry; nop
+    RunnerOptions opts;
+    opts.rom_path = write_verify_rom("dragon_ps1_verify.psexe", rom);
+    opts.headless_frames = 3;
+    opts.verify = true;
+    verify_require(run_ps1_app(opts) == 1, "no recompiled code");
+
+    static const Ps1RecompFuncEntry table[] = {{0x80010000U, verify_stand_in}};
+    verify_require(run_ps1_app(opts, table, 1) == 0, "identical runs");
+    g_verify_corruption = 1;
+    verify_require(run_ps1_app(opts, table, 1) == 1, "diverging RAM");
+    std::filesystem::remove(opts.rom_path);
+}
+
+}  // namespace
+
 int main() {
+    test_verify_mode();
     test_r3000a_and_dma_otc();
     test_gte_rtps_nclip_avsz3();
     test_save_state_roundtrip();

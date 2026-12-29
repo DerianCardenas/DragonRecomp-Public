@@ -9,7 +9,14 @@ namespace dragon::psp {
 
 PspBus::PspBus() : vram_(kVramSize, 0), main_ram_(kMainRamSize, 0) {}
 
+void PspBus::record_fallback(uint32_t addr, uint32_t from_pc) noexcept {
+    if (fallback_log_.insert(addr)) {
+        dragon::print_fallback({addr, from_pc, -1, -1});
+    }
+}
+
 void PspBus::reset() {
+    fallback_log_.reset();
     scratchpad_.fill(0);
     std::fill(vram_.begin(), vram_.end(), uint8_t{0});
     std::fill(main_ram_.begin(), main_ram_.end(), uint8_t{0});

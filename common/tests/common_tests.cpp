@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -13,19 +14,28 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
-#include <shellapi.h>
+// windows.h debe ir primero: shellapi.h usa EXTERN_C, que define winnt.h.
 #include <windows.h>
+
+#include <shellapi.h>
 #endif
 
+#include <toml.hpp>
 #include "dragon/config.h"
+#include "dragon/disc_file.h"
+#include "dragon/dispatch_table.h"
+#include "dragon/fallback.h"
 #include "dragon/file_io.h"
+#include "dragon/host_options.h"
 #include "dragon/input.h"
 #include "dragon/input_overlay.h"
 #include "dragon/log.h"
 #include "dragon/process.h"
+#include "dragon/report_writer.h"
 #include "dragon/rom_locator.h"
 #include "dragon/save_state.h"
 #include "dragon/sha1.h"
+#include "dragon/verify.h"
 
 namespace {
 
@@ -698,9 +708,252 @@ void test_overlay_model() {
     std::filesystem::remove_all(dir);
 }
 
+void test_fallback_line() {
+    using dragon::FallbackRecord;
+    char line[dragon::kFallbackLineMax];
+
+    // Banked address space (NES, SNES, GB, SMS, PCE).
+    dragon::format_fallback(line, sizeof(line), {0x8123U, 0xC456U, 0x03, -1});
+    assert(std::string(line) == "FALLBACK bank=03 addr=$8123 from=$C456");
+    // SNES: 24-bit caller and M/X mode.
+    dragon::format_fallback(line, sizeof(line), {0x9000U, 0x80A1B2U, 0x80, 0x30});
+    assert(std::string(line) == "FALLBACK bank=80 addr=$9000 from=$80A1B2 mode=30");
+    // Linear address space (GBA, MD, NDS, PSP, PS1).
+    dragon::format_fallback(line, sizeof(line), {0x08804000U, 0x08804100U, -1, -1});
+    assert(std::string(line) == "FALLBACK addr=$08804000 from=$08804100");
+    dragon::format_fallback(line, sizeof(line), {0x02001000U, 0x02000800U, -1, 1});
+    assert(std::string(line) == "FALLBACK addr=$02001000 from=$02000800 mode=01");
+
+    // Round trip, with the trailing CR a Windows pipe leaves behind.
+    const FallbackRecord in{0x80010000U, 0x80010F00U, -1, -1};
+    dragon::format_fallback(line, sizeof(line), in);
+    FallbackRecord out;
+    assert(dragon::parse_fallback(std::string(line) + "\r", out));
+    assert(out.addr == in.addr && out.from == in.from && out.bank == -1 && out.mode == -1);
+
+    // Spellings printed by game binaries built before the format was unified.
+    assert(dragon::parse_fallback("FALLBACK addr=$8123 bank=$02 from=$C000", out));
+    assert(out.addr == 0x8123U && out.bank == 2 && out.from == 0xC000U);
+    assert(dragon::parse_fallback("FALLBACK addr=$80:9000 mode=30 from=$80A1B2", out));
+    assert(out.addr == 0x9000U && out.bank == 0x80 && out.mode == 0x30);
+    assert(dragon::parse_fallback("FALLBACK bank=01 addr=4120 from=0000", out));
+    assert(out.addr == 0x4120U && out.bank == 1);
+
+    assert(!dragon::parse_fallback("info: no record here", out));
+    assert(!dragon::parse_fallback("FALLBACK bank=01", out));
+    assert(!dragon::parse_fallback("FALLBACK addr=$XYZ", out));
+    assert(!dragon::parse_fallback("FALLBACK addr=$123456789", out));
+    assert(!dragon::parse_fallback("FALLBACK addr=$8000 bank=100", out));
+
+    // Truncation never overruns the caller's buffer.
+    char tiny[12];
+    const size_t n = dragon::format_fallback(tiny, sizeof(tiny), {1U, 2U, 3, 4});
+    assert(n == sizeof(tiny) - 1U && tiny[n] == '\0');
+}
+
+void test_fallback_log() {
+    dragon::FallbackLog log;
+    assert(log.count() == 0U);
+    assert(log.insert(0x8000U, 1));
+    assert(!log.insert(0x8000U, 1));
+    assert(log.insert(0x8000U, 2));     // same address, other bank
+    assert(log.insert(0x8000U, 2, 1));  // same target, other decode mode
+    assert(log.insert(0U));             // the all-zero target is representable
+    assert(!log.insert(0U));
+    assert(log.count() == 4U);
+    log.reset();
+    assert(log.count() == 0U && log.insert(0x8000U, 1));
+
+    // A full table stops reporting instead of looping or allocating.
+    log.reset();
+    uint32_t accepted = 0;
+    for (uint32_t a = 0; a < 20000U; ++a) {
+        accepted += log.insert(a * 4U) ? 1U : 0U;
+    }
+    assert(accepted == log.count() && accepted < 20000U);
+}
+
+void test_report_writer() {
+    dragon::RecompReport report;
+    report.generator = "psxrecomp";
+    report.platform = "ps1";
+    report.name = "Quote \" and back\\slash\tTab";
+    report.sha1 = "abc123";
+    report.functions = 12U;
+    report.instructions = 345U;
+    report.counters = {{"basic_blocks", 40U}};
+
+    const auto dir = std::filesystem::temp_directory_path() / "dragon_report_writer_test" / "gen";
+    std::filesystem::remove_all(dir.parent_path());
+    dragon::write_report(dir, report);  // creates the directory
+
+    const toml::table parsed = toml::parse(dragon::read_text_file(dir / "report.toml"));
+    assert(parsed["game"]["name"].value<std::string>() == report.name);
+    assert(parsed["game"]["platform"].value<std::string>() == std::string("ps1"));
+    assert(parsed["game"]["sha1"].value<std::string>() == std::string("abc123"));
+    assert(parsed["recompiler"]["interpreter_only"].value<bool>() == false);
+    assert(parsed["recompiler"]["functions"].value<int64_t>() == 12);
+    assert(parsed["recompiler"]["instructions"].value<int64_t>() == 345);
+    assert(parsed["recompiler"]["basic_blocks"].value<int64_t>() == 40);
+    std::filesystem::remove_all(dir.parent_path());
+}
+
+}  // namespace
+
+namespace {
+
+void verify_require(bool ok, const char* what) {
+    if (!ok) {
+        std::fprintf(stderr, "verify test failed: %s\n", what);
+        std::abort();
+    }
+}
+
+void test_disc_files_and_block_cache() {
+    const auto path = std::filesystem::temp_directory_path() / "dragon_common_disc_test.bin";
+    std::ofstream(path, std::ios::binary | std::ios::trunc) << "0123456789";
+
+    dragon::DiscFiles files;
+    char out[4] = {};
+    assert(files.read(path, 6, out, 4) && std::string(out, 4) == "6789");
+    assert(!files.read(path, 8, out, 4));  // short read
+    assert(files.read(path, 0, out, 4) && std::string(out, 4) == "0123");
+    assert(files.open_count() == 1);
+    assert(!files.read(path.string() + ".missing", 0, out, 1));
+
+    dragon::BlockCache cache;
+    cache.insert(1, {1}, 2);
+    cache.insert(2, {2}, 2);
+    assert(cache.find(1) != nullptr);  // 1 is now newer than 2
+    cache.insert(3, {3}, 2);
+    assert(cache.size() == 2);
+    assert(cache.find(2) == nullptr);
+    assert(cache.find(1) != nullptr && cache.find(3) != nullptr);
+}
+
+void test_dispatch_table() {
+    using Fn = const int*;
+    static const int a = 0, b = 0, c = 0;
+    dragon::DispatchTable<uint32_t, Fn> table;
+    assert(table.empty() && table.find(4) == nullptr);
+    table.assign({{0x80010008U, &b}, {0x80010000U, &a}, {0x80010008U, &c}});
+    assert(table.size() == 2);
+    for (int pass = 0; pass < 2; ++pass) {  // the second pass hits the cache
+        assert(table.find(0x80010000U) == &a);
+        assert(table.find(0x80010008U) == &c);  // last registration wins
+        assert(table.find(0x80010004U) == nullptr);
+    }
+    // Far more keys than cache slots: collisions must not mix them up.
+    std::vector<std::pair<uint32_t, Fn>> many;
+    for (uint32_t i = 0; i < 20000U; ++i) {
+        many.emplace_back(0x08800000U + i * 4U, (i % 2U) != 0U ? &a : &b);
+    }
+    table.assign(std::move(many));
+    for (uint32_t i = 0; i < 20000U; ++i) {
+        assert(table.find(0x08800000U + i * 4U) == ((i % 2U) != 0U ? &a : &b));
+        assert(table.find(0x08800000U + i * 4U + 2U) == nullptr);
+    }
+    assert(table.find(0x80010000U) == nullptr);  // gone with the old table
+}
+
+void test_display_flags() {
+    struct Full {
+        bool fullscreen = false;
+        bool crt_filter = false;
+        bool aspect_ratio = true;
+        int state_slot = 1;
+        int window_scale = 3;
+    } full;
+    const char* argv[] = {"x",      "--fullscreen", "--scanlines", "--stretch",
+                          "--slot", "42",           "--scale",     "0"};
+    const int argc = 8;
+    for (int i = 1; i < argc; ++i) {
+        assert(dragon::parse_display_flag(argc, const_cast<char**>(argv), i, full));
+    }
+    assert(full.fullscreen && full.crt_filter && !full.aspect_ratio);
+    assert(full.state_slot == 9 && full.window_scale == 1);
+
+    struct Small {
+        int scale = 2;
+    } small;
+    int i = 1;
+    assert(!dragon::parse_display_flag(argc, const_cast<char**>(argv), i, small));  // no field
+    i = 6;
+    assert(dragon::parse_display_flag(argc, const_cast<char**>(argv), i, small));
+    assert(i == 7 && small.scale == 1);
+}
+
+void test_report_verify() {
+    using dragon::memory_region;
+    using dragon::report_verify;
+    const std::vector<uint32_t> a{1U, 2U, 3U};
+    const std::vector<uint32_t> b{1U, 2U, 3U};
+    const std::vector<uint32_t> c{1U, 2U, 4U};
+    const auto one = memory_region("ram", a);
+    verify_require(one.size == 12U, "region size is in bytes");
+    verify_require(report_verify({one}, {memory_region("ram", b)}, 1, 0, 0) == 0, "equal");
+    verify_require(report_verify({one}, {memory_region("ram", c)}, 1, 0, 0) == 1, "mismatch");
+    verify_require(report_verify({one}, {memory_region("ram", c.data(), 2)}, 1, 0, 0) == 1, "size");
+    verify_require(report_verify({}, {}, 1, 0, 0) == 1, "nothing to compare");
+    verify_require(report_verify({one}, {one}, 1, 3, 2) == 1, "too many fallbacks");
+    verify_require(report_verify({one}, {one}, 1, 3, 3) == 0, "fallback budget");
+}
+
+// Dead stack scratch: the bytes between the two machines' stack pointers, and
+// below them down to the deepest the stack ever reached, are not comparable.
+void test_report_verify_skips_dead_stack() {
+    using dragon::memory_region;
+    using dragon::memory_region_at;
+    using dragon::report_verify;
+
+    // Work RAM at $C000. The stack ran from $C0FF down to $C0F0 and is now at
+    // $C0F8 on one machine and $C0FA on the other.
+    std::vector<uint8_t> recomp(256U, 0x00U);
+    std::vector<uint8_t> interp(256U, 0x00U);
+    const dragon::DeadStack dead{0xC0F0U, 0xC0FAU};
+
+    const auto mapped = [&](const std::vector<uint8_t>& v) {
+        return memory_region_at(0xC000U, "WRAM", v);
+    };
+
+    // $C0F9 lies between the two stack pointers: one machine has a pending
+    // frame there, the other left scratch. Not a divergence.
+    interp[0xF9U] = 0xABU;
+    verify_require(report_verify({mapped(recomp)}, {mapped(interp)}, 1, 0, 0, dead) == 0,
+                   "byte between the two stack pointers is skipped");
+
+    // $C0FA is live on both sides: a real divergence.
+    interp[0xF9U] = 0x00U;
+    interp[0xFAU] = 0xABU;
+    verify_require(report_verify({mapped(recomp)}, {mapped(interp)}, 1, 0, 0, dead) == 1,
+                   "byte at the live stack top still counts");
+
+    // $C0EF is below the deepest the stack reached: game data, still compared.
+    interp[0xFAU] = 0x00U;
+    interp[0xEFU] = 0xABU;
+    verify_require(report_verify({mapped(recomp)}, {mapped(interp)}, 1, 0, 0, dead) == 1,
+                   "byte below the stack floor still counts");
+
+    // An unmapped region (a framebuffer) is never skipped, whatever the window.
+    interp[0xEFU] = 0x00U;
+    interp[0xF9U] = 0xABU;
+    verify_require(report_verify({memory_region("fb", recomp)}, {memory_region("fb", interp)}, 1, 0,
+                                 0, dead) == 1,
+                   "unmapped region ignores the stack window");
+
+    // No window: every byte counts.
+    verify_require(report_verify({mapped(recomp)}, {mapped(interp)}, 1, 0, 0) == 1,
+                   "empty window compares everything");
+}
+
 }  // namespace
 
 int main() {
+    test_disc_files_and_block_cache();
+    test_dispatch_table();
+    test_display_flags();
+    test_report_verify();
+    test_report_verify_skips_dead_stack();
     test_sha1();
     test_windows_quoting();
     test_rom_locator_all_consoles();
@@ -716,6 +969,9 @@ int main() {
     test_input_map_toml_round_trip();
     test_input_map_file_io();
     test_overlay_model();
+    test_fallback_line();
+    test_fallback_log();
+    test_report_writer();
     std::printf("dragon_common_tests: all tests passed\n");
     return 0;
 }

@@ -458,31 +458,38 @@ bool LoadedPspImage::read_disc_bytes(uint64_t offset, uint8_t* dst, size_t len) 
     if (len == 0)
         return true;
 
-    std::ifstream f(source_path, std::ios::binary);
-    if (!f)
-        return false;
+    if (!disc_cache)
+        disc_cache = std::make_shared<DiscCache>();
+    DiscCache& cache = *disc_cache;
 
-    if (!is_cso) {
-        f.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
-        f.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(len));
-        return f.gcount() == static_cast<std::streamsize>(len);
-    }
+    if (!is_cso)
+        return cache.files.read(source_path, offset, dst, len);
 
 #ifdef DRAGON_HAVE_ZLIB
     if (cso_block_size == 0 || cso_index.size() < 2 || disc_total_bytes == 0 ||
         disc_total_bytes > 2ULL * 1024ULL * 1024ULL * 1024ULL)
         return false;
-    std::error_code size_ec;
-    const uint64_t source_size = std::filesystem::file_size(source_path, size_ec);
-    if (size_ec)
-        return false;
+    if (cache.source_size == 0) {
+        std::error_code size_ec;
+        const uint64_t size = std::filesystem::file_size(source_path, size_ec);
+        if (size_ec)
+            return false;
+        cache.source_size = size;
+    }
+    const uint64_t source_size = cache.source_size;
+    // About 1 MiB of decompressed blocks.
+    const size_t capacity = std::max<size_t>(4U, (1U << 20) / cso_block_size);
     size_t done = 0;
-    std::vector<uint8_t> comp_buf;
-    std::vector<uint8_t> block_buf(cso_block_size);
     while (done < len) {
         const uint64_t cur_off = offset + done;
         const size_t blk = static_cast<size_t>(cur_off / cso_block_size);
         const size_t in_blk = static_cast<size_t>(cur_off % cso_block_size);
+        const size_t take = std::min(len - done, static_cast<size_t>(cso_block_size) - in_blk);
+        if (const std::vector<uint8_t>* hit = cache.blocks.find(blk)) {
+            std::memcpy(dst + done, hit->data() + in_blk, take);
+            done += take;
+            continue;
+        }
         if (blk + 1U >= cso_index.size())
             return false;
 
@@ -502,21 +509,19 @@ bool LoadedPspImage::read_disc_bytes(uint64_t offset, uint8_t* dst, size_t len) 
             return false;
         const size_t chunk_len = static_cast<size_t>(chunk_len64);
 
-        f.seekg(static_cast<std::streamoff>(read_off), std::ios::beg);
+        std::vector<uint8_t> block_buf(cso_block_size);
         if (uncompressed) {
-            f.read(reinterpret_cast<char*>(block_buf.data()),
-                   static_cast<std::streamsize>(cso_block_size));
-            if (f.gcount() != static_cast<std::streamsize>(cso_block_size))
+            if (!cache.files.read(source_path, read_off, block_buf.data(), block_buf.size()))
                 return false;
         } else {
-            comp_buf.resize(chunk_len);
-            f.read(reinterpret_cast<char*>(comp_buf.data()),
-                   static_cast<std::streamsize>(chunk_len));
+            cache.compressed.resize(chunk_len);
+            if (!cache.files.read(source_path, read_off, cache.compressed.data(), chunk_len))
+                return false;
             z_stream zs{};
             if (inflateInit2(&zs, -15) != Z_OK)
                 return false;
-            zs.next_in = comp_buf.data();
-            zs.avail_in = static_cast<uInt>(comp_buf.size());
+            zs.next_in = cache.compressed.data();
+            zs.avail_in = static_cast<uInt>(cache.compressed.size());
             zs.next_out = block_buf.data();
             zs.avail_out = static_cast<uInt>(block_buf.size());
             const int ret = inflate(&zs, Z_FINISH);
@@ -525,8 +530,8 @@ bool LoadedPspImage::read_disc_bytes(uint64_t offset, uint8_t* dst, size_t len) 
                 return false;
         }
 
-        const size_t take = std::min(len - done, static_cast<size_t>(cso_block_size) - in_blk);
-        std::memcpy(dst + done, block_buf.data() + in_blk, take);
+        const auto& stored = cache.blocks.insert(blk, std::move(block_buf), capacity);
+        std::memcpy(dst + done, stored.data() + in_blk, take);
         done += take;
     }
     return true;

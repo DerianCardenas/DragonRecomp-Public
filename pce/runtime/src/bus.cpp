@@ -40,6 +40,7 @@ void Bus::reset(PceCpuState& cpu) noexcept {
     irq_status_ = 0U;
     last_sync_cycles_ = 0U;
     fallback_count_ = 0U;
+    fallback_log_.reset();
     stop_requested_ = false;
 
     std::memset(&cpu, 0, sizeof(cpu));
@@ -286,10 +287,8 @@ PceRecompFunc Bus::lookup_recomp(uint8_t bank, uint16_t addr) const noexcept {
 
 void Bus::record_fallback(uint8_t bank, uint16_t addr, uint16_t from_pc) noexcept {
     ++fallback_count_;
-    if (log_fallbacks_) {
-        std::fprintf(stderr, "FALLBACK bank=%02X addr=%04X from=%04X\n",
-                     static_cast<unsigned>(bank), static_cast<unsigned>(addr),
-                     static_cast<unsigned>(from_pc));
+    if (fallback_log_.insert(addr, bank) && log_fallbacks_) {
+        dragon::print_fallback({addr, from_pc, bank, -1});
     }
 }
 

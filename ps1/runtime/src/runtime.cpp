@@ -74,18 +74,19 @@ void Ps1Runtime::reset() {
 }
 
 void Ps1Runtime::register_recomp_functions(const Ps1RecompFuncEntry* table, size_t count) {
-    recomp_map_.clear();
-    if (!table)
-        return;
-    for (size_t i = 0; i < count; ++i) {
-        if (table[i].fn)
-            recomp_map_[table[i].addr] = table[i].fn;
+    std::vector<std::pair<uint32_t, Ps1RecompFn>> entries;
+    if (table != nullptr) {
+        entries.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            if (table[i].fn)
+                entries.emplace_back(table[i].addr, table[i].fn);
+        }
     }
+    recomp_map_.assign(std::move(entries));
 }
 
 Ps1RecompFn Ps1Runtime::lookup_recomp(uint32_t addr) const noexcept {
-    const auto it = recomp_map_.find(addr);
-    return (it != recomp_map_.end()) ? it->second : nullptr;
+    return recomp_map_.find(addr);
 }
 
 void Ps1Runtime::run_frame() {
@@ -144,6 +145,8 @@ bool Ps1Runtime::save_state(const std::filesystem::path& path) const {
     bus_.save_state(periph);
     bus_.cdrom().save_state(periph);
     bios_.save_state(periph);
+    bus_.cdrom().save_extended_state(periph);
+    bios_.save_extended_state(periph);
     const std::vector<uint8_t>& periph_bytes = periph.data();
     const uint32_t periph_size = static_cast<uint32_t>(periph_bytes.size());
 
@@ -229,7 +232,9 @@ bool Ps1Runtime::load_state(const std::filesystem::path& path) {
         Ps1BiosHle dry_bios;
         dragon::StateReader dry_reader(periph_bytes.data(), periph_bytes.size());
         if (!dry_bus.load_state(dry_reader) || !dry_cdrom.load_state(dry_reader) ||
-            !dry_bios.load_state(dry_reader)) {
+            !dry_bios.load_state(dry_reader) ||
+            (dry_reader.remaining() > 0U && (!dry_cdrom.load_extended_state(dry_reader) ||
+                                             !dry_bios.load_extended_state(dry_reader)))) {
             return false;
         }
     }
@@ -245,6 +250,10 @@ bool Ps1Runtime::load_state(const std::filesystem::path& path) {
     bus_.load_state(apply_reader);
     bus_.cdrom().load_state(apply_reader);
     bios_.load_state(apply_reader);
+    if (apply_reader.remaining() > 0U) {
+        bus_.cdrom().load_extended_state(apply_reader);
+        bios_.load_extended_state(apply_reader);
+    }
     return true;
 }
 

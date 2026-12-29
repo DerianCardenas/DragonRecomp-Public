@@ -18,6 +18,8 @@ struct RunnerOptions {
     std::filesystem::path save_state_path;
     std::filesystem::path dump_ppm_path;
     bool recomp_mode = false;
+    bool verify = false;         // lock-step recompiled vs interpreter
+    uint64_t max_fallbacks = 0;  // tolerated by verify
     bool headless = false;
     uint64_t headless_frames = 0;
     uint64_t press_start_frame = 0;

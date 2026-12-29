@@ -37,7 +37,9 @@ void Bus::reset(SmsCpuState& cpu) noexcept {
     gg_regs_ = {0xC0U, 0x7FU, 0xFFU, 0x00U, 0xFFU, 0x00U};
     last_sync_cycles_ = 0;
     fallback_count_ = 0;
+    fallback_log_.reset();
     stop_requested_ = false;
+    stack_floor_ = 0xFFFFU;
 
     std::memset(&cpu, 0, sizeof(cpu));
     cpu.sp = 0xDFF0U;  // Standard post-BIOS stack pointer
@@ -98,23 +100,36 @@ uint8_t Bus::io_read(uint8_t port) noexcept {
             return vdp_.read_status();
         case 0xC0U: {  // $C0-$FF even ($DC): Joypad Port A (active low)
             uint8_t v = 0xFFU;
-            if (input_.up) v &= static_cast<uint8_t>(~0x01U);
-            if (input_.down) v &= static_cast<uint8_t>(~0x02U);
-            if (input_.left) v &= static_cast<uint8_t>(~0x04U);
-            if (input_.right) v &= static_cast<uint8_t>(~0x08U);
-            if (input_.button1) v &= static_cast<uint8_t>(~0x10U);
-            if (input_.button2) v &= static_cast<uint8_t>(~0x20U);
-            if (input_.p2_up) v &= static_cast<uint8_t>(~0x40U);
-            if (input_.p2_down) v &= static_cast<uint8_t>(~0x80U);
+            if (input_.up)
+                v &= static_cast<uint8_t>(~0x01U);
+            if (input_.down)
+                v &= static_cast<uint8_t>(~0x02U);
+            if (input_.left)
+                v &= static_cast<uint8_t>(~0x04U);
+            if (input_.right)
+                v &= static_cast<uint8_t>(~0x08U);
+            if (input_.button1)
+                v &= static_cast<uint8_t>(~0x10U);
+            if (input_.button2)
+                v &= static_cast<uint8_t>(~0x20U);
+            if (input_.p2_up)
+                v &= static_cast<uint8_t>(~0x40U);
+            if (input_.p2_down)
+                v &= static_cast<uint8_t>(~0x80U);
             return v;
         }
         case 0xC1U: {  // $C0-$FF odd ($DD): Joypad Port B + TH/TR pins (active low)
             uint8_t v = 0xFFU;
-            if (input_.p2_left) v &= static_cast<uint8_t>(~0x01U);
-            if (input_.p2_right) v &= static_cast<uint8_t>(~0x02U);
-            if (input_.p2_button1) v &= static_cast<uint8_t>(~0x04U);
-            if (input_.p2_button2) v &= static_cast<uint8_t>(~0x08U);
-            // Export region detection reads back TH outputs when set to output mode (bits 1 & 3 = 0)
+            if (input_.p2_left)
+                v &= static_cast<uint8_t>(~0x01U);
+            if (input_.p2_right)
+                v &= static_cast<uint8_t>(~0x02U);
+            if (input_.p2_button1)
+                v &= static_cast<uint8_t>(~0x04U);
+            if (input_.p2_button2)
+                v &= static_cast<uint8_t>(~0x08U);
+            // Export region detection reads back TH outputs when set to output mode (bits 1 & 3 =
+            // 0)
             if ((io_control_ & 0x02U) == 0U && (io_control_ & 0x20U) == 0U) {
                 v &= static_cast<uint8_t>(~0x40U);  // P1 TH low
             }
@@ -169,7 +184,6 @@ void Bus::sync_hardware(SmsCpuState& cpu) noexcept {
         vdp_.step(step_cyc);
         psg_.step(step_cyc);
     }
-    cpu.next_event = cpu.cycles + Vdp::kCyclesPerScanline;
     if (frame_callback_ != nullptr && vdp_.consume_frame_ready()) {
         frame_callback_(&cpu, this, frame_callback_user_);
     }
@@ -208,10 +222,8 @@ SmsRecompFunc Bus::lookup_recomp(uint8_t bank, uint16_t addr) const noexcept {
 
 void Bus::record_fallback(uint8_t bank, uint16_t addr, uint16_t from_pc) noexcept {
     ++fallback_count_;
-    if (log_fallbacks_ && fallback_count_ <= 256U) {
-        std::fprintf(stderr, "FALLBACK bank=%02X addr=%04X from=%04X\n",
-                     static_cast<unsigned>(bank), static_cast<unsigned>(addr),
-                     static_cast<unsigned>(from_pc));
+    if (fallback_log_.insert(addr, bank) && log_fallbacks_) {
+        dragon::print_fallback({addr, from_pc, bank, -1});
     }
 }
 
@@ -222,14 +234,34 @@ bool Bus::save_state(const std::filesystem::path& path, const SmsCpuState& cpu) 
     }
 
     SerializedCpu sc{};
-    sc.a = cpu.a;   sc.f = cpu.f;   sc.b = cpu.b;   sc.c = cpu.c;
-    sc.d = cpu.d;   sc.e = cpu.e;   sc.h = cpu.h;   sc.l = cpu.l;
-    sc.a2 = cpu.a2; sc.f2 = cpu.f2; sc.b2 = cpu.b2; sc.c2 = cpu.c2;
-    sc.d2 = cpu.d2; sc.e2 = cpu.e2; sc.h2 = cpu.h2; sc.l2 = cpu.l2;
-    sc.ix = cpu.ix; sc.iy = cpu.iy; sc.sp = cpu.sp; sc.pc = cpu.pc;
-    sc.i = cpu.i;   sc.r = cpu.r;
-    sc.iff1 = cpu.iff1; sc.iff2 = cpu.iff2; sc.im = cpu.im;
-    sc.ei_delay = cpu.ei_delay; sc.halted = cpu.halted; sc.nmi_pending = cpu.nmi_pending;
+    sc.a = cpu.a;
+    sc.f = cpu.f;
+    sc.b = cpu.b;
+    sc.c = cpu.c;
+    sc.d = cpu.d;
+    sc.e = cpu.e;
+    sc.h = cpu.h;
+    sc.l = cpu.l;
+    sc.a2 = cpu.a2;
+    sc.f2 = cpu.f2;
+    sc.b2 = cpu.b2;
+    sc.c2 = cpu.c2;
+    sc.d2 = cpu.d2;
+    sc.e2 = cpu.e2;
+    sc.h2 = cpu.h2;
+    sc.l2 = cpu.l2;
+    sc.ix = cpu.ix;
+    sc.iy = cpu.iy;
+    sc.sp = cpu.sp;
+    sc.pc = cpu.pc;
+    sc.i = cpu.i;
+    sc.r = cpu.r;
+    sc.iff1 = cpu.iff1;
+    sc.iff2 = cpu.iff2;
+    sc.im = cpu.im;
+    sc.ei_delay = cpu.ei_delay;
+    sc.halted = cpu.halted;
+    sc.nmi_pending = cpu.nmi_pending;
     sc.cycles = cpu.cycles;
 
     const auto cart_st = cart_.state();
@@ -239,7 +271,8 @@ bool Bus::save_state(const std::filesystem::path& path, const SmsCpuState& cpu) 
     out.write(reinterpret_cast<const char*>(kStateMagic), sizeof(kStateMagic));
     out.write(reinterpret_cast<const char*>(&kStateVersion), sizeof(kStateVersion));
     out.write(reinterpret_cast<const char*>(&sc), sizeof(sc));
-    out.write(reinterpret_cast<const char*>(wram_.data()), static_cast<std::streamsize>(wram_.size()));
+    out.write(reinterpret_cast<const char*>(wram_.data()),
+              static_cast<std::streamsize>(wram_.size()));
     out.write(reinterpret_cast<const char*>(&cart_st), sizeof(cart_st));
     out.write(reinterpret_cast<const char*>(cart_.sram().data()),
               static_cast<std::streamsize>(cart_.sram().size()));
@@ -288,14 +321,34 @@ bool Bus::load_state(const std::filesystem::path& path, SmsCpuState& cpu) {
         return false;
     }
 
-    cpu.a = sc.a;   cpu.f = sc.f;   cpu.b = sc.b;   cpu.c = sc.c;
-    cpu.d = sc.d;   cpu.e = sc.e;   cpu.h = sc.h;   cpu.l = sc.l;
-    cpu.a2 = sc.a2; cpu.f2 = sc.f2; cpu.b2 = sc.b2; cpu.c2 = sc.c2;
-    cpu.d2 = sc.d2; cpu.e2 = sc.e2; cpu.h2 = sc.h2; cpu.l2 = sc.l2;
-    cpu.ix = sc.ix; cpu.iy = sc.iy; cpu.sp = sc.sp; cpu.pc = sc.pc;
-    cpu.i = sc.i;   cpu.r = sc.r;
-    cpu.iff1 = sc.iff1; cpu.iff2 = sc.iff2; cpu.im = sc.im;
-    cpu.ei_delay = sc.ei_delay; cpu.halted = sc.halted; cpu.nmi_pending = sc.nmi_pending;
+    cpu.a = sc.a;
+    cpu.f = sc.f;
+    cpu.b = sc.b;
+    cpu.c = sc.c;
+    cpu.d = sc.d;
+    cpu.e = sc.e;
+    cpu.h = sc.h;
+    cpu.l = sc.l;
+    cpu.a2 = sc.a2;
+    cpu.f2 = sc.f2;
+    cpu.b2 = sc.b2;
+    cpu.c2 = sc.c2;
+    cpu.d2 = sc.d2;
+    cpu.e2 = sc.e2;
+    cpu.h2 = sc.h2;
+    cpu.l2 = sc.l2;
+    cpu.ix = sc.ix;
+    cpu.iy = sc.iy;
+    cpu.sp = sc.sp;
+    cpu.pc = sc.pc;
+    cpu.i = sc.i;
+    cpu.r = sc.r;
+    cpu.iff1 = sc.iff1;
+    cpu.iff2 = sc.iff2;
+    cpu.im = sc.im;
+    cpu.ei_delay = sc.ei_delay;
+    cpu.halted = sc.halted;
+    cpu.nmi_pending = sc.nmi_pending;
     cpu.cycles = sc.cycles;
     cpu.next_event = cpu.cycles + Vdp::kCyclesPerScanline;
 

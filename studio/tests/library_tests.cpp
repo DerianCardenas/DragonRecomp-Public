@@ -344,6 +344,26 @@ void test_portable_and_import() {
         assert(e->executable_windows == pkg_res.windows_executable_path);
     }
 
+    // The "ready" status is cached: it only changes when the library refreshes it.
+    {
+        GameLibrary lib(lib_file);
+        assert(lib.load());
+        auto* e = lib.find(rom.sha1);
+        assert(e != nullptr && e->is_ready());
+        const auto binary = e->host_executable;
+        const auto aside = std::filesystem::path(binary.string() + ".aside");
+        std::filesystem::rename(binary, aside);
+        const auto package = e->package_dir;
+        e->package_dir.clear();  // no folder to fall back to
+        assert(e->is_ready());
+        lib.refresh_status();
+        assert(!e->is_ready());
+        std::filesystem::rename(aside, binary);
+        e->package_dir = package;
+        lib.refresh_status(rom.sha1);
+        assert(e->is_ready());
+    }
+
     // 2. Inspect portable folder WITHOUT ROM in roms/ -> has_valid_rom() must be false
     {
 #if defined(_WIN32)

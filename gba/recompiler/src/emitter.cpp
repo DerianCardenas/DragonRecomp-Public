@@ -6,6 +6,8 @@
 #include <sstream>
 #include <stdexcept>
 
+#include "gba/cycles.h"
+
 namespace dragon::gbarecomp {
 
 namespace {
@@ -67,6 +69,16 @@ void emit_arm_instruction(std::ostringstream& os, const Instruction& instr, cons
     // 2. Software Interrupt (SWI)
     else if ((raw & 0x0F000000U) == 0x0F000000U) {
         const uint8_t swi_num = static_cast<uint8_t>((raw >> 16) & 0xFFU);
+        // Fixed SWI entry cost (2S+1N on real hardware): the interpreter
+        // charges this as part of its flat 3-cycle SWI cost (cpu_handle_swi's
+        // own variable cost, e.g. CpuSet/decompression, is on top of and
+        // shared with this via gba_swi -> cpu_handle_swi). Without this the
+        // emitted code only ever paid the universal 1-cycle entry cost above,
+        // undercounting every SWI by 2 cycles -- a drift that compounds over
+        // the many SWI calls in a typical boot/decompression path and flips
+        // timing-sensitive flags at --verify's comparison boundary (specs/003,
+        // Metroid: Zero Mission IWRAM+0xC78).
+        os << indent << "cpu->cycles += 2U;\n";
         os << indent << "gba_swi(cpu, " << static_cast<unsigned>(swi_num) << "U);\n";
         if (swi_num == 0x00U) {
             os << indent << "return;\n";
@@ -130,7 +142,10 @@ void emit_arm_instruction(std::ostringstream& os, const Instruction& instr, cons
         if (set_flags) {
             os << indent << "    gba_set_nz(cpu, res);\n";
         }
-        os << indent << "    cpu->cycles += 2U;\n";
+        // dragon::gba::kMulCycles (gba/cycles.h): kept in step with the
+        // interpreter's flat MUL/MLA cost (cpu_step, format 5) so --verify's
+        // lock-step comparison doesn't drift between the two paths.
+        os << indent << "    cpu->cycles += " << dragon::gba::kMulCycles << "U;\n";
         os << indent << "}\n";
     }
     // 5. Multiply Long (UMULL, UMLAL, SMULL, SMLAL)
@@ -171,7 +186,9 @@ void emit_arm_instruction(std::ostringstream& os, const Instruction& instr, cons
             os << indent << "    cpu->n = (uint8_t)((ures >> 63U) & 1U);\n";
             os << indent << "    cpu->z = (ures == 0ULL) ? 1U : 0U;\n";
         }
-        os << indent << "    cpu->cycles += 3U;\n";
+        // dragon::gba::kMulLongCycles: matches the interpreter's flat
+        // multiply-long cost (cpu_step, format 6).
+        os << indent << "    cpu->cycles += " << dragon::gba::kMulLongCycles << "U;\n";
         os << indent << "}\n";
     }
     // 6. Single Data Swap (SWP / SWPB)
@@ -1010,6 +1027,10 @@ void emit_thumb_instruction(std::ostringstream& os, const Instruction& instr, co
         const uint8_t cond = static_cast<uint8_t>((raw >> 8) & 0x0FU);
         if (cond == 0x0FU) {
             const uint8_t swi_num = static_cast<uint8_t>(raw & 0xFFU);
+            // Same missing fixed SWI entry cost as the ARM case above: bring
+            // the universal 1-cycle entry cost up to the interpreter's flat
+            // 3-cycle SWI cost (cpu_handle_swi, Thumb SWI case).
+            os << "    cpu->cycles += 2U;\n";
             os << "    gba_swi(cpu, " << static_cast<unsigned>(swi_num) << "U);\n";
             if (swi_num == 0x00U) {
                 os << "    return;\n";

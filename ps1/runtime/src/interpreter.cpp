@@ -302,9 +302,7 @@ void Ps1Interpreter::step(Ps1Runtime& rt, Ps1CpuState& cpu) noexcept {
 
     const uint32_t pc = cpu.pc;
     if (is_bios_vector(pc)) {
-        rt.bios().handle_vector(rt, cpu, pc);
-        cpu.pc = cpu.gpr[31];
-        cpu.npc = cpu.pc + 4U;
+        rt.bios().handle_vector(rt, cpu, pc);  // sets pc/npc
         cpu.gpr[0] = 0U;
         cpu.cycles += 12ULL;
         return;
@@ -556,14 +554,14 @@ void ps1_syscall(Ps1CpuState* cpu, uint32_t code) {
 
 void ps1_bios_call(Ps1CpuState* cpu, uint32_t vector_addr) {
     auto* rt = get_rt(cpu);
-    rt->bios().handle_vector(*rt, *cpu, vector_addr);
+    rt->bios().handle_vector_from_native(*rt, *cpu, vector_addr);
 }
 
 void ps1_runtime_dispatch(Ps1CpuState* cpu, uint32_t target_pc) {
     auto* rt = get_rt(cpu);
     const uint32_t p = target_pc & 0x1FFFFFFFU;
     if (p == 0x000000A0U || p == 0x000000B0U || p == 0x000000C0U) {
-        rt->bios().handle_vector(*rt, *cpu, target_pc);
+        rt->bios().handle_vector_from_native(*rt, *cpu, target_pc);
         return;
     }
     if (target_pc == 0xBFC00000U || target_pc == 0U) {
@@ -577,6 +575,7 @@ void ps1_runtime_dispatch(Ps1CpuState* cpu, uint32_t target_pc) {
     }
     rt->note_interp_fallback();
     const uint32_t ret_pc = cpu->gpr[31];
+    rt->bus().record_fallback(target_pc, ret_pc);
     dragon::ps1::Ps1Interpreter::run_until_return(*rt, *cpu, target_pc, ret_pc);
 }
 

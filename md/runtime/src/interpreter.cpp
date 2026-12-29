@@ -1,5 +1,7 @@
 #include "md/interpreter.h"
 
+#include "md/cycles.h"
+
 #include <utility>
 
 namespace dragon::md {
@@ -816,11 +818,11 @@ uint32_t step_instruction(MdCpuState& cpu, Bus& bus) noexcept {
                 cpu.a[7] += 4U;
                 md_set_sr(&cpu, nsr);
                 cpu.pc = npc & 0x00FFFFFFU;
-                cyc = 20U;
+                cyc = MD_CYCLES_RTE;
             } else if (op == 0x4E75U) {  // RTS
                 cpu.pc = bus.read32(cpu.a[7]) & 0x00FFFFFFU;
                 cpu.a[7] += 4U;
-                cyc = 16U;
+                cyc = MD_CYCLES_RTS;
             } else if (op == 0x4E76U) {  // TRAPV
                 if (cpu.sr & MD_FLAG_V) {
                     cpu_exception(cpu, bus, MD_VEC_TRAPV);
@@ -836,15 +838,17 @@ uint32_t step_instruction(MdCpuState& cpu, Bus& bus) noexcept {
                 md_set_ccr(&cpu, static_cast<uint8_t>(ccr));
                 cyc = 20U;
             } else if ((op & 0xFFC0U) == 0x4E80U) {  // JSR
+                // Only the address is calculated, the operand is never fetched:
+                // md_jsr_cycles(), not resolve_ea()'s data-fetch cost.
                 const EaRef ea = resolve_ea(cpu, bus, mode, ry, 4);
                 cpu.a[7] -= 4U;
                 bus.write32(cpu.a[7], cpu.pc);
                 cpu.pc = ea.addr & 0x00FFFFFFU;
-                cyc = 16U + ea.cycles;
+                cyc = md_jsr_cycles(mode, ry);
             } else if ((op & 0xFFC0U) == 0x4EC0U) {  // JMP
                 const EaRef ea = resolve_ea(cpu, bus, mode, ry, 4);
                 cpu.pc = ea.addr & 0x00FFFFFFU;
-                cyc = 8U + ea.cycles;
+                cyc = md_jmp_cycles(mode, ry);
             }
             break;
         }
@@ -902,12 +906,12 @@ uint32_t step_instruction(MdCpuState& cpu, Bus& bus) noexcept {
             }
             if (cc == 0U) {  // BRA
                 cpu.pc = static_cast<uint32_t>(static_cast<int32_t>(base) + disp) & 0x00FFFFFFU;
-                cyc = 10U;
+                cyc = MD_CYCLES_BRA;
             } else if (cc == 1U) {  // BSR
                 cpu.a[7] -= 4U;
                 bus.write32(cpu.a[7], cpu.pc);
                 cpu.pc = static_cast<uint32_t>(static_cast<int32_t>(base) + disp) & 0x00FFFFFFU;
-                cyc = 18U;
+                cyc = MD_CYCLES_BSR;
             } else if (md_cc_test(cpu.sr, cc)) {
                 cpu.pc = static_cast<uint32_t>(static_cast<int32_t>(base) + disp) & 0x00FFFFFFU;
                 cyc = 10U;
@@ -1161,6 +1165,10 @@ uint32_t step_instruction(MdCpuState& cpu, Bus& bus) noexcept {
     }
 
     cpu.cycles += cyc;
+    // Keep the stack low-water mark in step with the recompiled machine, which
+    // samples it from md_bus_write*(): --verify needs both floors to tell dead
+    // stack scratch from a real divergence.
+    bus.note_stack(static_cast<uint32_t>(cpu.a[7]));
     return cyc;
 }
 
@@ -1172,7 +1180,7 @@ uint32_t run_frame_interpreter(MdCpuState& cpu, Bus& bus, uint32_t max_cycles) n
         if (cpu.cycles >= cpu.next_event) {
             bus.sync_hardware(cpu.cycles);
             cpu_check_interrupts(cpu, bus);
-            cpu.next_event = cpu.cycles + Vdp::kCyclesPerScanline;
+            cpu.next_event = md_advance_event(cpu.next_event, cpu.cycles, Vdp::kCyclesPerScanline);
             if (bus.vdp().consume_frame_complete()) {
                 bus.on_frame_complete(&cpu);
                 break;
@@ -1180,6 +1188,23 @@ uint32_t run_frame_interpreter(MdCpuState& cpu, Bus& bus, uint32_t max_cycles) n
         }
     }
     return elapsed;
+}
+
+void run_interpreter_to_cycle(MdCpuState& cpu, Bus& bus, uint64_t target_cycles) noexcept {
+    while (cpu.cycles < target_cycles && cpu.stopped != 2U) {
+        step_instruction(cpu, bus);
+        if (cpu.cycles >= target_cycles) {
+            break;  // stop on this instruction boundary, before any interrupt
+        }
+        if (cpu.cycles >= cpu.next_event) {
+            bus.sync_hardware(cpu.cycles);
+            cpu_check_interrupts(cpu, bus);
+            cpu.next_event = md_advance_event(cpu.next_event, cpu.cycles, Vdp::kCyclesPerScanline);
+            if (bus.vdp().consume_frame_complete()) {
+                bus.on_frame_complete(&cpu);
+            }
+        }
+    }
 }
 
 }  // namespace dragon::md

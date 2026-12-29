@@ -7,9 +7,10 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
-#include <unordered_map>
 #include <vector>
 
+#include "dragon/dispatch_table.h"
+#include "dragon/fallback.h"
 #include "md/cartridge.h"
 #include "md/cpu_state.h"
 #include "md/vdp.h"
@@ -33,11 +34,6 @@ enum MdButton : uint16_t {
     kBtnY = 1U << 9,
     kBtnX = 1U << 10,
     kBtnMode = 1U << 11,
-};
-
-struct FallbackEntry {
-    uint32_t target = 0;
-    uint32_t from_pc = 0;
 };
 
 class Bus {
@@ -71,8 +67,10 @@ public:
     // Static recompilation function registry & fallback tracking
     void register_recomp_functions(const MdRecompFuncEntry* entries, size_t count);
     MdRecompFunc lookup_function(uint32_t addr) const noexcept;
-    void log_fallback(uint32_t target, uint32_t from_pc) noexcept;
-    const std::vector<FallbackEntry>& fallbacks() const noexcept { return fallbacks_; }
+    // Records an indirect target with no compiled function: prints the canonical
+    // FALLBACK line the first time and counts distinct targets (dragon/fallback.h).
+    void record_fallback(uint32_t addr, uint32_t from_pc) noexcept;
+    uint32_t fallback_count() const noexcept { return fallback_log_.count(); }
 
     // Frame completion callback
     void set_frame_callback(FrameCallback cb, void* user_data) noexcept {
@@ -99,9 +97,30 @@ public:
     const std::array<uint8_t, 65536>& wram() const noexcept { return wram_; }
     std::array<uint8_t, 65536>& wram_mut() noexcept { return wram_; }
 
+    // Deepest work RAM address the stack pointer has reached, sampled at every
+    // guest write and at every interpreted instruction boundary. --verify uses
+    // it to tell dead stack scratch from game data. A stack pointer outside
+    // work RAM (the reset value, before the game sets one up) is ignored.
+    void note_stack(uint32_t a7) noexcept {
+        if ((a7 & 0x00FF0000U) != 0x00FF0000U) {
+            return;
+        }
+        const uint32_t off = a7 & 0xFFFFU;
+        if (off < stack_floor_) {
+            stack_floor_ = off;
+        }
+    }
+    uint32_t stack_floor() const noexcept { return stack_floor_; }
+
     // Flat RAM mode for isolated M68000 CPU unit tests
     void set_flat_ram_mode(bool enabled) noexcept { flat_ram_mode_ = enabled; }
     bool is_flat_ram_mode() const noexcept { return flat_ram_mode_; }
+
+    // Nested interrupt dispatch. A handler that lowers the IPL while its source
+    // stays asserted would otherwise recurse until the host stack overflows;
+    // past the cap the interrupt stays pending and is taken after unwinding.
+    static constexpr int kMaxIrqDepth = 8;
+    int& irq_depth() noexcept { return irq_depth_; }
 
 private:
     uint8_t read_io(uint32_t reg) noexcept;
@@ -113,6 +132,7 @@ private:
     dragon::sms::Psg psg_;
     MdZ80 z80_;
     std::array<uint8_t, 65536> wram_{};
+    uint32_t stack_floor_ = 0xFFFFU;
 
     // Controller state (2 ports)
     struct ControllerPort {
@@ -128,9 +148,10 @@ private:
     uint64_t last_sync_cycles_ = 0;
     uint32_t z80_cycle_rem_ = 0;
     bool flat_ram_mode_ = false;
+    int irq_depth_ = 0;
 
-    std::unordered_map<uint32_t, MdRecompFunc> recomp_table_;
-    std::vector<FallbackEntry> fallbacks_;
+    dragon::DispatchTable<uint32_t, MdRecompFunc> recomp_table_;
+    dragon::FallbackLog fallback_log_;
 
     FrameCallback frame_cb_ = nullptr;
     void* frame_cb_user_ = nullptr;

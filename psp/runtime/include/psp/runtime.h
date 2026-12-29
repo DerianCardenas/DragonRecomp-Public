@@ -4,9 +4,9 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
+#include "dragon/dispatch_table.h"
 #include "psp/audio.h"
 #include "psp/bus.h"
 #include "psp/cpu_state.h"
@@ -71,7 +71,7 @@ private:
     PspHle hle_;
     LoadedPspImage image_;
 
-    std::unordered_map<uint32_t, PspRecompFn> recomp_map_;
+    dragon::DispatchTable<uint32_t, PspRecompFn> recomp_map_;
     bool recomp_mode_ = false;
     uint64_t frames_executed_ = 0;
     uint64_t recomp_calls_ = 0;

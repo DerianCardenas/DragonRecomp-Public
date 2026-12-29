@@ -3,6 +3,7 @@
 #include <string>
 
 #include "dragon/config.h"
+#include "dragon/report_writer.h"
 #include "pce/cartridge.h"
 #include "pcerecomp/disassembler.h"
 #include "pcerecomp/emitter.h"
@@ -68,6 +69,20 @@ int main(int argc, char** argv) {
     const auto res = dragon::pcerecomp::emit_c99(disasm, emit_opts);
     if (!res.success) {
         std::fprintf(stderr, "error: %s\n", res.error.c_str());
+        return 1;
+    }
+
+    try {
+        dragon::write_report(emit_opts.output_dir, {"pcerecomp",
+                                                    cfg.platform,
+                                                    cfg.name,
+                                                    cfg.sha1,
+                                                    cfg.interpreter_only,
+                                                    res.functions_emitted,
+                                                    disasm.total_instructions,
+                                                    {}});
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "error writing report.toml: %s\n", e.what());
         return 1;
     }
 

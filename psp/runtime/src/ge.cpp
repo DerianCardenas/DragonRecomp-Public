@@ -89,6 +89,42 @@ inline float read_f32(const PspBus& bus, uint32_t addr) noexcept {
     return f;
 }
 
+// BLEND (0xDF): source factor, destination factor and equation in three nibbles.
+// Factor 0 and 1 name the other color; 2..9 are (doubled) alphas; 10 is the fixed color.
+void apply_blend_func(uint32_t reg, uint32_t fix_src, uint32_t fix_dst,
+                      dragon::gpu3d::DrawState& state) noexcept {
+    using dragon::gpu3d::BlendEquation;
+    using dragon::gpu3d::BlendFactor;
+    using dragon::gpu3d::BlendMode;
+    const uint32_t src = reg & 0x0FU;
+    const uint32_t dst = (reg >> 4U) & 0x0FU;
+    const uint32_t equation = (reg >> 8U) & 0x07U;
+    if (src == 2U && dst == 3U && equation == 0U) {
+        state.blend = BlendMode::AlphaBlend;
+        return;
+    }
+    const auto factor = [](uint32_t code, BlendFactor other, BlendFactor inv_other) noexcept {
+        if (code == 0U)
+            return other;
+        if (code == 1U)
+            return inv_other;
+        if (code >= 10U)
+            return BlendFactor::Constant;
+        constexpr uint32_t kFirstAlpha = static_cast<uint32_t>(BlendFactor::SrcAlpha);
+        return static_cast<BlendFactor>(kFirstAlpha + code - 2U);
+    };
+    state.blend = BlendMode::Factors;
+    state.src_factor = factor(src, BlendFactor::DstColor, BlendFactor::InvDstColor);
+    state.dst_factor = factor(dst, BlendFactor::SrcColor, BlendFactor::InvSrcColor);
+    state.equation = static_cast<BlendEquation>(
+        std::min<uint32_t>(equation, static_cast<uint32_t>(BlendEquation::AbsDiff)));
+    state.src_constant = fix_src;
+    state.dst_constant = fix_dst;
+}
+
+// SCE_ERROR_INVALID_ID
+constexpr int kErrorInvalidId = static_cast<int>(0x80000100U);
+
 }  // namespace
 
 PspGe::PspGe() : gpu3d_(kScreenWidth, kScreenHeight) {
@@ -127,7 +163,11 @@ void PspGe::reset() {
     depth_test_enable_ = false;
     depth_func_ = 2U;
     depth_write_disable_ = false;
-    blend_mode_ = 0;
+    blend_mode_ = 0x32U;  // source alpha, one minus source alpha, add
+    blend_fix_src_ = 0;
+    blend_fix_dst_ = 0;
+    scissor_tl_ = 0;
+    scissor_br_ = (kScreenWidth - 1U) | ((kScreenHeight - 1U) << 10U);
     tex_func_ = 0;
 
     set_identity(world_mtx_);
@@ -157,9 +197,11 @@ void PspGe::reset() {
     tex_clamp_u_ = false;
     tex_clamp_v_ = false;
     clut_addr_ = 0;
-    clut_format_ = 3U;
+    clut_format_ = 0xFF03U;
     clut_rgba_.fill(0xFFFFFFFFU);
-    decoded_tex_.clear();
+    ++tex_generation_;
+    ++palette_generation_;
+    textures_decoded_ = 0;
 
     for (auto& l : lists_)
         l = GeListState{};
@@ -190,7 +232,16 @@ int PspGe::enqueue_list(PspBus& bus, uint32_t list_addr, uint32_t stall_addr, in
     return id;
 }
 
+bool PspGe::is_live_list(int list_id) const noexcept {
+    // Only the last lists_.size() ids still own their slot.
+    return list_id > 0 && list_id < next_list_id_ &&
+           next_list_id_ - list_id <= static_cast<int>(lists_.size());
+}
+
 int PspGe::update_stall_addr(PspBus& bus, int list_id, uint32_t stall_addr) {
+    if (!is_live_list(list_id)) {
+        return kErrorInvalidId;
+    }
     auto& slot = lists_[static_cast<size_t>(list_id) % lists_.size()];
     slot.stall_addr = stall_addr;
     if (slot.active && !slot.finished) {
@@ -200,8 +251,8 @@ int PspGe::update_stall_addr(PspBus& bus, int list_id, uint32_t stall_addr) {
 }
 
 int PspGe::list_sync(int list_id) const {
-    (void)list_id;
-    return 0;  // Completed
+    // Lists run to completion when enqueued, so any valid id is done.
+    return (list_id > 0 && list_id < next_list_id_) ? 0 : kErrorInvalidId;
 }
 
 int PspGe::draw_sync() const {
@@ -210,6 +261,8 @@ int PspGe::draw_sync() const {
 
 void PspGe::execute_list(PspBus& bus, GeListState& list) {
     constexpr uint32_t kMaxCommandsPerKick = 262144U;
+    // The CPU may have rewritten texels since the previous kick.
+    ++tex_generation_;
     uint32_t count = 0;
     while (list.active && !list.finished && count < kMaxCommandsPerKick) {
         if (list.stall_addr != 0U &&
@@ -419,25 +472,37 @@ void PspGe::execute_command(PspBus& bus, GeListState& list, uint8_t cmd, uint32_
         case 0xC4: {  // LOADCLUT
             const uint32_t blocks = arg & 0x3FU;
             const uint32_t byte_count = blocks * 32U;
-            const uint32_t bpp = (clut_format_ == 3U) ? 4U : 2U;
+            const uint32_t format = clut_format_ & 3U;
+            const uint32_t bpp = (format == 3U) ? 4U : 2U;
             const uint32_t entries = std::min<uint32_t>(byte_count / bpp, 256U);
+            bool changed = false;
             for (uint32_t i = 0; i < entries; ++i) {
-                if (clut_format_ == 3U) {
-                    clut_rgba_[i] = bus.read32(clut_addr_ + i * 4U);
+                uint32_t color = 0;
+                if (format == 3U) {
+                    color = bus.read32(clut_addr_ + i * 4U);
                 } else {
                     const uint16_t raw = bus.read16(clut_addr_ + i * 2U);
-                    if (clut_format_ == 0U)
-                        clut_rgba_[i] = conv_565_to_abgr(raw);
-                    else if (clut_format_ == 1U)
-                        clut_rgba_[i] = conv_5551_to_abgr(raw);
+                    if (format == 0U)
+                        color = conv_565_to_abgr(raw);
+                    else if (format == 1U)
+                        color = conv_5551_to_abgr(raw);
                     else
-                        clut_rgba_[i] = conv_4444_to_abgr(raw);
+                        color = conv_4444_to_abgr(raw);
                 }
+                changed = changed || color != clut_rgba_[i];
+                clut_rgba_[i] = color;
+            }
+            if (changed) {
+                ++palette_generation_;
             }
             break;
         }
         case 0xC5:
-            clut_format_ = arg & 3U;
+            clut_format_ = arg;
+            break;
+        case 0xCB:  // TEXFLUSH
+        case 0xCC:  // TEXSYNC
+            ++tex_generation_;
             break;
         case 0xC7:
             tex_clamp_u_ = (arg & 1U) != 0U;
@@ -459,8 +524,20 @@ void PspGe::execute_command(PspBus& bus, GeListState& list, uint8_t cmd, uint32_
         case 0xDE:
             depth_func_ = arg & 0x07U;
             break;
+        case 0xD4:
+            scissor_tl_ = arg;
+            break;
+        case 0xD5:
+            scissor_br_ = arg;
+            break;
         case 0xDF:
             blend_mode_ = arg;
+            break;
+        case 0xE0:
+            blend_fix_src_ = arg;
+            break;
+        case 0xE1:
+            blend_fix_dst_ = arg;
             break;
         case 0xE7:
             depth_write_disable_ = (arg & 1U) != 0U;
@@ -469,6 +546,7 @@ void PspGe::execute_command(PspBus& bus, GeListState& list, uint8_t cmd, uint32_
         // Block transfer (sceGuCopyImage)
         case 0xEA:
             execute_block_transfer(bus, arg);
+            ++tex_generation_;
             break;
         case 0xEB:
             xfer_src_ = (xfer_src_ & 0xFF000000U) | (arg & 0x00FFFFFFU);
@@ -503,7 +581,41 @@ void PspGe::decode_texture(const PspBus& bus, dragon::gpu3d::Texture2D& out_tex)
     const uint32_t w = std::clamp(tex_width_, 1U, 512U);
     const uint32_t h = std::clamp(tex_height_, 1U, 512U);
     const uint32_t stride = (tex_buf_width_ != 0U) ? tex_buf_width_ : w;
-    decoded_tex_.resize(static_cast<size_t>(w) * h);
+    out_tex.width = w;
+    out_tex.height = h;
+    out_tex.repeat_u = !tex_clamp_u_;
+    out_tex.repeat_v = !tex_clamp_v_;
+
+    const bool indexed = tex_format_ == 4U || tex_format_ == 5U;
+    const TextureKey key{tex_addr_,
+                         stride,
+                         w,
+                         h,
+                         tex_format_,
+                         indexed ? palette_generation_ : 0U,
+                         indexed ? clut_format_ : 0U,
+                         tex_swizzled_};
+    for (const auto& entry : texture_cache_) {
+        if (entry.generation == tex_generation_ && entry.key == key) {
+            out_tex.rgba = entry.texels.data();
+            return;
+        }
+    }
+
+    CachedTexture& slot = texture_cache_[next_cache_slot_];
+    next_cache_slot_ = (next_cache_slot_ + 1U) % kTextureCacheSize;
+    slot.key = key;
+    slot.generation = tex_generation_;
+    slot.texels.resize(static_cast<size_t>(w) * h);
+    ++textures_decoded_;
+
+    // CLUTFORMAT: index = ((raw >> shift) & mask) | (start * 16)
+    const uint32_t clut_shift = (clut_format_ >> 2U) & 0x1FU;
+    const uint32_t clut_mask = (clut_format_ >> 8U) & 0xFFU;
+    const uint32_t clut_start = ((clut_format_ >> 16U) & 0x1FU) << 4U;
+    const auto lookup = [&](uint32_t raw) noexcept {
+        return clut_rgba_[(((raw >> clut_shift) & clut_mask) | clut_start) & 0xFFU];
+    };
 
     auto read_tex_byte = [&](uint32_t byte_x, uint32_t y, uint32_t row_bytes) -> uint8_t {
         if (!tex_swizzled_) {
@@ -556,26 +668,21 @@ void PspGe::decode_texture(const PspBus& bus, dragon::gpu3d::Texture2D& out_tex)
                     const uint32_t rb = std::max(1U, stride / 2U);
                     const uint8_t b = read_tex_byte(x >> 1U, y, rb);
                     const uint8_t idx = (x & 1U) ? ((b >> 4U) & 0x0FU) : (b & 0x0FU);
-                    rgba = clut_rgba_[idx];
+                    rgba = lookup(idx);
                     break;
                 }
                 case 5: {  // T8 (8-bit indexed)
-                    const uint8_t idx = read_tex_byte(x, y, stride);
-                    rgba = clut_rgba_[idx];
+                    rgba = lookup(read_tex_byte(x, y, stride));
                     break;
                 }
                 default:
                     break;
             }
-            decoded_tex_[static_cast<size_t>(y) * w + x] = rgba;
+            slot.texels[static_cast<size_t>(y) * w + x] = rgba;
         }
     }
 
-    out_tex.rgba = decoded_tex_.data();
-    out_tex.width = w;
-    out_tex.height = h;
-    out_tex.repeat_u = !tex_clamp_u_;
-    out_tex.repeat_v = !tex_clamp_v_;
+    out_tex.rgba = slot.texels.data();
 }
 
 void PspGe::draw_primitive(PspBus& bus, uint32_t prim_type, uint32_t vertex_count) {
@@ -709,15 +816,24 @@ void PspGe::draw_primitive(PspBus& bus, uint32_t prim_type, uint32_t vertex_coun
             mul_mat4_vec4(world_mtx_, p0, p1);
             mul_mat4_vec4(view_mtx_, p1, p2);
             mul_mat4_vec4(proj_mtx_, p2, p3);
-            v.x = p3[0];
-            v.y = p3[1];
-            v.z = p3[2];
-            v.w = (std::fabs(p3[3]) < 1e-6f) ? 1.0f : p3[3];
+            const float w = (std::fabs(p3[3]) < 1e-6f) ? 1.0f : p3[3];
+            // Apply the GE viewport and screen offset while still in clip space,
+            // expressed relative to the rasterizer's full-screen viewport:
+            //   screen.x = ndc.x * xscale + xcenter - offset_x
+            //   depth    = (ndc.z * zscale + zcenter) / 65535
+            constexpr float kHalfW = static_cast<float>(kScreenWidth) * 0.5f;
+            constexpr float kHalfH = static_cast<float>(kScreenHeight) * 0.5f;
+            v.x = p3[0] * (vp_xscale_ / kHalfW) + w * ((vp_xcenter_ - offset_x_) / kHalfW - 1.0f);
+            v.y = -p3[1] * (vp_yscale_ / kHalfH) + w * (1.0f - (vp_ycenter_ - offset_y_) / kHalfH);
+            v.z =
+                p3[2] * (vp_zscale_ * 2.0f / 65535.0f) + w * (vp_zcenter_ * 2.0f / 65535.0f - 1.0f);
+            v.w = w;
         }
         return v;
     };
 
-    std::vector<dragon::gpu3d::Vertex3D> verts;
+    auto& verts = vertex_scratch_;
+    verts.clear();
     verts.reserve(vertex_count);
     for (uint32_t i = 0; i < vertex_count; ++i) {
         uint32_t idx = i;
@@ -731,6 +847,12 @@ void PspGe::draw_primitive(PspBus& bus, uint32_t prim_type, uint32_t vertex_coun
         vaddr_ += vertex_count * vstride;
     else
         iaddr_ += vertex_count * ((idx_fmt == 1U) ? 1U : 2U);
+
+    const int32_t scissor_x = static_cast<int32_t>(scissor_tl_ & 0x3FFU);
+    const int32_t scissor_y = static_cast<int32_t>((scissor_tl_ >> 10U) & 0x3FFU);
+    gpu3d_.set_scissor({scissor_x, scissor_y,
+                        static_cast<int32_t>(scissor_br_ & 0x3FFU) - scissor_x + 1,
+                        static_cast<int32_t>((scissor_br_ >> 10U) & 0x3FFU) - scissor_y + 1});
 
     // Clear mode fast-path (GU_CLEAR_COLOR_BUFFER_BIT=1, STENCIL=2, DEPTH=4)
     if (clear_mode_) {
@@ -793,10 +915,11 @@ void PspGe::draw_primitive(PspBus& bus, uint32_t prim_type, uint32_t vertex_coun
         }
     }
     if (alpha_blend_enable_) {
-        state.blend = dragon::gpu3d::BlendMode::AlphaBlend;
+        apply_blend_func(blend_mode_, blend_fix_src_, blend_fix_dst_, state);
     }
     if (alpha_test_enable_) {
         state.alpha_test_ref = alpha_test_ref_;
+        state.discard_zero_alpha = true;
     }
 
     dragon::gpu3d::Texture2D tex{};
@@ -1017,6 +1140,24 @@ void PspGe::save_state(dragon::StateWriter& w) const {
     w.write_bool(has_ge_drawn_);
 }
 
+void PspGe::save_extended_state(dragon::StateWriter& w) const {
+    w.write_u32(blend_fix_src_);
+    w.write_u32(blend_fix_dst_);
+    w.write_u32(scissor_tl_);
+    w.write_u32(scissor_br_);
+}
+
+bool PspGe::load_extended_state(dragon::StateReader& r) {
+    uint32_t fix_src = 0, fix_dst = 0, tl = 0, br = 0;
+    if (!r.read_u32(fix_src) || !r.read_u32(fix_dst) || !r.read_u32(tl) || !r.read_u32(br))
+        return false;
+    blend_fix_src_ = fix_src;
+    blend_fix_dst_ = fix_dst;
+    scissor_tl_ = tl;
+    scissor_br_ = br;
+    return true;
+}
+
 bool PspGe::load_state(dragon::StateReader& r) {
     uint32_t display_top_addr = 0, display_buf_width = 0, display_pixel_format = 0;
     if (!r.read_u32(display_top_addr) || !r.read_u32(display_buf_width) ||
@@ -1152,7 +1293,10 @@ bool PspGe::load_state(dragon::StateReader& r) {
     tex_clamp_u_ = tex_clamp_u;
     tex_clamp_v_ = tex_clamp_v;
     clut_addr_ = clut_addr;
-    clut_format_ = clut_format;
+    // Older states stored only the format bits; restore the default index mask.
+    clut_format_ = (clut_format <= 3U) ? (clut_format | 0xFF00U) : clut_format;
+    ++tex_generation_;
+    ++palette_generation_;
     std::memcpy(clut_rgba_.data(), clut_blob.data(), clut_blob.size());
     xfer_src_ = xfer_src;
     xfer_src_w_ = xfer_src_w;

@@ -1,10 +1,8 @@
 # Tasks 008: Paridad de Plataformas, Refactor Studio, 3D/PS1, CI y Rendimiento (Fase 1 — Bloque C / P1–P2)
 
 > **Spec Asociada:** [Spec 008](spec.md)
-> **Estado:** EN PROGRESO — Fase C1 iniciada el 2026-12-22. Tareas **1.1** (`PlatformDescriptor` /
-> `PlatformRegistry`), **1.2** (paridad NDS/PSP/PS1 en Studio) y **1.3** (rutas personales,
-> workflows, scripts y código muerto) cerradas. Siguiente: **2.1** (formato único `FALLBACK`
-> en 10/10 consolas). Base previa marcada `[x]`.
+> **Estado:** IMPLEMENTADA salvo una validación bloqueada (2026-12-26): el E2E de PS1 de
+> **3.3** necesita discos comerciales que no hay en esta máquina. Base previa marcada `[x]`.
 
 ---
 
@@ -43,58 +41,68 @@
 
 ## Fase C2: Observabilidad (`FALLBACK`, `report.toml`), Decoder `R3000A` y Runtimes Limpios (P1)
 
-- [ ] **2.1 Formato único `FALLBACK` en 10/10 consolas**
-  - [ ] Estandarizar `FALLBACK` en `stderr` en `{sms,pce,md,nds,psp,ps1}/runtime/src/bus.cpp`.
-  - [ ] Actualizar parser unificado en `studio/src/pipeline.cpp:1785-1839` + test unitario.
-- [ ] **2.2 `common/report_writer` (`report.toml` en 10/10 recompiladores)**
-  - [ ] Crear `common/report_writer` e integrarlo en `smsrecomp`, `pcerecomp`, `ndsrecomp`, `psprecomp`, `psxrecomp`.
-- [ ] **2.3 Aislamiento de perfil `R3000A` en `common/mips/src/decoder.cpp`**
-  - [ ] Bloquear fuga de opcodes Allegrex/VFPU (`:108-112, 126-130, 170-180, 476-487, 602-633`) cuando `profile == MipsProfile::R3000A` + tests en `dragon_mips_tests`.
-- [ ] **2.4 Opciones de emisor y limpieza de estado `static`**
-  - [ ] Honrar `config.split_every` y `config.interpreter_only` en `{nds,psp,ps1}/recompiler/src/emitter.cpp`.
-  - [ ] Eliminar `static` mutables en `gba/runtime/src/runtime.cpp:129`, `psp/runtime/src/hle.cpp:572`, `common/src/log.cpp:8`.
-  - [ ] Añadir límite de profundidad IRQ en `md_runtime_dispatch`.
+- [x] **2.1 Formato único `FALLBACK` en 10/10 consolas** *(2026-12-26)*
+  - [x] Registro único en `common/include/dragon/fallback.h` (`FALLBACK bank=BB addr=$XXXX from=$XXXX [mode=MM]` en espacios banqueados, `FALLBACK addr=$XXXXXXXX from=$XXXXXXXX [mode=MM]` en lineales). Lo emiten los **10** runtimes, una vez por destino; NDS/PSP/PS1 no imprimían nada y MD solo guardaba una lista en memoria. Todos exponen `fallback_count()`.
+  - [x] Parser único en `Pipeline::parse_fallback_line` (acepta además las tres grafías antiguas) + validación y sintaxis de `[[entry_points]]` por plataforma (NDS/PSP/PS1 no existían), con tests en `dragon_common_tests` y `studio_unit_tests`. `ndsrecomp` respeta ahora la clave `thumb`.
+- [x] **2.2 `common/report_writer` (`report.toml` en 10/10 recompiladores)** *(2026-12-26)*
+  - [x] Creado e integrado en `smsrecomp`, `pcerecomp`, `ndsrecomp`, `psprecomp`, `psxrecomp`. Los otros cinco conservan su escritor propio.
+- [x] **2.3 Aislamiento de perfil `R3000A` en `common/mips/src/decoder.cpp`** *(2026-12-26)*
+  - [x] Lista blanca MIPS I + COP0/COP2 al final de `decode_mips`; barrido exhaustivo del espacio de opcodes en `dragon_mips_tests`.
+- [x] **2.4 Opciones de emisor y limpieza de estado `static`** *(2026-12-26)*
+  - [x] `config.split_every` y `config.interpreter_only` honrados en los emisores de NDS/PSP/PS1 (Studio ya ofrece la reparación a intérprete en las 12 entradas).
+  - [x] Sin `static` mutables: `irq_depth` es del `Bus` GBA, `logged_once` de `PspHle` y `g_min_level` es `std::atomic`.
+  - [x] Límite de 8 interrupciones anidadas en MD (la interrupción queda pendiente), con test.
 
 ---
 
 ## Fase C3: `SoftGpu3d`, `PspGe` y Completitud de PS1 (P1/P2)
 
-- [ ] **3.1 Fixes y optimizaciones de `SoftGpu3d` (`common/gpu3d/src/soft_gpu3d.cpp`)**
-  - [ ] Fix `out_a == 0` en `BlendMode::Opaque` (`:295`), recorte por `viewport_`/scissor (`:217-224`), regla top-left fill (`:243-245`), interpolación perspective-correct de color (`:267-270`).
-  - [ ] Optimizar `rasterize_clipped` (`:235-333`): edge stepping incremental, enteros fijos y máscara potencia-de-2 en `wrap_coord`.
-  - [ ] Tests en `dragon_gpu3d_tests`.
-- [ ] **3.2 Fixes y optimizaciones de `PspGe` (`psp/runtime/src/ge.cpp`)**
-  - [ ] Aplicar `vp_xscale_/yscale_/zscale_/xcenter_/ycenter_/zcenter_` (`0x42..0x47`), `offset_x_/y_` (`0x4C/0x4D`), `blend_mode_` (`0xDF`), `CLUTFORMAT` (`0xC5` shift/mask/start), scissor (`0xD4/0xD5`) y validar `list_id >= 0`.
-  - [ ] Reutilizar `std::vector<Vertex3D>` y añadir caché/dirty-flag de texturas en `decode_texture()` (`:500-577, 718`).
-  - [ ] Tests en `psp_ge_unit_tests`.
+- [x] **3.1 Fixes y optimizaciones de `SoftGpu3d` (`common/gpu3d/src/soft_gpu3d.cpp`)**
+  - [x] Fix `out_a == 0` en `BlendMode::Opaque` (`:295`), recorte por `viewport_`/scissor (`:217-224`), regla top-left fill (`:243-245`), interpolación perspective-correct de color (`:267-270`).
+  - [x] Optimizar `rasterize_clipped` (`:235-333`): edge stepping incremental, enteros fijos y máscara potencia-de-2 en `wrap_coord`.
+  - [x] Tests en `dragon_gpu3d_tests`.
+  - Nota (2026-12-26): aristas en punto fijo 28.4 con regla top-left, scissor nuevo (`set_scissor`), recorte contra una guard band para que las coordenadas no desborden y `discard_zero_alpha` para la transparencia de color 0 de NDS. En un microbenchmark local el coste por frame baja un 7 % con textura y perspectiva y un 30 % con color plano y rechazos de profundidad.
+- [x] **3.2 Fixes y optimizaciones de `PspGe` (`psp/runtime/src/ge.cpp`)**
+  - [x] Aplicar `vp_xscale_/yscale_/zscale_/xcenter_/ycenter_/zcenter_` (`0x42..0x47`), `offset_x_/y_` (`0x4C/0x4D`), `blend_mode_` (`0xDF`), `CLUTFORMAT` (`0xC5` shift/mask/start), scissor (`0xD4/0xD5`) y validar `list_id >= 0`.
+  - [x] Reutilizar `std::vector<Vertex3D>` y añadir caché/dirty-flag de texturas en `decode_texture()` (`:500-577, 718`).
+  - [x] Tests en `psp_ge_unit_tests`.
+  - Nota (2026-12-26): la mezcla usa factores y ecuaciones genéricos (`BlendMode::Factors`); el scissor y los colores fijos se guardan al final del save state para que los estados anteriores sigan cargando. Verificado solo con tests sintéticos: ningún juego comercial disponible localmente pasa de la pantalla en negro en modo headless, ni antes ni después.
 - [ ] **3.3 Ampliación de PS1 (`Ps1BiosHle` y `Ps1Cdrom`)**
-  - [ ] Implementar tabla `C(xx)`, heap/threads/events/RCnt en `ps1/runtime/src/bios_hle.cpp`.
-  - [ ] Implementar secuencia `INT3→INT1`/`INT2` y soporte XA-ADPCM/CDDA en `ps1/runtime/src/cdrom.cpp`.
+  - [x] Implementar tabla `C(xx)`, heap/threads/events/RCnt en `ps1/runtime/src/bios_hle.cpp`.
+  - [x] Implementar secuencia `INT3→INT1`/`INT2` y soporte XA-ADPCM/CDDA en `ps1/runtime/src/cdrom.cpp`.
   - [ ] Tests unitarios + validación E2E (solo lectura) con 2 juegos comerciales PS1 si disponibles localmente.
+  - Nota (2026-12-26): hechas la tabla `C(xx)`, el heap, los hilos (`ChangeTh` también desde código recompilado), eventos con callback, root counters, respuestas CD en dos tiempos, XA-ADPCM (con remuestreo lineal, no el filtro zigzag del hardware) y CDDA con tabla de pistas del `.cue`. El runtime sigue sin entregar excepciones de CPU: las cadenas de `SysEnqIntRP` se registran pero no se ejecutan. **Pendiente y bloqueado**: la validación E2E con 2 juegos comerciales, porque no hay discos de PS1 en esta máquina.
 
 ---
 
 ## Fase C4: Cierre de Spec 003 (P1)
 
-- [ ] **4.1 Extender `--verify` lock-step a GB, GBA, SMS, PCE, MD, NDS, PSP y PS1**
-  - [ ] Exponer `fallback_count()` público y modo `--verify` en los 8 runtimes restantes.
-- [ ] **4.2 Tests Nivel 0 y configs TOML curados**
-  - [ ] Añadir tests sintéticos E2E Nivel 0 en GB y GBA (`specs/003-ci-e2e-verificacion/tasks.md` 3.3–3.4).
-  - [ ] Añadir configs TOML curados para títulos verificados de consolas pendientes y actualizar `specs/003-ci-e2e-verificacion/tasks.md`.
+- [x] **4.1 Extender `--verify` lock-step a GB, GBA, SMS, PCE, MD, NDS, PSP y PS1** *(2026-12-26)*
+  - [x] Exponer `fallback_count()` público y modo `--verify` en los 8 runtimes restantes.
+  - Nota: comparación común en `common/include/dragon/verify.h`; `--max-fallbacks N` declara el presupuesto de ADR-008 (0 por defecto). GB y GBA llevan el intérprete al mismo ciclo en el que paró el código recompilado; los otros seis comparan por número de frames. De paso se corrigió un fallo real: en GB recompilado, el paro de `--headlessframes` lo borraba la siguiente interrupción VBlank y la ejecución seguía (una prueba de 3 frames ejecutó 289).
+- [x] **4.2 Tests Nivel 0 y configs TOML curados** *(2026-12-26)*
+  - [x] Añadir tests sintéticos E2E Nivel 0 en GB y GBA (`specs/003-ci-e2e-verificacion/tasks.md` 3.3–3.4).
+  - [x] Añadir configs TOML curados para títulos verificados de consolas pendientes y actualizar `specs/003-ci-e2e-verificacion/tasks.md`.
+  - Nota: solo se añaden configs de lo que pasa `--verify` con ROM real: `sms/games/alexkidd_mw` (1800 frames) y `md/games/sixpak` (300 frames). Los tres juegos de GB probados (Kirby's Dream Land, Castlevania: The Adventure, Catrap), Sonic y Alex Kidd in Shinobi World (SMS), 6-Pak a partir de 900 frames y 688 Attack Sub a 300 divergen en RAM; sin diagnosticar. GBA, PCE, NDS, PSP y PS1 no se probaron con juegos reales.
+  - **Actualización 2026-12-26 (diagnosticadas).** Cinco causas; cuatro cerradas con un CTest cada una: los timers de GB que el código recompilado no avanzaba, `--verify` comparando basura muerta de la pila, el retardo de EI que los emisores ignoraban en SMS, cuatro fallos de Genesis (tabla de ciclos de JMP/JSR sin compartir, poll con PC obsoleto, plazo de poll deslizante, fallbacks sin poll) y el plazo de poll de SMS, que `Bus::sync_hardware()` reseteaba desde cualquier acceso de I/O. Pasan ahora Castlevania: The Adventure, Catrap y Kirby's Dream Land (GB, 900 frames), Sonic The Hedgehog, Alex Kidd in Miracle World y Alex Kidd in Shinobi World (SMS, 1800), 688 Attack Sub y 6-Pak (Genesis, 900). No queda ninguna divergencia abierta entre los juegos probados. Detalle en `specs/003-ci-e2e-verificacion/tasks.md`. GBA, PCE, NDS, PSP y PS1 siguen sin probarse con juegos reales.
 
 ---
 
 ## Fase C5: Optimizaciones de Rendimiento y `common/frontend` (P2)
 
-- [ ] **5.1 Caché de Biblioteca en Studio UI (`studio/src/library_view.cpp:263-265`)**
-  - [ ] Cachear `ready_state` y ruta ejecutable en `LibraryEntry` (actualizar solo al cargar/modificar o pulsar "Refrescar").
-- [ ] **5.2 Caché incremental `.o` en `Pipeline` (`studio/src/pipeline.cpp:600-624, 1636`)**
-  - [ ] Emitir fuentes a directorio staging y escribir solo `.c`/`.h` modificados para preservar `.o` vigentes.
-- [ ] **5.3 Disc I/O persistente y caché LRU CSO (`psp/runtime/src/loader.cpp:454`, `ps1/runtime/src/loader.cpp:277`)**
-  - [ ] Mantener `std::ifstream` persistente + caché LRU de bloques CSO descomprimidos.
-- [ ] **5.4 Despacho nativo rápido y PSP resume-entries**
-  - [ ] Reemplazar `std::unordered_map` por tabla plana ordenada + caché directa de 4096 entradas en MD, NDS, PSP y PS1.
-  - [ ] Implementar tabla de resume-entries nativos en `psp/recompiler/src/emitter.cpp` + `psp/runtime/src/runtime.cpp` (según `.orchestrator/research/psp-lifecycle-runtime.md`).
-- [ ] **5.5 Extraer `common/frontend` (`dragon::SdlHost`)**
-  - [ ] Crear `common/frontend/` con ventana, VSync, aspecto F8, CRT F9, fullscreen F11, save states F5/F7 + slots 0–9, audio stream, gamepads y CLI flags.
-  - [ ] Migrar los 10 `*/runtime/src/frontend.cpp` sobre `dragon::SdlHost` y verificar CTests + arranque sin regresiones.
+- [x] **5.1 Caché de Biblioteca en Studio UI (`studio/src/library_view.cpp:263-265`)** *(2026-12-26)*
+  - [x] Cachear `ready_state` y ruta ejecutable en `LibraryEntry` (actualizar solo al cargar/modificar o pulsar "Refrescar").
+- [x] **5.2 Caché incremental `.o` en `Pipeline` (`studio/src/pipeline.cpp:600-624, 1636`)**
+  - [x] Emitir fuentes a directorio staging y escribir solo `.c`/`.h` modificados para preservar `.o` vigentes.
+  - Nota: `sync_generated_sources` sustituye solo los ficheros que cambian y borra los que ya no se emiten; `build.stamp` descarta los `.o` si cambian el compilador, el nivel de optimización o las cabeceras del runtime.
+- [x] **5.3 Disc I/O persistente y caché LRU CSO (`psp/runtime/src/loader.cpp:454`, `ps1/runtime/src/loader.cpp:277`)**
+  - [x] Mantener `std::ifstream` persistente + caché LRU de bloques CSO descomprimidos.
+  - Nota: `common/include/dragon/disc_file.h` (`DiscFiles`, `BlockCache`); unos 1 MiB de bloques CSO descomprimidos. Comprobado con tests sintéticos, sin medición con discos reales.
+- [x] **5.4 Despacho nativo rápido y PSP resume-entries**
+  - [x] Reemplazar `std::unordered_map` por tabla plana ordenada + caché directa de 4096 entradas en MD, NDS, PSP y PS1.
+  - [x] Implementar tabla de resume-entries nativos en `psp/recompiler/src/emitter.cpp` + `psp/runtime/src/runtime.cpp` (según `.orchestrator/research/psp-lifecycle-runtime.md`).
+  - Nota: tabla en `common/include/dragon/dispatch_table.h`. Los resume-entries se emiten tras `syscall` y tras las llamadas que pueden bloquear o ceder el hilo (directa o transitivamente, incluidas las indirectas); no en los saltos hacia atrás que agotan el presupuesto de ciclos. Probado con un programa sintético; sin verificar en un juego de PSP real.
+- [x] **5.5 Extraer `common/frontend` (`dragon::SdlHost`)** *(2026-12-26)*
+  - [x] Crear `common/frontend/` con ventana, VSync, aspecto F8, CRT F9, fullscreen F11, save states F5/F7 + slots 0–9, audio stream, gamepads y CLI flags.
+  - [x] Migrar los 10 `*/runtime/src/frontend.cpp` sobre `dragon::SdlHost` y verificar CTests + arranque sin regresiones.
+  - Nota: `SdlHost` en `common/frontend`, flags comunes en `common/include/dragon/host_options.h`, test `dragon_sdl_host_tests` con los drivers *dummy* de SDL. PSP y PS1 ganan F8, `--no-aspect` y `--state-slot`; de paso se corrige el filtro CRT de GB/GBA, que oscurecía los canales equivocados. Cada `*_runner` arranca y sale con SIGINT bajo los drivers *dummy* y Studio compila y enlaza un juego de SMS. Sin verificar: uso interactivo en una pantalla real (imagen, sonido, teclas, mandos) y la compilación Windows/MinGW.

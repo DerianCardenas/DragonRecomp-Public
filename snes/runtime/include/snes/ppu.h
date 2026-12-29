@@ -60,6 +60,9 @@ public:
     const std::array<uint16_t, kCgramColorCount>& cgram() const noexcept { return cgram_; }
     std::array<uint16_t, kCgramColorCount>& cgram() noexcept { return cgram_; }
     uint16_t read_cgram_color(uint8_t index) const noexcept { return cgram_[index]; }
+    void write_oam_byte(uint16_t index, uint8_t value) noexcept {
+        oam_[index % oam_.size()] = value;
+    }
     void write_cgram_color(uint8_t index, uint16_t bgr555) noexcept {
         cgram_[index] = static_cast<uint16_t>(bgr555 & 0x7FFFU);
     }

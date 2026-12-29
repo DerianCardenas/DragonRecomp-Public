@@ -6,6 +6,84 @@ Hoja de ruta oficial de expansión de **DragonRecomp** sobre la plataforma conso
 
 ---
 
+## Orden de trabajo vigente (acordado 2026-12-26)
+
+Se cierra **una familia entera antes de pasar a la siguiente**, y dentro de cada
+familia no queda nada abierto al pasar de fase. Este orden manda sobre las fases
+históricas de más abajo, que describen cómo se *construyó* cada consola y están
+cumplidas hasta 3.1.
+
+**A) Nintendo clásico y portátil — NES, SNES, GB, GBC, GBA → B) SEGA — SMS/GG,
+Genesis (+ PCE) → C) NDS → D) PSP y PS1 → E) N64 (Spec 009).**
+
+### Fase A — NES, SNES, GB, GBC, GBA
+
+| # | Pendiente | Consolas | Estado |
+|---|---|---|---|
+| A1 | Divergencias de `--verify`: Metroid Zero Mission (`IWRAM+0x2`) y Metroid Fusion (`EWRAM+0x8`) | GBA | en curso |
+| A2 | Contrato nativo de GB (Spec 003 §6.3) | GB | desbloqueado: ya hay 3 configs de GB curados |
+| A3 | Contratos nativos de GBC y GBA (Spec 003 §6.4) | GBC, GBA | falta config curado; GBA ya es viable |
+| A4 | Contrato `interpreter_only` de Emerald como test (Spec 003 §6.5) | GBA | abierto |
+| A5 | Suites de test ROMs: blargg/mooneye, `gba-suite`, SNES públicas + runners y `add_test` (Spec 003 §4.2–4.5) | GB, GBA, SNES | **bloqueado: faltan las ROMs públicas** |
+| A6 | ADSR del SPC700 y timing del APU de GB con ROMs de audio (Spec 003 §9.3) | SNES, GB | **bloqueado por A5** |
+| A7 | `--verify` extendido a audio y registros PPU/IO (Spec 003 §5.3) | las 5 | abierto |
+| A8 | Heurístico determinista de `interpreter_only` (Spec 003 §9.1) | las 5 | abierto |
+| A9 | Studio usando el mismo resolver de ROMs (Spec 003 §1.5) | todas | abierto |
+| A10 | Studio descarta los fallbacks de los bancos FastROM `$80–$FF` | SNES | abierto (anterior a la Spec 008) |
+| A11 | Plazo de poll deslizante en GB, solo desde la ruta de poll | GB | sin evidencia; cerrar o descartar |
+| A12 | Overlay de controles verificado en pantalla (Spec 011 §6.6) | NES, SNES, GB, GBA | **necesita a una persona delante** |
+
+### Fase B — SEGA: SMS/GG y Genesis (+ PCE)
+
+PC Engine no es de SEGA —es NEC/Hudson— pero es la otra consola de 8/16 bits que
+queda, así que viaja en esta fase salvo que se decida otra cosa.
+
+| # | Pendiente | Consolas | Estado |
+|---|---|---|---|
+| B1 | `--verify` con juegos reales | PCE | **bloqueado: no hay medios de PCE en la máquina** |
+| B2 | Overlay de controles verificado en pantalla (Spec 011 §6.6) | SMS/GG, Genesis, PCE | necesita a una persona delante |
+| B3 | Poll tras fallback en el emisor de SMS, revertido | SMS | candidato si aparece otro juego con la misma divergencia |
+
+Las cinco causas de divergencia de GB, SMS y Genesis quedaron cerradas el
+2026-12-26; no hay ninguna abierta en SMS ni Genesis.
+
+### Fase C — NDS
+
+| # | Pendiente | Consolas | Estado |
+|---|---|---|---|
+| C1 | Divergencia de `--verify`: Pokémon Mystery Dungeon (`main RAM+0xDF704`), determinista | NDS | abierto |
+| C2 | `--verify` no alinea por ciclo: el frame acaba en espera de vblank, no en presupuesto de ciclos | NDS | abierto; hace falta otro criterio de parada |
+| C3 | Overlay de controles verificado en pantalla | NDS | necesita a una persona delante |
+
+### Fase D — PSP y PS1
+
+| # | Pendiente | Consolas | Estado |
+|---|---|---|---|
+| D1 | Divergencia de `--verify`: Bomberman (`RAM+0x8000F0`), determinista; `00` contra `CC` huele a relleno sin inicializar | PSP | abierto |
+| D2 | `--verify` no alinea por ciclo, igual que C2 | PSP, PS1 | abierto |
+| D3 | `Ps1BiosHle` y `Ps1Cdrom`: tabla `C(xx)`, heap/threads/events/RCnt, `INT3→INT1`/`INT2`, XA-ADPCM/CDDA (Spec 008 §3.3) | PS1 | abierto |
+| D4 | Validación E2E con 2 juegos comerciales (Spec 008 §3.3) | PS1 | **bloqueado: no hay discos de PS1 en la máquina** |
+| D5 | El runtime no entrega excepciones de CPU | PS1 | abierto |
+| D6 | Overlay de controles verificado en pantalla | PSP, PS1 | necesita a una persona delante |
+
+### Fase E — N64
+
+Las 34 tareas de la Spec 009. Su compuerta §1.1 pedía las Specs 006, 007 y 008
+completas; la 008 está en 61/63 y lo que le falta es D3 y D4, así que la
+compuerta depende de la Fase D. No se empieza antes: si `--verify` todavía miente
+en alguna consola, construir la siguiente encima multiplica lo que habrá que
+rehacer.
+
+### Transversal, sin fase
+
+- **MinGW / Windows sin verificar** en los 46 commits de `feats-and-fixes-2026`:
+  no hay compilador cruzado en esta máquina; el CI lo cubre al pushear.
+- **Nada se ha visto en pantalla real** —imagen, sonido, teclas, mandos— en todo
+  lo fusionado: los ejecutables solo se han arrancado con los drivers *dummy* de
+  SDL.
+
+---
+
 ## Flujo de Trabajo Estándar por Consola
 
 Cada consola nueva se desarrolla siguiendo estrictamente este ciclo para mantener `main` estable en todo momento:

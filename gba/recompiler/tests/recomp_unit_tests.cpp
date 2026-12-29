@@ -9,6 +9,7 @@
 #include "gba/bus.h"
 #include "gba/cartridge.h"
 #include "gba/cpu_state.h"
+#include "gba/cycles.h"
 #include "gba/interpreter.h"
 #include "gba/runtime.h"
 #include "gbarecomp/disassembler.h"
@@ -303,12 +304,109 @@ void test_demote_consecutive_learned_entry_points() {
     assert(fn->instructions.size() == 4U);
 }
 
+void test_mul_emitter_cycles_match_interpreter() {
+    // Emitted MUL/MLA and multiply-long cost used to be a literal the
+    // interpreter didn't share (3 vs 2, 4 vs 3): --verify couldn't see the
+    // drift directly (it only compares memory), but it let the two paths
+    // reach the same cycle count at different logical points, flipping a
+    // timing-sensitive flag's sampled value (specs/003, Metroid: Zero
+    // Mission IWRAM+0xC78). Both now read dragon::gba::kMulCycles /
+    // kMulLongCycles (gba/cycles.h); assert the emitted literal still is
+    // that constant, so a one-sided edit of either copy fails here first.
+    std::vector<uint8_t> rom(0x1000, 0x00U);
+    write32_le(rom, 0x00, 0xEA00002EU);  // B 0x080000C0
+    // 0x080000C0: MUL R2,R0,R1 ; UMULL R4,R5,R0,R1 ; BX LR
+    write32_le(rom, 0xC0, 0xE0020190U);
+    write32_le(rom, 0xC4, 0xE0854190U);
+    write32_le(rom, 0xC8, 0xE12FFF1EU);
+
+    dragon::GameConfig config;
+    config.name = "GbaMulCyclesTest";
+    config.platform = "gba";
+
+    const auto cfg = dragon::gbarecomp::disassemble_gba(rom, config);
+    const auto gen = dragon::gbarecomp::emit_c99(cfg, config);
+
+    const std::string mul_cycles =
+        "cpu->cycles += " + std::to_string(dragon::gba::kMulCycles) + "U;";
+    const std::string mul_long_cycles =
+        "cpu->cycles += " + std::to_string(dragon::gba::kMulLongCycles) + "U;";
+    bool found_func = false;
+    for (const auto& chunk : gen.source_chunks) {
+        // The unconditional B at the entry point folds into the same
+        // function as its target: there is no separate func_080000C0_arm.
+        if (chunk.find("func_08000000_arm") == std::string::npos) {
+            continue;
+        }
+        found_func = true;
+        assert(chunk.find(mul_cycles) != std::string::npos);
+        assert(chunk.find(mul_long_cycles) != std::string::npos);
+    }
+    assert(found_func);
+}
+
+void test_swi_emitter_cycles_match_interpreter() {
+    // The emitted SWI case used to pay only the universal 1-cycle entry cost
+    // and skip the fixed 2-cycle SWI overhead the interpreter charges on top
+    // of cpu_handle_swi's own cost (cpu_handle_swi, both ARM and Thumb SWI
+    // cases: `cpu.cycles += 3ULL;` total). Undercounting every SWI by 2
+    // cycles compounds over a typical boot/decompression path and flips a
+    // timing-sensitive flag at --verify's comparison boundary (specs/003,
+    // Metroid: Zero Mission IWRAM+0xC78). Assert the emitted "+2U" fixed
+    // entry cost immediately precedes the gba_swi() call in both the ARM and
+    // the Thumb case, so a one-sided regression fails here first.
+    std::vector<uint8_t> rom(0x1000, 0x00U);
+    write32_le(rom, 0x00, 0xEA00002EU);  // B 0x080000C0
+    // 0x080000C0 (ARM): SWI 0x01 ; LDR R0,[PC,#4] ; BX R0 (-> Thumb 0x08000101)
+    write32_le(rom, 0xC0, 0xEF010000U);
+    write32_le(rom, 0xC4, 0xE59F0004U);
+    write32_le(rom, 0xC8, 0xE12FFF10U);
+    write32_le(rom, 0xD0, 0x08000101U);  // literal pool: Thumb target (bit 0 set)
+    // 0x08000100 (Thumb): SWI 0x01 ; BX LR
+    write16_le(rom, 0x100, 0xDF01U);
+    write16_le(rom, 0x102, 0x4770U);
+
+    dragon::GameConfig config;
+    config.name = "GbaSwiCyclesTest";
+    config.platform = "gba";
+
+    const auto cfg = dragon::gbarecomp::disassemble_gba(rom, config);
+    const auto gen = dragon::gbarecomp::emit_c99(cfg, config);
+
+    bool found_arm = false;
+    bool found_thumb = false;
+    for (const auto& chunk : gen.source_chunks) {
+        // The unconditional B at the entry point folds into the same
+        // function as its target: there is no separate func_080000C0_arm.
+        if (chunk.find("func_08000000_arm") != std::string::npos) {
+            found_arm = true;
+            const auto pos_swi = chunk.find("gba_swi(cpu, 1U);");
+            assert(pos_swi != std::string::npos);
+            const auto pos_cycles = chunk.rfind("cpu->cycles += 2U;", pos_swi);
+            assert(pos_cycles != std::string::npos);
+            assert(pos_swi - pos_cycles < 50U);
+        }
+        if (chunk.find("func_08000100_thumb") != std::string::npos) {
+            found_thumb = true;
+            const auto pos_swi = chunk.find("gba_swi(cpu, 1U);");
+            assert(pos_swi != std::string::npos);
+            const auto pos_cycles = chunk.rfind("cpu->cycles += 2U;", pos_swi);
+            assert(pos_cycles != std::string::npos);
+            assert(pos_swi - pos_cycles < 50U);
+        }
+    }
+    assert(found_arm);
+    assert(found_thumb);
+}
+
 }  // namespace
 
 int main() {
     test_multicase_disassembly_and_c99_emission();
     test_no_runaway_disassembly_on_data_and_padding();
     test_demote_consecutive_learned_entry_points();
+    test_mul_emitter_cycles_match_interpreter();
+    test_swi_emitter_cycles_match_interpreter();
     std::printf("All GBA recompiler unit tests passed.\n");
     return 0;
 }

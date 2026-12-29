@@ -28,6 +28,11 @@ public:
     void pop_stereo(int16_t* dst, size_t stereo_frames);
     size_t queued_frames() const;
 
+    // CD audio input (CD-DA and XA-ADPCM) at 44.1 kHz, mixed while SPUCNT bit 0
+    // is set. Holds at most one second; older frames are dropped.
+    static constexpr size_t kCdFrames = kSampleRate;
+    void push_cd_audio(const int16_t* stereo, size_t frames) noexcept;
+
     uint8_t* ram() noexcept { return ram_.data(); }
     const uint8_t* ram() const noexcept { return ram_.data(); }
 
@@ -60,6 +65,11 @@ private:
     std::array<Voice, kNumVoices> voices_{};
     int16_t main_vol_l_ = 0x3FFF;
     int16_t main_vol_r_ = 0x3FFF;
+    int16_t cd_vol_l_ = 0x3FFF;
+    int16_t cd_vol_r_ = 0x3FFF;
+    std::vector<int16_t> cd_ring_;
+    size_t cd_read_ = 0;
+    size_t cd_count_ = 0;  // frames
     uint16_t spucnt_ = 0;
     uint16_t spustat_ = 0;
     uint16_t transfer_addr_reg_ = 0;

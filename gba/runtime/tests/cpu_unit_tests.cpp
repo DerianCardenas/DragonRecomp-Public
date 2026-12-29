@@ -7,6 +7,7 @@
 #include "gba/bus.h"
 #include "gba/cartridge.h"
 #include "gba/cpu_state.h"
+#include "gba/cycles.h"
 #include "gba/interpreter.h"
 #include "gba/runtime.h"
 
@@ -66,11 +67,13 @@ void test_arm_alu_and_unaligned_loads() {
     // ADD R2, R0, R1, LSL #1  (E0802081) -> 25 + 34 = 59
     // SUBS R3, R1, R0         (E0513000) -> 17 - 25 = -8 (N=1, C=0)
     // MUL R4, R0, R1          (E0040190) -> 25 * 17 = 425
+    // UMULL R5, R6, R0, R1    (E0865190) -> 25 * 17 = 425 (RdLo=R5, RdHi=R6)
     write32_le(raw, 0xC0, 0xE3A00019U);
     write32_le(raw, 0xC4, 0xE3A01011U);
     write32_le(raw, 0xC8, 0xE0802081U);
     write32_le(raw, 0xCC, 0xE0513000U);
     write32_le(raw, 0xD0, 0xE0040190U);
+    write32_le(raw, 0xD4, 0xE0865190U);
 
     Cartridge cart = dragon::gba::parse_gba_rom_bytes(std::move(raw));
     Bus bus;
@@ -79,8 +82,8 @@ void test_arm_alu_and_unaligned_loads() {
     CpuState cpu{};
     dragon::gba::cpu_init(cpu, &bus);
 
-    // Step B 0x080000C0 + 5 instructions
-    for (int i = 0; i < 6; ++i) {
+    // Step B 0x080000C0 + 4 ALU instructions
+    for (int i = 0; i < 5; ++i) {
         dragon::gba::cpu_step(cpu);
     }
     assert(cpu.r[0] == 25U);
@@ -89,7 +92,22 @@ void test_arm_alu_and_unaligned_loads() {
     assert(cpu.r[3] == static_cast<uint32_t>(-8));
     assert(cpu.n != 0U);
     assert(cpu.c == 0U);
+
+    // MUL's cost must match dragon::gba::kMulCycles (gba/cycles.h), the
+    // constant the recompiler's emitter also reads: the two used to disagree
+    // (interpreter 3, emitted code 2), a drift --verify could not see on its
+    // own because it only compares memory, not cycle counts.
+    const uint64_t cycles_before_mul = cpu.cycles;
+    dragon::gba::cpu_step(cpu);
     assert(cpu.r[4] == 425U);
+    assert(cpu.cycles - cycles_before_mul == dragon::gba::kMulCycles);
+
+    // Same for UMULL against dragon::gba::kMulLongCycles.
+    const uint64_t cycles_before_umull = cpu.cycles;
+    dragon::gba::cpu_step(cpu);
+    assert(cpu.r[5] == 425U);
+    assert(cpu.r[6] == 0U);
+    assert(cpu.cycles - cycles_before_umull == dragon::gba::kMulLongCycles);
 
     // Test ARM7TDMI unaligned LDR, LDRH, LDRSH
     bus.write32(0x02000000U, 0x11223344U);
@@ -307,6 +325,34 @@ void test_dma_timers_and_saves() {
     std::filesystem::remove(state_path);
 }
 
+// --verify needs EWRAM and IWRAM to carry their guest base, or the dead-stack
+// window can never apply to them, and it needs a stack low-water mark to know
+// how far down the stack ever reached.
+void test_verify_regions_and_stack_floor() {
+    Bus bus;
+    const auto regions = bus.memory_regions();
+    assert(regions.size() >= 2U);
+    assert(std::strcmp(regions[0].name, "EWRAM") == 0);
+    assert(regions[0].base == 0x02000000U);
+    assert(regions[0].size == 0x40000U);
+    assert(std::strcmp(regions[1].name, "IWRAM") == 0);
+    assert(regions[1].base == 0x03000000U);
+    assert(regions[1].size == 0x8000U);
+
+    // Nothing sampled yet: the window stays empty so no byte is skipped.
+    assert(bus.stack_floor() == 0xFFFFFFFFU);
+    bus.note_stack(0x03007F00U);
+    assert(bus.stack_floor() == 0x03007F00U);
+    bus.note_stack(0x03007E00U);  // deeper: the mark follows it down
+    assert(bus.stack_floor() == 0x03007E00U);
+    bus.note_stack(0x03007FF0U);  // shallower: the mark stays where it was
+    assert(bus.stack_floor() == 0x03007E00U);
+    bus.note_stack(0x03000000U - 4U);  // below IWRAM: ignored
+    bus.note_stack(0x03008000U);       // past the end of IWRAM: ignored
+    bus.note_stack(0x02040000U);       // a stack moved to EWRAM: not this window
+    assert(bus.stack_floor() == 0x03007E00U);
+}
+
 }  // namespace
 
 int main() {
@@ -315,6 +361,7 @@ int main() {
     test_interworking_and_thumb_execution();
     test_bios_swi_hle();
     test_dma_timers_and_saves();
+    test_verify_regions_and_stack_floor();
     std::printf("All GBA CPU/Bus unit tests passed.\n");
     return 0;
 }

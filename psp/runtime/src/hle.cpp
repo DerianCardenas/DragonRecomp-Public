@@ -617,9 +617,7 @@ void PspHle::handle_syscall(PspRuntime& rt, PspCpuState& cpu, uint32_t code) {
     }
     if (!dispatch_nid(rt, cpu, it->second)) {
         // Unimplemented HLE function: return 0 cleanly so games don't crash on non-critical calls
-        static std::unordered_map<uint32_t, bool> logged_once;
-        if (!logged_once[it->second]) {
-            logged_once[it->second] = true;
+        if (logged_unimplemented_.insert(it->second).second) {
             const auto mod_it = syscall_to_module_.find(code);
             char msg[256];
             std::snprintf(msg, sizeof(msg),

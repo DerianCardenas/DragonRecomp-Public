@@ -1,15 +1,20 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <utility>
 #include <vector>
 
 #include "snes/bus.h"
 #include "snes/frontend.h"
+#include "snes/interpreter.h"
 #include "snes/ppu.h"
 
 namespace {
 
 using dragon::snes::Bus;
+using dragon::snes::cpu_init;
 using dragon::snes::Ppu;
 
 void test_vram_and_cgram_access() {
@@ -122,6 +127,11 @@ void test_mode1_and_bg3_priority() {
     ppu.write_register(0x0CU, 0x02U);       // BG34NBA: BG3 char base = $2000
     ppu.write_vram_word(0x2000U, 0x00FFU);  // bitplane 0 = 0xFF across line 0
 
+    // VOFS = -1: the first visible line is BG line 0.
+    ppu.write_register(0x0EU, 0xFFU);
+    ppu.write_register(0x0EU, 0xFFU);
+    ppu.write_register(0x12U, 0xFFU);
+    ppu.write_register(0x12U, 0xFFU);
     ppu.render_scanline(0U);
 
     // With BG3 priority bit set in Mode 1, BG3 Priority 1 should take precedence over BG1!
@@ -199,6 +209,9 @@ void test_mode7_affine_rendering() {
     ppu.write_register(0x1EU, 0x00U);
     ppu.write_register(0x1EU, 0x01U);  // M7D = 0x0100
 
+    // VOFS = -1: the first visible line is BG line 0.
+    ppu.write_register(0x0EU, 0xFFU);
+    ppu.write_register(0x0EU, 0xFFU);
     ppu.render_scanline(0U);
 
     const uint32_t pixel = ppu.framebuffer()[0];
@@ -211,6 +224,201 @@ void test_mode7_affine_rendering() {
     assert(b8 == 0U);
 
     std::printf("test_mode7_affine_rendering passed\n");
+}
+
+constexpr uint32_t kRed = 0xFF0000FFU;
+constexpr uint32_t kGreen = 0x00FF00FFU;
+constexpr uint32_t kBlue = 0x0000FFFFU;
+constexpr uint32_t kYellow = 0xFFFF00FFU;
+constexpr uint32_t kBlack = 0x000000FFU;
+
+// Mode 0 with BG1 painted solid green over the whole screen.
+void setup_solid_bg1(Ppu& ppu) {
+    ppu.reset();
+    ppu.write_register(0x00U, 0x0FU);
+    ppu.write_register(0x07U, 0x04U);  // BG1 map at $0400: every entry is tile 0
+    ppu.write_register(0x0BU, 0x01U);  // BG1 tiles at $1000
+    for (uint16_t line = 0U; line < 8U; ++line) {
+        ppu.write_vram_word(static_cast<uint16_t>(0x1000U + line), 0x00FFU);
+    }
+    ppu.write_cgram_color(1U, 0x03E0U);
+    ppu.write_register(0x2CU, 0x01U);
+}
+
+void set_window1(Ppu& ppu, uint8_t left, uint8_t right) {
+    ppu.write_register(0x26U, left);
+    ppu.write_register(0x27U, right);
+}
+
+// https://snes.nesdev.org/wiki/PPU_registers#W12SEL: bit 0 inverts window 1, bit 1 enables it.
+void test_window_enable_and_invert_bits() {
+    Ppu ppu;
+    setup_solid_bg1(ppu);
+    set_window1(ppu, 10U, 20U);
+    ppu.write_register(0x2EU, 0x01U);  // TMW: clip BG1
+    ppu.write_register(0x23U, 0x02U);  // enabled, not inverted: hide inside
+    ppu.render_scanline(0U);
+    assert(ppu.framebuffer()[15] == kBlack);
+    assert(ppu.framebuffer()[30] == kGreen);
+
+    ppu.write_register(0x23U, 0x03U);  // inverted: hide outside
+    ppu.render_scanline(0U);
+    assert(ppu.framebuffer()[15] == kGreen);
+    assert(ppu.framebuffer()[30] == kBlack);
+    std::printf("test_window_enable_and_invert_bits passed\n");
+}
+
+// https://snes.nesdev.org/wiki/Color_math and fullsnes $2130: bits 7-6 force the main
+// screen black, bits 5-4 gate colour math, both by colour-window region.
+void test_cgwsel_window_regions() {
+    Ppu ppu;
+    setup_solid_bg1(ppu);
+    set_window1(ppu, 10U, 20U);
+    ppu.write_register(0x25U, 0x20U);  // colour window = window 1
+    ppu.write_register(0x30U, 0x80U);  // black inside the window
+    ppu.render_scanline(0U);
+    assert(ppu.framebuffer()[15] == kBlack);
+    assert(ppu.framebuffer()[30] == kGreen);
+
+    ppu.write_register(0x30U, 0x10U);  // colour math only inside the window
+    ppu.write_register(0x31U, 0x01U);  // add on BG1
+    ppu.write_register(0x32U, 0x3FU);  // fixed red
+    ppu.render_scanline(0U);
+    assert(ppu.framebuffer()[15] == kYellow);
+    assert(ppu.framebuffer()[30] == kGreen);
+    std::printf("test_cgwsel_window_regions passed\n");
+}
+
+// CGWSEL bit 1 picks the addend; halving is skipped for a transparent sub screen pixel and
+// where the main screen was forced black. https://problemkaputt.de/fullsnes.htm#snesppucolormath
+void test_color_math_addend_and_half() {
+    Ppu ppu;
+    setup_solid_bg1(ppu);
+    ppu.write_register(0x2DU, 0x01U);  // TS = BG1
+    ppu.write_register(0x31U, 0x01U);
+    ppu.write_register(0x32U, 0x3FU);  // fixed red
+    ppu.render_scanline(0U);           // CGWSEL bit 1 clear: fixed colour, whatever TS says
+    assert(ppu.framebuffer()[0] == kYellow);
+
+    ppu.write_register(0x2DU, 0x00U);  // sub screen empty
+    ppu.write_register(0x30U, 0x02U);  // add sub screen
+    ppu.write_register(0x31U, 0x41U);  // half
+    ppu.render_scanline(0U);
+    assert(ppu.framebuffer()[0] == kYellow);
+
+    ppu.write_register(0x30U, 0xC0U);  // main always black, fixed colour
+    ppu.render_scanline(0U);
+    assert(ppu.framebuffer()[0] == kRed);
+    std::printf("test_color_math_addend_and_half passed\n");
+}
+
+// Modes 2-5: S3 1H S2 2H S1 1L S0 2L. https://snes.nesdev.org/wiki/Backgrounds
+void test_mode2_sprite_priorities_against_bg2() {
+    Ppu ppu;
+    ppu.reset();
+    ppu.write_register(0x00U, 0x0FU);
+    ppu.write_register(0x05U, 0x02U);
+    ppu.write_register(0x08U, 0x08U);  // BG2 map at $0800
+    ppu.write_register(0x0BU, 0x20U);  // BG2 tiles at $2000
+    ppu.write_register(0x01U, 0x03U);  // sprite tiles at $6000
+    for (uint16_t line = 0U; line < 8U; ++line) {
+        ppu.write_vram_word(static_cast<uint16_t>(0x2000U + line), 0x00FFU);
+        ppu.write_vram_word(static_cast<uint16_t>(0x6000U + line), 0x00FFU);
+    }
+    ppu.write_vram_word(0x0800U, 0x2000U);  // first BG2 cell: high priority
+    ppu.write_cgram_color(1U, 0x03E0U);     // BG2 green
+    ppu.write_cgram_color(129U, 0x001FU);   // sprite red
+    ppu.write_register(0x2CU, 0x12U);
+    ppu.write_oam_byte(3U, 0x20U);  // sprite 0 priority 2
+    ppu.render_scanline(0U);
+    assert(ppu.framebuffer()[0] == kRed);  // S2 is in front of 2H
+
+    ppu.write_vram_word(0x0800U, 0x0000U);  // low priority
+    ppu.write_oam_byte(3U, 0x00U);          // sprite priority 0
+    ppu.render_scanline(0U);
+    assert(ppu.framebuffer()[0] == kRed);  // S0 is in front of 2L
+    std::printf("test_mode2_sprite_priorities_against_bg2 passed\n");
+}
+
+// BGnHOFS takes bits 3-7 from the latch shared with VOFS and bits 0-2 from the horizontal
+// one. https://snes.nesdev.org/wiki/PPU_registers#BG1HOFS
+void test_bg_scroll_latches() {
+    Ppu ppu;
+    setup_solid_bg1(ppu);
+    for (uint16_t line = 0U; line < 8U; ++line) {
+        ppu.write_vram_word(static_cast<uint16_t>(0x1008U + line), 0xFF00U);  // tile 1: colour 2
+    }
+    for (uint16_t row = 0U; row < 32U; ++row) {
+        ppu.write_vram_word(static_cast<uint16_t>(0x0400U + row * 32U + 31U), 0x0001U);
+    }
+    ppu.write_cgram_color(2U, 0x001FU);
+    ppu.write_register(0x0DU, 0x00U);  // HOFS latch = 0
+    ppu.write_register(0x0EU, 0xFFU);  // shared latch = $FF
+    ppu.write_register(0x0DU, 0x01U);  // HOFS = $1F8 -> column 63, wraps to 31
+    ppu.render_scanline(0U);
+    assert(ppu.framebuffer()[0] == kRed);
+    std::printf("test_bg_scroll_latches passed\n");
+}
+
+// The first visible line is scanline 1, so with VOFS=0 the top BG line is never seen.
+// https://snes.nesdev.org/wiki/PPU_registers#BG1VOFS
+void test_bg_first_visible_line() {
+    Ppu ppu;
+    setup_solid_bg1(ppu);
+    ppu.write_vram_word(0x1000U, 0x0000U);  // line 0 transparent
+    ppu.render_scanline(0U);
+    assert(ppu.framebuffer()[0] == kGreen);
+    std::printf("test_bg_first_visible_line passed\n");
+}
+
+// Mode 7 scroll and centre are 13-bit signed and (scroll - centre) is clipped to 10 bits.
+// https://problemkaputt.de/fullsnes.htm#snesppurotationscaling
+void test_mode7_13_bit_scroll() {
+    Ppu ppu;
+    ppu.reset();
+    ppu.write_register(0x00U, 0x0FU);
+    ppu.write_register(0x05U, 0x07U);
+    ppu.write_register(0x2CU, 0x01U);
+    ppu.write_register(0x1AU, 0x80U);  // transparent outside the map
+    for (uint16_t i = 0U; i < 64U; ++i) {
+        ppu.write_vram_word(i, 0x0A00U);  // tile 0 solid colour 10
+    }
+    ppu.write_cgram_color(10U, 0x001FU);
+    ppu.write_cgram_color(0U, 0x7C00U);
+    ppu.write_register(0x1BU, 0x00U);
+    ppu.write_register(0x1BU, 0x01U);
+    ppu.write_register(0x1EU, 0x00U);
+    ppu.write_register(0x1EU, 0x01U);
+
+    ppu.write_register(0x0DU, 0xF8U);
+    ppu.write_register(0x0DU, 0x1FU);  // $1FF8 = -8
+    ppu.render_scanline(0U);
+    assert(ppu.framebuffer()[0] == kBlue);
+    assert(ppu.framebuffer()[8] == kRed);
+
+    ppu.write_register(0x0DU, 0xDCU);
+    ppu.write_register(0x0DU, 0x05U);  // 1500, clipped to 1500 & 1023 = 476
+    ppu.render_scanline(0U);
+    assert(ppu.framebuffer()[0] == kRed);
+    std::printf("test_mode7_13_bit_scroll passed\n");
+}
+
+// $2137 latches the current beam position for OPHCT/OPVCT.
+// https://snes.nesdev.org/wiki/PPU_registers#SLHV
+void test_slhv_latches_beam_position() {
+    Bus bus;
+    bus.reset();
+    CpuState cpu{};
+    cpu_init(cpu, &bus);
+    cpu.master_cycles = 1364ULL * 100ULL + 400ULL;
+    bus.sync_scanlines(&cpu);
+    (void)bus.read(0x002137U);
+    (void)bus.read(0x00213FU);
+    const uint8_t h_lo = bus.read(0x00213CU);
+    const uint8_t v_lo = bus.read(0x00213DU);
+    assert(h_lo == 100U);
+    assert(v_lo == 100U);
+    std::printf("test_slhv_latches_beam_position passed\n");
 }
 
 void test_hdma_transfers() {
@@ -263,6 +471,26 @@ void test_hdma_transfers() {
 }  // namespace
 
 int main() {
+    const char* only = std::getenv("SNES_PPU_ONLY");
+    const std::pair<const char*, void (*)()> regressions[] = {
+        {"window", test_window_enable_and_invert_bits},
+        {"cgwsel", test_cgwsel_window_regions},
+        {"math", test_color_math_addend_and_half},
+        {"prio", test_mode2_sprite_priorities_against_bg2},
+        {"latch", test_bg_scroll_latches},
+        {"vline", test_bg_first_visible_line},
+        {"mode7", test_mode7_13_bit_scroll},
+        {"slhv", test_slhv_latches_beam_position},
+    };
+    for (const auto& [name, fn] : regressions) {
+        if (only == nullptr || std::strcmp(only, name) == 0) {
+            fn();
+        }
+    }
+    if (only != nullptr) {
+        return 0;
+    }
+
     test_vram_and_cgram_access();
     test_oam_and_hardware_multiply();
     test_mode1_and_bg3_priority();

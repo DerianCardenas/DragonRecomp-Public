@@ -1,9 +1,12 @@
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <vector>
 
 #include "nds/bus.h"
+#include "nds/frontend.h"
 #include "nds/interpreter.h"
 #include "nds/runtime.h"
 
@@ -166,7 +169,69 @@ void test_optional_real_nds_rom_one_frame() {
 
 }  // namespace
 
+namespace {
+
+// Fails the test binary; unlike assert() it also fires in release builds.
+void verify_require(bool ok, const char* what) {
+    if (!ok) {
+        std::fprintf(stderr, "verify test failed: %s\n", what);
+        std::abort();
+    }
+}
+
+std::filesystem::path write_verify_rom(const char* name, const std::vector<uint8_t>& rom) {
+    const auto path = std::filesystem::temp_directory_path() / name;
+    std::ofstream out(path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(rom.data()), static_cast<std::streamsize>(rom.size()));
+    verify_require(out.good(), "write ROM");
+    return path;
+}
+
+uint8_t g_verify_corruption = 0;
+
+// Plays the part of the recompiled code; a non-zero corruption makes it diverge.
+void verify_stand_in(NdsCpuState* cpu) {
+    auto* bus = static_cast<Bus*>(cpu->bus);
+    cpu_step(*cpu, *bus);
+    if (g_verify_corruption != 0U) {
+        bus->arm9_write8(0x02100000U, g_verify_corruption);
+    }
+}
+
+void test_verify_mode() {
+    std::vector<uint8_t> rom(0x400, 0x00);
+    const auto word = [&rom](size_t at, uint32_t value) {
+        for (int i = 0; i < 4; ++i)
+            rom[at + i] = static_cast<uint8_t>(value >> (i * 8));
+    };
+    // ARM9 and ARM7 binaries: one "B ." each.
+    word(0x20, 0x200);
+    word(0x24, 0x02000000);
+    word(0x28, 0x02000000);
+    word(0x2C, 4);
+    word(0x30, 0x204);
+    word(0x34, 0x02380000);
+    word(0x38, 0x02380000);
+    word(0x3C, 4);
+    word(0x200, 0xEAFFFFFE);
+    word(0x204, 0xEAFFFFFE);
+    RunnerOptions opts;
+    opts.rom_path = write_verify_rom("dragon_nds_verify.nds", rom);
+    opts.headless_frames = 3;
+    opts.verify = true;
+    verify_require(run_nds_app(opts) == 1, "no recompiled code");
+
+    static const NdsRecompFuncEntry table[] = {{0x02000000U, 0, verify_stand_in}};
+    verify_require(run_nds_app(opts, table, 1) == 0, "identical runs");
+    g_verify_corruption = 1;
+    verify_require(run_nds_app(opts, table, 1) == 1, "diverging RAM");
+    std::filesystem::remove(opts.rom_path);
+}
+
+}  // namespace
+
 int main() {
+    test_verify_mode();
     test_armv5te_clz_qadd_dsp_and_cp15();
     test_ipc_fifo_and_math_hw();
     test_touchscreen_spi_and_swi_hle();

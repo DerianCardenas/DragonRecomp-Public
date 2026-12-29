@@ -868,6 +868,9 @@ GeneratedFiles emit_c99(const ProgramCFG& cfg, const GameConfig& config,
     hdr << "#include <stddef.h>\n";
     hdr << "#include \"gb/cpu_state.h\"\n\n";
     hdr << "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n";
+    hdr << "static inline void dragon_gb_step_fallback(CpuState* cpu) {\n";
+    hdr << "    gb_runtime_step(cpu);\n";
+    hdr << "}\n\n";
 
     for (const auto& [bank, bank_cfg] : cfg.banks) {
         for (const auto& [addr, func] : bank_cfg.functions) {
@@ -883,9 +886,6 @@ GeneratedFiles emit_c99(const ProgramCFG& cfg, const GameConfig& config,
     // 2. Function chunks
     std::ostringstream src;
     src << "#include \"recomp_functions.h\"\n\n";
-    src << "static inline void dragon_gb_step_fallback(CpuState* cpu) {\n";
-    src << "    gb_runtime_step(cpu);\n";
-    src << "}\n\n";
 
     size_t func_count = 0;
     for (const auto& [bank, bank_cfg] : cfg.banks) {
@@ -955,9 +955,6 @@ GeneratedFiles emit_c99(const ProgramCFG& cfg, const GameConfig& config,
                 src.str("");
                 src.clear();
                 src << "#include \"recomp_functions.h\"\n\n";
-                src << "static inline void dragon_gb_step_fallback(CpuState* cpu) {\n";
-                src << "    gb_runtime_step(cpu);\n";
-                src << "}\n\n";
                 func_count = 0;
             }
         }

@@ -38,6 +38,8 @@ void Bus::load_cartridge(const Cartridge& cart) noexcept {
     flat_ram_mode_ = false;
     last_ppu_sync_cycles_ = 0;
     last_apu_sync_cycles_ = 0;
+    last_timer_sync_cycles_ = 0;
+    stack_floor_ = 0xFFFFU;
     apu_.reset();
 
     hdma_src_ = 0;
@@ -661,6 +663,19 @@ void Bus::sync_ppu(uint64_t cpu_cycles) noexcept {
     }
 }
 
+void Bus::sync_timers(uint64_t cpu_cycles) noexcept {
+    if (flat_ram_mode_)
+        return;
+    if (cpu_cycles > last_timer_sync_cycles_) {
+        const uint32_t delta = static_cast<uint32_t>(cpu_cycles - last_timer_sync_cycles_);
+        last_timer_sync_cycles_ = cpu_cycles;
+        step_timers(delta);
+    } else {
+        // A save state (or a reset) can move the clock backwards.
+        last_timer_sync_cycles_ = cpu_cycles;
+    }
+}
+
 void Bus::sync_apu(uint64_t cpu_cycles) noexcept {
     if (flat_ram_mode_)
         return;
@@ -787,10 +802,8 @@ void Bus::log_fallback(uint16_t addr, uint8_t bank, uint16_t from_pc) {
         return;
     }
     const uint8_t eff_bank = (addr < 0x4000U) ? 0U : bank;
-    if (logged_fallbacks_.insert({addr, eff_bank}).second) {
-        std::fprintf(stderr, "FALLBACK addr=$%04X bank=$%02X from=$%04X\n", addr, eff_bank,
-                     from_pc);
-        std::fflush(stderr);
+    if (fallback_log_.insert(addr, eff_bank)) {
+        dragon::print_fallback({addr, from_pc, eff_bank, -1});
     }
 }
 
@@ -866,7 +879,8 @@ struct GbStatePayloadV2 {
     uint8_t mbc1_mode;
 
     uint8_t rtc_s, rtc_m, rtc_h, rtc_dl, rtc_dh, rtc_select;
-    uint8_t rtc_latch_prev, latched_rtc_s, latched_rtc_m, latched_rtc_h, latched_rtc_dl, latched_rtc_dh;
+    uint8_t rtc_latch_prev, latched_rtc_s, latched_rtc_m, latched_rtc_h, latched_rtc_dl,
+        latched_rtc_dh;
     uint32_t rtc_cycles;
 
     uint16_t div_counter;
@@ -1015,7 +1029,8 @@ bool Bus::load_state(CpuState& cpu, const std::filesystem::path& path) noexcept 
         hram_ = payload.hram;
         if (payload.sram_size > 0) {
             sram_.resize(payload.sram_size);
-            std::memcpy(sram_.data(), buffer.data() + sizeof(hdr) + sizeof(payload), payload.sram_size);
+            std::memcpy(sram_.data(), buffer.data() + sizeof(hdr) + sizeof(payload),
+                        payload.sram_size);
         }
 
         ram_enabled_ = payload.ram_enabled;
@@ -1096,7 +1111,8 @@ bool Bus::load_state(CpuState& cpu, const std::filesystem::path& path) noexcept 
         hram_ = payload.hram;
         if (payload.sram_size > 0) {
             sram_.resize(payload.sram_size);
-            std::memcpy(sram_.data(), buffer.data() + sizeof(hdr) + sizeof(payload), payload.sram_size);
+            std::memcpy(sram_.data(), buffer.data() + sizeof(hdr) + sizeof(payload),
+                        payload.sram_size);
         }
 
         ram_enabled_ = payload.ram_enabled;

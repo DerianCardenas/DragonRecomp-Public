@@ -147,7 +147,13 @@ std::pair<void*, PspRecompFn> build_and_load(const char* test_name, uint32_t bas
     // dragon_common.
     cmd += " \"" + std::string(DRAGON_LIB_PSP_RUNTIME) + "\" \"" +
            std::string(DRAGON_LIB_DRAGON_MIPS) + "\" \"" + std::string(DRAGON_LIB_DRAGON_GPU3D) +
-           "\" \"" + std::string(DRAGON_LIB_DRAGON_COMMON) + "\" -lstdc++";
+           "\" \"" + std::string(DRAGON_LIB_DRAGON_COMMON) + "\"";
+    // The loader inflates CSO blocks when the runtime was built with zlib, so
+    // the archive carries references to inflateInit2_ and friends. Empty when
+    // ZLIB was not found, and then the loader has no such references either.
+    if (std::string(DRAGON_LIB_ZLIB).size() > 0U)
+        cmd += " \"" + std::string(DRAGON_LIB_ZLIB) + "\"";
+    cmd += " -lstdc++";
 #endif
     const int rc = std::system(cmd.c_str());
     if (rc != 0) {
@@ -318,12 +324,92 @@ void test_syscall_inline_halt_check() {
     dlclose(handle);
 }
 
+// Test 4: a thread suspended inside a blocking call comes back natively, both
+// in the function that made the call and in that function's caller (Spec 008,
+// task 5.4). Calls that cannot block get no resume entry.
+void test_resume_entries() {
+    const uint32_t base = 0x08804000U;
+    const auto jal = [](uint32_t target) { return (3U << 26U) | ((target >> 2U) & 0x3FFFFFFU); };
+    const uint32_t wait_stub = base + 0x50U;
+    const uint32_t plain_stub = base + 0x58U;
+    const std::vector<uint32_t> code = {
+        jal(base + 0x20U),                // +0x00: call helper
+        0U,                               // +0x04
+        enc_i(0x09, 8, 8, 100),           // +0x08: addiu $t0, $t0, 100
+        enc_r(0x00, 16, 0, 31, 0, 0x21),  // +0x0C: addu $ra, $s0, $zero
+        enc_r(0x00, 31, 0, 0, 0, 0x08),   // +0x10: jr $ra
+        0U,                               // +0x14
+        0U,
+        0U,
+        enc_r(0x00, 31, 0, 17, 0, 0x21),  // +0x20: helper: addu $s1, $ra, $zero
+        jal(wait_stub),                   // +0x24
+        0U,                               // +0x28
+        enc_i(0x09, 9, 9, 10),            // +0x2C: addiu $t1, $t1, 10
+        jal(plain_stub),                  // +0x30
+        0U,                               // +0x34
+        enc_i(0x09, 9, 9, 3),             // +0x38: addiu $t1, $t1, 3
+        enc_r(0x00, 17, 0, 31, 0, 0x21),  // +0x3C: addu $ra, $s1, $zero
+        enc_r(0x00, 31, 0, 0, 0, 0x08),   // +0x40: jr $ra
+        0U,                               // +0x44
+        0U,
+        0U,
+        enc_r(0x00, 31, 0, 0, 0, 0x08),  // +0x50: blocking stub
+        enc_syscall(1U),
+        enc_r(0x00, 31, 0, 0, 0, 0x08),  // +0x58: other stub
+        enc_syscall(2U),
+    };
+    const auto elf = build_synthetic_elf(base, code);
+    LoadedPspImage img;
+    std::string err;
+    CHECK(load_psp_elf_buffer(elf.data(), elf.size(), img, err));
+    img.imports.push_back({"sceDisplay", 0x984C27E7U, wait_stub, 1U});  // WaitVblankStart
+    img.imports.push_back({"sceGe_user", 0x12345678U, plain_stub, 2U});
+
+    const auto [handle, entry] = build_and_load("resume_entries", base, img);
+    if (handle == nullptr || entry == nullptr) {
+        return;
+    }
+    const auto* table =
+        static_cast<const PspRecompFuncEntry*>(dlsym(handle, "g_psp_recomp_functions"));
+    const auto* count = static_cast<const size_t*>(dlsym(handle, "g_psp_recomp_function_count"));
+    CHECK(table != nullptr && count != nullptr);
+    if (table == nullptr || count == nullptr) {
+        dlclose(handle);
+        return;
+    }
+
+    PspRuntime rt;
+    CHECK(rt.load_elf_memory(elf.data(), elf.size(), err));
+    rt.register_recomp_functions(table, *count);
+    CHECK(rt.lookup_recomp(base + 0x08U) != nullptr);  // caller of a function that may block
+    CHECK(rt.lookup_recomp(base + 0x2CU) != nullptr);  // right after the blocking call
+    CHECK(rt.lookup_recomp(base + 0x38U) == nullptr);  // right after the other one
+
+    // Resume inside the helper, then in its caller, as PspRuntime::run_frame does.
+    auto& cpu = rt.cpu();
+    cpu.gpr[16] = 0x08000200U;   // $s0: where main returns to
+    cpu.gpr[17] = base + 0x08U;  // $s1: the helper's saved return address
+    cpu.pc = base + 0x2CU;
+    if (const auto resume = rt.lookup_recomp(cpu.pc)) {
+        resume(&cpu);
+    }
+    CHECK(cpu.gpr[9] == 13U);
+    CHECK(cpu.pc == base + 0x08U);
+    if (const auto resume = rt.lookup_recomp(cpu.pc)) {
+        resume(&cpu);
+    }
+    CHECK(cpu.gpr[8] == 100U);
+    CHECK(cpu.pc == 0x08000200U);
+    dlclose(handle);
+}
+
 }  // namespace
 
 int main() {
     test_bltzal_rs_equals_ra();
     test_back_edge_yield_matches_interpreter();
     test_syscall_inline_halt_check();
+    test_resume_entries();
     if (g_failures == 0) {
         std::printf("psp_recomp_diff_tests: ALL PASSED\n");
         return 0;

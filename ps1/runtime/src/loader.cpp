@@ -3,9 +3,12 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <span>
+#include <sstream>
 #include <system_error>
 
 #include "dragon/file_io.h"
@@ -329,13 +332,131 @@ bool parse_ps1_iso(LoadedPs1Image& img, bool load_boot_exe, std::string& error) 
 bool LoadedPs1Image::read_sector_2048(uint32_t lba, uint8_t* dst2048) const {
     if (disc_bin_path.empty() || !dst2048 || lba >= total_sectors)
         return false;
-    std::ifstream f(disc_bin_path, std::ios::binary);
-    if (!f)
-        return false;
     const uint64_t off = static_cast<uint64_t>(lba) * sector_size + sector_data_offset;
-    f.seekg(static_cast<std::streamoff>(off), std::ios::beg);
-    f.read(reinterpret_cast<char*>(dst2048), 2048);
-    return f.gcount() == 2048;
+    return files().read(disc_bin_path, off, dst2048, 2048);
+}
+
+bool LoadedPs1Image::read_raw_sector(uint32_t lba, uint8_t* dst2352) const {
+    if (!dst2352)
+        return false;
+    std::filesystem::path file = disc_bin_path;
+    uint32_t size = sector_size;
+    uint32_t first = 0;
+    uint32_t count = total_sectors;
+    for (const auto& track : tracks) {
+        if (track.file_start_lba <= lba) {
+            file = track.file;
+            size = track.sector_size;
+            first = track.file_start_lba;
+            count = track.file_sectors;
+        }
+    }
+    if (file.empty() || size != 2352U || lba < first || lba - first >= count)
+        return false;
+    return files().read(file, uint64_t{lba - first} * size, dst2352, 2352);
+}
+
+uint32_t LoadedPs1Image::track_count() const noexcept {
+    if (!tracks.empty())
+        return static_cast<uint32_t>(tracks.size());
+    return has_disc() ? 1U : 0U;
+}
+
+uint32_t LoadedPs1Image::track_start(uint32_t number) const noexcept {
+    return (number >= 1U && number <= tracks.size()) ? tracks[number - 1U].start_lba : 0U;
+}
+
+uint32_t LoadedPs1Image::track_at(uint32_t lba) const noexcept {
+    uint32_t number = 1U;
+    for (size_t i = 0; i < tracks.size(); ++i) {
+        if (tracks[i].start_lba <= lba)
+            number = static_cast<uint32_t>(i) + 1U;
+    }
+    return number;
+}
+
+uint32_t LoadedPs1Image::lead_out() const noexcept {
+    if (tracks.empty())
+        return total_sectors;
+    return tracks.back().file_start_lba + tracks.back().file_sectors;
+}
+
+std::vector<Ps1Track> parse_ps1_cue_tracks(const std::filesystem::path& cue_path) {
+    std::vector<Ps1Track> tracks;
+    std::ifstream f(cue_path);
+    if (!f)
+        return tracks;
+
+    const auto msf_frames = [](const std::string& text) -> uint32_t {
+        unsigned mm = 0, ss = 0, ff = 0;
+        if (std::sscanf(text.c_str(), "%u:%u:%u", &mm, &ss, &ff) != 3)
+            return 0U;
+        return (mm * 60U + ss) * 75U + ff;
+    };
+
+    std::filesystem::path file;
+    uint64_t file_bytes = 0;
+    uint32_t file_base = 0;  // disc LBA where the current file starts
+    uint32_t file_sectors = 0;
+    uint32_t pregap = 0;  // silence declared with PREGAP, not stored in any file
+    Ps1Track track;
+    bool in_track = false;
+    std::string line;
+    while (std::getline(f, line)) {
+        std::istringstream words(line);
+        std::string keyword;
+        words >> keyword;
+        std::transform(keyword.begin(), keyword.end(), keyword.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+        if (keyword == "FILE") {
+            const auto q1 = line.find('"');
+            const auto q2 = (q1 != std::string::npos) ? line.find('"', q1 + 1U) : std::string::npos;
+            std::string name;
+            if (q2 != std::string::npos)
+                name = line.substr(q1 + 1U, q2 - q1 - 1U);
+            else
+                words >> name;
+            std::filesystem::path next;
+            if (!is_safe_cue_relative_bin(cue_path, name, next))
+                break;
+            std::error_code ec;
+            const auto bytes = std::filesystem::file_size(next, ec);
+            if (ec)
+                break;
+            file_base += file_sectors;
+            file_sectors = 0;
+            file = next;
+            file_bytes = bytes;
+        } else if (keyword == "TRACK" && !file.empty()) {
+            std::string number, mode;
+            words >> number >> mode;
+            std::transform(mode.begin(), mode.end(), mode.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+            track = Ps1Track{};
+            track.audio = mode == "AUDIO";
+            track.sector_size = mode == "MODE1/2048" ? 2048U : 2352U;
+            track.file = file;
+            file_sectors = static_cast<uint32_t>(file_bytes / track.sector_size);
+            track.file_sectors = file_sectors;
+            in_track = true;
+        } else if (keyword == "PREGAP" && in_track) {
+            std::string at;
+            words >> at;
+            pregap += msf_frames(at);
+        } else if (keyword == "INDEX" && in_track) {
+            std::string number, at;
+            words >> number >> at;
+            if (std::atoi(number.c_str()) != 1)
+                continue;
+            track.file_start_lba = file_base + pregap;
+            track.start_lba = track.file_start_lba + msf_frames(at);
+            tracks.push_back(track);
+            in_track = false;
+            if (tracks.size() >= 99U)
+                break;
+        }
+    }
+    return tracks;
 }
 
 bool LoadedPs1Image::read_disc_file(const Ps1IsoEntry& entry, uint32_t offset, uint8_t* dst,
@@ -435,6 +556,7 @@ bool load_ps1_image(const std::filesystem::path& path, LoadedPs1Image& out, std:
             out.total_sectors =
                 static_cast<uint32_t>(std::filesystem::file_size(bin_path) / out.sector_size);
         }
+        out.tracks = parse_ps1_cue_tracks(path);
         return parse_ps1_iso(out, true, error);
     }
 

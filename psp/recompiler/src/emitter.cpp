@@ -338,10 +338,95 @@ std::string branch_cond_expr(const dragon::mips::DecodedMips& d) {
     }
 }
 
-void emit_function(std::ostringstream& os, const PspFunction& fn, const PspCfg& cfg) {
+bool is_call(const dragon::mips::DecodedMips& d) {
     using dragon::mips::MipsOp;
-    os << "void " << func_symbol(fn.entry_addr) << "(PspCpuState* cpu) {\n";
+    return d.op == MipsOp::Jal || d.op == MipsOp::Jalr || (d.is_branch && d.is_call);
+}
+
+// Whether the control transfer `d` of `fn` can reach code that blocks: a
+// blocking import, a function that may yield, or a target unknown here.
+bool target_may_yield(const dragon::mips::DecodedMips& d, const PspFunction& fn, const PspCfg& cfg,
+                      const std::set<uint32_t>& yielding) {
+    using dragon::mips::MipsOp;
+    if (d.op == MipsOp::Jalr || (d.op == MipsOp::Jr && !d.is_return)) {
+        return true;
+    }
+    if (d.op != MipsOp::Jal && d.op != MipsOp::J && !(d.is_branch && d.is_call)) {
+        return false;
+    }
+    if (d.op != MipsOp::Jal && fn.local_labels.count(d.target) != 0U) {
+        return false;  // a jump within the function
+    }
+    if (cfg.functions.count(d.target) != 0U) {
+        return yielding.count(d.target) != 0U;
+    }
+    return cfg.stub_addresses.count(d.target) == 0U || cfg.blocking_stubs.count(d.target) != 0U;
+}
+
+// Guest addresses where a suspended thread can come back into the middle of a
+// function: after a syscall, and after a call that may yield. Each maps to the
+// function that resumes there (Spec 008, task 5.4;
+// .orchestrator/research/psp-lifecycle-runtime.md).
+std::map<uint32_t, uint32_t> find_resume_points(const std::map<uint32_t, PspFunction>& functions,
+                                                const PspCfg& cfg) {
+    using dragon::mips::MipsOp;
+    std::set<uint32_t> yielding;
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (const auto& [addr, fn] : functions) {
+            if (yielding.count(addr) != 0U) {
+                continue;
+            }
+            for (const auto& [pc, d] : fn.instructions) {
+                (void)pc;
+                if (d.op == MipsOp::Syscall || target_may_yield(d, fn, cfg, yielding)) {
+                    yielding.insert(addr);
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    std::map<uint32_t, uint32_t> points;  // resume address -> owning function
+    for (const auto& [addr, fn] : functions) {
+        for (const auto& [pc, d] : fn.instructions) {
+            uint32_t resume = 0U;
+            if (d.op == MipsOp::Syscall) {
+                resume = pc + 4U;
+            } else if (is_call(d) && target_may_yield(d, fn, cfg, yielding)) {
+                resume = pc + 8U;
+            }
+            if (resume != 0U && functions.count(resume) == 0U &&
+                fn.instructions.count(resume) != 0U) {
+                points.emplace(resume, addr);
+            }
+        }
+    }
+    return points;
+}
+
+void emit_function(std::ostringstream& os, const PspFunction& fn, const PspCfg& cfg,
+                   const std::set<uint32_t>& resume_points) {
+    using dragon::mips::MipsOp;
+    const std::string name = func_symbol(fn.entry_addr);
+    if (resume_points.empty()) {
+        os << "void " << name << "(PspCpuState* cpu) {\n";
+    } else {
+        os << "static void " << name << "_body(PspCpuState* cpu, uint32_t _resume) {\n";
+    }
     os << "    uint64_t _cycle_slice_start = cpu->cycles;\n";
+    os << "    (void)_cycle_slice_start;\n";  // only loops read it
+    if (!resume_points.empty()) {
+        os << "    switch (_resume) {\n";
+        for (const uint32_t pc : resume_points) {
+            char lbl[32];
+            std::snprintf(lbl, sizeof(lbl), "R_%08X", pc);
+            os << "        case " << hex32(pc) << ": goto " << lbl << ";\n";
+        }
+        os << "        default: break;\n";
+        os << "    }\n";
+    }
     if (fn.entry_addr == 0x08BBDA6CU) {
         os << "    { const char* _trace_path = getenv(\"DRAGON_PSP_TRACE_FILE\");\n";
         os << "      if (_trace_path && *_trace_path) { FILE* _trace = fopen(_trace_path, \"a\");\n";
@@ -358,6 +443,12 @@ void emit_function(std::ostringstream& os, const PspFunction& fn, const PspCfg& 
     for (auto it = fn.instructions.begin(); it != fn.instructions.end(); ++it) {
         const uint32_t pc = it->first;
         const auto& d = it->second;
+
+        if (resume_points.count(pc) != 0U) {
+            char lbl[32];
+            std::snprintf(lbl, sizeof(lbl), "R_%08X", pc);
+            os << lbl << ":;\n";
+        }
 
         if (skip_delay_slots.count(pc) != 0U) {
             if (fn.local_labels.count(pc) == 0U)
@@ -525,6 +616,11 @@ void emit_function(std::ostringstream& os, const PspFunction& fn, const PspCfg& 
     os << "    cpu->pc = " << hex32(fn.end_addr) << "; cpu->npc = " << hex32(fn.end_addr + 4U)
        << ";\n";
     os << "}\n\n";
+    if (!resume_points.empty()) {
+        os << "void " << name << "(PspCpuState* cpu) { " << name << "_body(cpu, 0U); }\n";
+        os << "void " << name << "_resume(PspCpuState* cpu) { " << name
+           << "_body(cpu, cpu->pc); }\n\n";
+    }
 }
 
 }  // namespace
@@ -532,9 +628,20 @@ void emit_function(std::ostringstream& os, const PspFunction& fn, const PspCfg& 
 EmitResult emit_psp_c99(const PspCfg& cfg, const dragon::GameConfig& config,
                         const std::filesystem::path& out_dir, const std::string& rom_sha1,
                         const std::string& default_rom_path) {
-    (void)config;
+    // [game].interpreter_only emits an empty dispatch table, so the binary runs
+    // every instruction on the interpreter.
+    static const std::map<uint32_t, PspFunction> kNoFunctions;
+    const auto& functions = config.interpreter_only ? kNoFunctions : cfg.functions;
+    // [output].split_every: functions per translation unit.
+    const size_t funcs_per_file = std::max<size_t>(1U, config.split_every);
     std::filesystem::create_directories(out_dir);
     EmitResult res{};
+
+    const std::map<uint32_t, uint32_t> resume = find_resume_points(functions, cfg);
+    std::map<uint32_t, std::set<uint32_t>> resume_by_function;
+    for (const auto& [pc, owner] : resume) {
+        resume_by_function[owner].insert(pc);
+    }
 
     // 1. psp_recomp.h
     {
@@ -546,9 +653,13 @@ EmitResult emit_psp_c99(const PspCfg& cfg, const dragon::GameConfig& config,
         hdr << "    sh &= 31U;\n";
         hdr << "    return (sh == 0U) ? v : ((v >> sh) | (v << (32U - sh)));\n";
         hdr << "}\n\n";
-        for (const auto& [addr, fn] : cfg.functions) {
+        for (const auto& [addr, fn] : functions) {
             (void)fn;
             hdr << "void " << func_symbol(addr) << "(PspCpuState* cpu);\n";
+        }
+        for (const auto& [addr, points] : resume_by_function) {
+            (void)points;
+            hdr << "void " << func_symbol(addr) << "_resume(PspCpuState* cpu);\n";
         }
         hdr << "\n#endif\n";
 
@@ -559,23 +670,22 @@ EmitResult emit_psp_c99(const PspCfg& cfg, const dragon::GameConfig& config,
 
     // 2. Partition functions across C99 files (~256 funcs per TU for fast parallel clang builds)
     std::vector<const PspFunction*> all_funcs;
-    all_funcs.reserve(cfg.functions.size());
-    for (const auto& [addr, fn] : cfg.functions) {
+    all_funcs.reserve(functions.size());
+    for (const auto& [addr, fn] : functions) {
         (void)addr;
         all_funcs.push_back(&fn);
     }
 
-    constexpr size_t kFuncsPerFile = 256U;
     const size_t num_chunks =
-        std::max<size_t>(1U, (all_funcs.size() + kFuncsPerFile - 1U) / kFuncsPerFile);
+        std::max<size_t>(1U, (all_funcs.size() + funcs_per_file - 1U) / funcs_per_file);
     for (size_t c = 0; c < num_chunks; ++c) {
         std::ostringstream src;
         src << "#include \"psp_recomp.h\"\n";
         src << "#include <stdio.h>\n#include <stdlib.h>\n\n";
-        const size_t begin = c * kFuncsPerFile;
-        const size_t end = std::min(all_funcs.size(), begin + kFuncsPerFile);
+        const size_t begin = c * funcs_per_file;
+        const size_t end = std::min(all_funcs.size(), begin + funcs_per_file);
         for (size_t i = begin; i < end; ++i) {
-            emit_function(src, *all_funcs[i], cfg);
+            emit_function(src, *all_funcs[i], cfg, resume_by_function[all_funcs[i]->entry_addr]);
             ++res.functions_emitted;
             res.instructions_emitted += all_funcs[i]->instructions.size();
         }
@@ -594,15 +704,19 @@ EmitResult emit_psp_c99(const PspCfg& cfg, const dragon::GameConfig& config,
         disp << "const char* g_psp_default_rom_path = \"" << escape_c_string(default_rom_path)
              << "\";\n\n";
         disp << "const PspRecompFuncEntry g_psp_recomp_functions[] = {\n";
-        for (const auto& [addr, fn] : cfg.functions) {
+        for (const auto& [addr, fn] : functions) {
             (void)fn;
             disp << "    { " << hex32(addr) << ", " << func_symbol(addr) << " },\n";
         }
-        if (cfg.functions.empty()) {
+        for (const auto& [pc, owner] : resume) {
+            disp << "    { " << hex32(pc) << ", " << func_symbol(owner) << "_resume },\n";
+        }
+        if (functions.empty()) {
             disp << "    { 0U, NULL },\n";
         }
         disp << "};\n";
-        disp << "const size_t g_psp_recomp_function_count = " << cfg.functions.size() << "U;\n";
+        disp << "const size_t g_psp_recomp_function_count = " << functions.size() + resume.size()
+             << "U;\n";
 
         std::ofstream f(out_dir / "psp_dispatch.c", std::ios::binary);
         f << disp.str();

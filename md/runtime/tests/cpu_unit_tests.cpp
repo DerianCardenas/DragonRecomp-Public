@@ -1,9 +1,16 @@
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <vector>
 
 #include "md/bus.h"
+#include "md/cycles.h"
+#include "md/frontend.h"
 #include "md/interpreter.h"
+#include "md/runtime.h"
 
 using namespace dragon::md;
 
@@ -282,15 +289,215 @@ void test_controller_3btn_and_6btn_protocol() {
     std::printf("  passed!\n");
 }
 
+// Spec 008, task 2.4: a handler that re-enables its own interrupt while the
+// source stays asserted must not recurse without bound.
+struct IrqProbe {
+    int depth = 0;
+    int max_depth = 0;
+    int calls = 0;
+};
+IrqProbe g_irq_probe;
+
+void raise_vint(Bus& bus, MdCpuState& cpu) {
+    while (!bus.vdp().vint_pending()) {
+        cpu.cycles += Vdp::kCyclesPerScanline;
+        bus.sync_hardware(cpu.cycles);
+    }
+}
+
+void reentrant_vint_handler(MdCpuState* cpu) {
+    auto* bus = static_cast<Bus*>(cpu->bus);
+    ++g_irq_probe.calls;
+    ++g_irq_probe.depth;
+    g_irq_probe.max_depth = std::max(g_irq_probe.max_depth, g_irq_probe.depth);
+    if (g_irq_probe.calls < 100) {
+        cpu->sr = static_cast<uint16_t>(cpu->sr & ~0x0700U);  // unmask everything
+        raise_vint(*bus, *cpu);
+        md_runtime_poll(cpu);
+    }
+    --g_irq_probe.depth;
+    // RTE
+    cpu->sr = bus->read16(cpu->a[7]);
+    cpu->pc = bus->read32(cpu->a[7] + 2U);
+    cpu->a[7] += 6U;
+}
+
+void test_irq_depth_is_bounded() {
+    std::printf("[Test] MD IRQ nesting is capped...\n");
+    std::vector<uint8_t> rom(0x400U, 0U);
+    rom[0x78U + 3U] = 0x02U;  // level 6 autovector low byte ...
+    rom[0x78U + 2U] = 0x02U;  // ... -> $000202
+    Bus bus;
+    assert(bus.load_rom_bytes(rom));
+    const MdRecompFuncEntry table[] = {{0x000202U, reentrant_vint_handler}};
+    bus.register_recomp_functions(table, 1U);
+
+    MdCpuState cpu{};
+    cpu.bus = &bus;
+    bus.reset(cpu);
+    cpu.sr = 0x2000U;
+    cpu.a[7] = 0x00FFFE00U;
+    cpu.pc = 0x000200U;
+    bus.vdp().write_control(0x8120U, &bus);  // reg 1: display off, VINT enabled
+
+    g_irq_probe = {};
+    raise_vint(bus, cpu);
+    md_runtime_poll(&cpu);
+
+    assert(g_irq_probe.max_depth == Bus::kMaxIrqDepth);
+    assert(g_irq_probe.depth == 0 && bus.irq_depth() == 0);
+    assert(cpu.a[7] == 0x00FFFE00U);  // every frame pushed was popped
+}
+
+}  // namespace
+
+namespace {
+
+// Fails the test binary; unlike assert() it also fires in release builds.
+void verify_require(bool ok, const char* what) {
+    if (!ok) {
+        std::fprintf(stderr, "verify test failed: %s\n", what);
+        std::abort();
+    }
+}
+
+std::filesystem::path write_verify_rom(const char* name, const std::vector<uint8_t>& rom) {
+    const auto path = std::filesystem::temp_directory_path() / name;
+    std::ofstream out(path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(rom.data()), static_cast<std::streamsize>(rom.size()));
+    verify_require(out.good(), "write ROM");
+    return path;
+}
+
+uint8_t g_verify_corruption = 0;
+
+// Plays the part of the recompiled code; a non-zero corruption makes it diverge.
+void verify_stand_in(MdCpuState* cpu) {
+    auto* bus = static_cast<Bus*>(cpu->bus);
+    while (cpu->stopped != 2U) {
+        run_frame_interpreter(*cpu, *bus);
+    }
+    bus->wram_mut()[0x100] ^= g_verify_corruption;
+}
+
+// The recompiler emits JMP/JSR/BRA/BSR inline instead of calling
+// md_runtime_step(), so the interpreter must charge the very same cycles or the
+// two machines drift apart under --verify.  688 Attack Sub hits this through
+// `$00053E BSR.W $000548` / `$00055C RTS` / `$000542 JMP ($0000073C).L`: the
+// JMP alone used to cost 24 cycles interpreted against 10 recompiled.
+void test_m68k_jump_cycle_costs() {
+    std::printf("[Test] M68K JMP / JSR / BRA / BSR cycle costs...\n");
+    Bus bus;
+    bus.set_flat_ram_mode(true);
+    MdCpuState cpu{};
+    cpu.bus = &bus;
+    cpu.sr = 0x2700U;
+
+    struct Case {
+        const char* name;
+        uint16_t op;
+        uint16_t ext_count;  // extension words after the opcode
+        uint32_t ext;
+        uint32_t expected;
+    };
+    const Case cases[] = {
+        {"JMP (A0)", 0x4ED0U, 0U, 0U, md_jmp_cycles(2U, 0U)},
+        {"JMP (xxx).W", 0x4EF8U, 1U, 0x0300U, md_jmp_cycles(7U, 0U)},
+        {"JMP (xxx).L", 0x4EF9U, 2U, 0x00000300U, md_jmp_cycles(7U, 1U)},
+        {"JMP (d16,A0)", 0x4EE8U, 1U, 0x0004U, md_jmp_cycles(5U, 0U)},
+        {"JSR (A0)", 0x4E90U, 0U, 0U, md_jsr_cycles(2U, 0U)},
+        {"JSR (xxx).W", 0x4EB8U, 1U, 0x0300U, md_jsr_cycles(7U, 0U)},
+        {"JSR (xxx).L", 0x4EB9U, 2U, 0x00000300U, md_jsr_cycles(7U, 1U)},
+        {"BRA.W", 0x6000U, 1U, 0x0010U, MD_CYCLES_BRA},
+        {"BSR.W", 0x6100U, 1U, 0x0010U, MD_CYCLES_BSR},
+    };
+
+    for (const Case& c : cases) {
+        cpu.pc = 0x0400U;
+        cpu.a[0] = 0x0300U;
+        cpu.a[7] = 0x1000U;
+        cpu.cycles = 0U;
+        write_be16(bus, 0x0400U, c.op);
+        if (c.ext_count == 1U) {
+            write_be16(bus, 0x0402U, static_cast<uint16_t>(c.ext));
+        } else if (c.ext_count == 2U) {
+            write_be32(bus, 0x0402U, c.ext);
+        }
+        step_instruction(cpu, bus);
+        if (cpu.cycles != c.expected) {
+            std::printf("  %s: %llu cycles, expected %u\n", c.name,
+                        static_cast<unsigned long long>(cpu.cycles), c.expected);
+        }
+        assert(cpu.cycles == c.expected);
+    }
+    std::printf("  passed!\n");
+}
+
+// The hardware-poll deadline must stay on a fixed grid.  Recompiled code only
+// polls at call sites and backward branches, so it is routinely later than the
+// interpreter; a deadline reset to `cycles + period` turns that lateness into a
+// permanent phase shift of the VDP/interrupt schedule and the two machines
+// drift apart under --verify.
+void test_poll_deadline_stays_on_the_grid() {
+    std::printf("[Test] MD hardware-poll deadline keeps its phase...\n");
+    const uint32_t period = 100U;
+
+    // A poll that is 7 cycles late keeps the next slot on the grid.
+    assert(md_advance_event(100U, 107U, period) == 200U);
+    // A poll that is not due leaves the deadline alone.
+    assert(md_advance_event(100U, 93U, period) == 100U);
+    // Dead on time: the next slot is one period later.
+    assert(md_advance_event(100U, 100U, period) == 200U);
+    // Very late: whole slots are skipped, the phase survives.
+    assert(md_advance_event(100U, 450U, period) == 500U);
+    assert(md_advance_event(100U, 500U, period) == 600U);
+
+    // A machine that is always late never loses the grid.
+    uint64_t prompt = period;
+    uint64_t late = period;
+    for (int i = 0; i < 1000; ++i) {
+        prompt = md_advance_event(prompt, prompt, period);
+        late = md_advance_event(late, late + 37U, period);
+    }
+    assert(prompt == late);
+    std::printf("  passed!\n");
+}
+
+void test_verify_mode() {
+    std::vector<uint8_t> rom(65536, 0x00);
+    rom[1] = 0xFF;  // SSP $00FF8000
+    rom[2] = 0x80;
+    rom[6] = 0x02;      // PC $000200
+    rom[0x200] = 0x60;  // BRA.s *
+    rom[0x201] = 0xFE;
+    RunnerOptions opts;
+    opts.rom_path = write_verify_rom("dragon_md_verify.md", rom);
+    opts.mode = RunMode::Verify;
+    opts.headless_frames = 3;
+    verify_require(run_md_app(opts) == 1, "no recompiled code");
+
+    static const MdRecompFuncEntry table[] = {{0x200, verify_stand_in}};
+    opts.recomp_table = table;
+    opts.recomp_table_count = 1;
+    verify_require(run_md_app(opts) == 0, "identical runs");
+    g_verify_corruption = 1;
+    verify_require(run_md_app(opts) == 1, "diverging RAM");
+    std::filesystem::remove(opts.rom_path);
+}
+
 }  // namespace
 
 int main() {
+    test_verify_mode();
     test_m68k_move_add_sub_flags();
+    test_m68k_jump_cycle_costs();
+    test_poll_deadline_stays_on_the_grid();
     test_m68k_mul_div_shifts_dbcc();
     test_m68k_tas_genesis_quirk();
     test_m68k_bsr_rts_movem_and_trap();
     test_z80_busreq_and_bank();
     test_controller_3btn_and_6btn_protocol();
+    test_irq_depth_is_bounded();
     std::printf("All MD M68K/Z80 CPU unit tests passed!\n");
     return 0;
 }

@@ -821,6 +821,11 @@ void Ppu::step_dot() noexcept {
                 oam_addr_ = 0U;
             } else if (dot_ >= 258U && dot_ <= 320U) {
                 oam_addr_ = 0U;
+                // The pre-render line makes the same fetches as a visible one, so the MMC3
+                // counter is clocked 241 times per frame: https://www.nesdev.org/wiki/MMC3
+                if (dot_ == 260U && uses_pattern_table_1000() && scanline_irq_cb_) {
+                    scanline_irq_cb_(scanline_irq_user_);
+                }
                 if (dot_ >= 280U && dot_ <= 304U) {
                     transfer_address_y();
                 }
@@ -855,6 +860,9 @@ uint32_t Ppu::dots_until_next_event() const noexcept {
                 return static_cast<uint32_t>((kDotsPerScanline - dot_) + 260U);
             }
         } else if (scanline_ == 261U && dot_ > 1U) {
+            if (dot_ < 260U) {
+                return static_cast<uint32_t>(260U - dot_);
+            }
             return static_cast<uint32_t>((kDotsPerScanline - dot_) + 260U);
         }
     }

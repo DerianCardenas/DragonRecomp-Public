@@ -2,7 +2,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
+#include <string>
 #include <vector>
 
 #include "nes/runtime.h"
@@ -167,26 +169,28 @@ void test_pulse_sweep_and_channels() {
     apu.write_register(0x4017U, 0x80U);
     apu.write_register(0x4017U, 0x80U);
 
-    // Test Triangle ultrasonic silencing when period < 2
+    // An ultrasonic period (< 2) halts the sequencer instead of producing a tone
     apu.write_register(0x4015U, 0x04U);  // Triangle only
     apu.write_register(0x4008U, 0xFFU);  // control=1, linear=127
-    apu.write_register(0x400AU, 0x01U);  // period = 1 (< 2 -> silenced!)
+    apu.write_register(0x400AU, 0x01U);  // period = 1 (< 2 -> halted)
     apu.write_register(0x400BU, 0x08U);
     apu.write_register(0x4017U, 0x80U);  // clock linear counter
     apu.step_cycles(64ULL);
-    assert(apu.current_mixer_output() == 0.0f);
+    const float halted = apu.current_mixer_output();
+    apu.step_cycles(64ULL);
+    assert(apu.current_mixer_output() == halted);
 
-    // Increase Triangle period to 32 -> should produce non-zero triangle wave output
+    // Increase Triangle period to 32 -> the wave should move
     apu.write_register(0x400AU, 32U);
-    bool saw_nonzero_tri = false;
+    bool saw_tri_move = false;
     for (int i = 0; i < 64; ++i) {
         apu.step_cycle();
-        if (apu.current_mixer_output() > 0.0f) {
-            saw_nonzero_tri = true;
+        if (apu.current_mixer_output() != halted) {
+            saw_tri_move = true;
             break;
         }
     }
-    assert(saw_nonzero_tri);
+    assert(saw_tri_move);
 
     // Test Noise 15-bit LFSR in normal mode and mode 1
     apu.reset();
@@ -194,11 +198,13 @@ void test_pulse_sweep_and_channels() {
     apu.write_register(0x400CU, 0x1FU);  // constant volume 15
     apu.write_register(0x400EU, 0x00U);  // period index 0 (4 cycles), normal mode
     apu.write_register(0x400FU, 0x08U);  // load length counter
+    Apu idle;                            // same triangle DC level, no noise
+    const float floor = idle.current_mixer_output();
     bool saw_noise_high = false;
     bool saw_noise_low = false;
     for (int i = 0; i < 128; ++i) {
         apu.step_cycle();
-        if (apu.current_mixer_output() > 0.0f) {
+        if (apu.current_mixer_output() > floor) {
             saw_noise_high = true;
         } else {
             saw_noise_low = true;
@@ -287,9 +293,72 @@ void test_smb_audio_generation() {
     assert(max_sample - min_sample > 500);
 }
 
+// "Silencing the triangle channel merely halts it. It will continue to output its
+// last value rather than 0" (https://www.nesdev.org/wiki/APU).
+void test_triangle_holds_last_value_when_halted() {
+    Apu apu;
+    apu.reset();
+    apu.write_register(0x4015U, 0x04U);
+    apu.write_register(0x4008U, 0xFFU);
+    apu.write_register(0x400AU, 32U);
+    apu.write_register(0x400BU, 0x08U);
+    apu.write_register(0x4017U, 0x80U);  // load linear counter
+    apu.step_cycles(100ULL);             // three sequencer steps
+    const float playing = apu.current_mixer_output();
+    assert(playing > 0.0f);
+
+    apu.write_register(0x4015U, 0x00U);  // length counter forced to 0
+    apu.step_cycles(1000ULL);
+    assert(apu.current_mixer_output() == playing);
+}
+
+// At power-on $4017 = 0, so the frame IRQ is enabled
+// (https://www.nesdev.org/wiki/CPU_power_up_state).
+void test_frame_irq_enabled_at_power_on() {
+    Apu apu;
+    apu.reset();
+    apu.step_cycles(29830ULL);
+    assert(apu.frame_irq());
+}
+
+// The scheduler sleeps for cycles_until_next_irq(), so it must never overshoot the IRQ.
+void test_dmc_irq_estimate_never_late() {
+    Apu apu;
+    apu.reset();
+    apu.write_register(0x4017U, 0x40U);  // frame IRQ off
+    apu.write_register(0x4010U, 0x8FU);  // IRQ on, 54 cycles per bit
+    apu.write_register(0x4013U, 0x01U);  // 17 bytes
+    apu.write_register(0x4015U, 0x10U);
+
+    uint32_t cycle = 0U;
+    while (!apu.irq_pending() && cycle < 20000U) {
+        const uint32_t estimate = apu.cycles_until_next_irq();
+        const uint32_t promised = cycle + estimate;
+        apu.step_cycle();
+        ++cycle;
+        if (apu.irq_pending()) {
+            assert(promised <= cycle);
+        }
+    }
+    assert(apu.irq_pending());
+}
+
 }  // namespace
 
 int main() {
+    if (const char* only = std::getenv("NES_APU_ONLY")) {
+        const std::string name = only;
+        if (name == "triangle")
+            test_triangle_holds_last_value_when_halted();
+        if (name == "power")
+            test_frame_irq_enabled_at_power_on();
+        if (name == "dmc")
+            test_dmc_irq_estimate_never_late();
+        return 0;
+    }
+    test_triangle_holds_last_value_when_halted();
+    test_frame_irq_enabled_at_power_on();
+    test_dmc_irq_estimate_never_late();
     test_length_counters_and_status_register();
     test_frame_counter_4step_5step_and_irq();
     test_pulse_sweep_and_channels();

@@ -2065,14 +2065,21 @@ void Bus::sync_arm9_cycles(uint64_t arm9_cycles, NdsCpuState& arm9) noexcept {
     }
 }
 
+void Bus::record_fallback(uint32_t addr, uint32_t from_pc, bool thumb) noexcept {
+    if (fallback_log_.insert(addr, -1, thumb ? 1 : 0)) {
+        dragon::print_fallback({addr, from_pc, -1, thumb ? 1 : 0});
+    }
+}
+
 void Bus::register_recomp_functions(const NdsRecompFuncEntry* entries, size_t count) {
-    recomp_table_.clear();
-    recomp_table_.reserve(count);
+    std::vector<std::pair<uint64_t, NdsRecompFunc>> table;
+    table.reserve(count);
     for (size_t i = 0; i < count; ++i) {
         const uint64_t key =
             (static_cast<uint64_t>(entries[i].addr) << 1U) | (entries[i].thumb ? 1ULL : 0ULL);
-        recomp_table_[key] = entries[i].func;
+        table.emplace_back(key, entries[i].func);
     }
+    recomp_table_.assign(std::move(table));
 }
 
 NdsRecompFunc Bus::lookup_recomp_function(uint32_t addr, bool thumb) const noexcept {
@@ -2080,8 +2087,7 @@ NdsRecompFunc Bus::lookup_recomp_function(uint32_t addr, bool thumb) const noexc
         return nullptr;
     }
     const uint64_t key = (static_cast<uint64_t>(addr) << 1U) | (thumb ? 1ULL : 0ULL);
-    const auto it = recomp_table_.find(key);
-    return (it != recomp_table_.end()) ? it->second : nullptr;
+    return recomp_table_.find(key);
 }
 
 bool Bus::save_state(const NdsCpuState& arm9, const NdsCpuState& arm7,

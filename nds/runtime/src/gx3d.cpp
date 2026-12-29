@@ -655,6 +655,8 @@ void Gx3d::submit_vertex() noexcept {
         qt.state.blend = ((alpha > 0.0f && alpha < 0.99f) || tex_translucent)
                              ? dragon::gpu3d::BlendMode::AlphaBlend
                              : dragon::gpu3d::BlendMode::Opaque;
+        // Texture color-0 transparency reaches the rasterizer as alpha 0.
+        qt.state.discard_zero_alpha = true;
         qt.state.textured = ((disp3dcnt_ & 1U) != 0U) && (tex_fmt != 0U);
         qt.state.modulate = ((active_poly_attr_ >> 4U) & 3U) == 0U;
         qt.tex_param = tex_param_;

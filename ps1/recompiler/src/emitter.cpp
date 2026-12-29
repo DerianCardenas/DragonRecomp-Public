@@ -432,7 +432,12 @@ void emit_function(std::ostringstream& os, const Ps1Function& fn, const Ps1Cfg& 
 EmitResult emit_ps1_c99(const Ps1Cfg& cfg, const dragon::GameConfig& config,
                         const std::filesystem::path& out_dir, const std::string& rom_sha1,
                         const std::string& default_rom_path) {
-    (void)config;
+    // [game].interpreter_only emits an empty dispatch table, so the binary runs
+    // every instruction on the interpreter.
+    static const std::map<uint32_t, Ps1Function> kNoFunctions;
+    const auto& functions = config.interpreter_only ? kNoFunctions : cfg.functions;
+    // [output].split_every: functions per translation unit.
+    const size_t funcs_per_file = std::max<size_t>(1U, config.split_every);
     std::filesystem::create_directories(out_dir);
     EmitResult res{};
 
@@ -441,7 +446,7 @@ EmitResult emit_ps1_c99(const Ps1Cfg& cfg, const dragon::GameConfig& config,
         hdr << "#ifndef DRAGON_PS1_RECOMP_GENERATED_H\n";
         hdr << "#define DRAGON_PS1_RECOMP_GENERATED_H\n\n";
         hdr << "#include \"ps1/cpu_state.h\"\n\n";
-        for (const auto& [addr, fn] : cfg.functions) {
+        for (const auto& [addr, fn] : functions) {
             (void)fn;
             hdr << "void " << func_symbol(addr) << "(Ps1CpuState* cpu);\n";
         }
@@ -452,20 +457,19 @@ EmitResult emit_ps1_c99(const Ps1Cfg& cfg, const dragon::GameConfig& config,
     }
 
     std::vector<const Ps1Function*> all_funcs;
-    all_funcs.reserve(cfg.functions.size());
-    for (const auto& [addr, fn] : cfg.functions) {
+    all_funcs.reserve(functions.size());
+    for (const auto& [addr, fn] : functions) {
         (void)addr;
         all_funcs.push_back(&fn);
     }
 
-    constexpr size_t kFuncsPerFile = 256U;
     const size_t num_chunks =
-        std::max<size_t>(1U, (all_funcs.size() + kFuncsPerFile - 1U) / kFuncsPerFile);
+        std::max<size_t>(1U, (all_funcs.size() + funcs_per_file - 1U) / funcs_per_file);
     for (size_t c = 0; c < num_chunks; ++c) {
         std::ostringstream src;
         src << "#include \"ps1_recomp.h\"\n\n";
-        const size_t begin = c * kFuncsPerFile;
-        const size_t end = std::min(all_funcs.size(), begin + kFuncsPerFile);
+        const size_t begin = c * funcs_per_file;
+        const size_t end = std::min(all_funcs.size(), begin + funcs_per_file);
         for (size_t i = begin; i < end; ++i) {
             emit_function(src, *all_funcs[i], cfg);
             ++res.functions_emitted;
@@ -485,15 +489,15 @@ EmitResult emit_ps1_c99(const Ps1Cfg& cfg, const dragon::GameConfig& config,
         disp << "const char* g_ps1_default_rom_path = \"" << escape_c_string(default_rom_path)
              << "\";\n\n";
         disp << "const Ps1RecompFuncEntry g_ps1_recomp_functions[] = {\n";
-        for (const auto& [addr, fn] : cfg.functions) {
+        for (const auto& [addr, fn] : functions) {
             (void)fn;
             disp << "    { " << hex32(addr) << ", " << func_symbol(addr) << " },\n";
         }
-        if (cfg.functions.empty()) {
+        if (functions.empty()) {
             disp << "    { 0U, NULL },\n";
         }
         disp << "};\n";
-        disp << "const size_t g_ps1_recomp_function_count = " << cfg.functions.size() << "U;\n";
+        disp << "const size_t g_ps1_recomp_function_count = " << functions.size() << "U;\n";
         std::ofstream f(out_dir / "ps1_dispatch.c", std::ios::binary);
         f << disp.str();
         ++res.files_written;

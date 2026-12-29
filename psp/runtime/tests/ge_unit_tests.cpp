@@ -194,10 +194,174 @@ void test_ge_depth_only_clear_reversed_z_sprite_and_swizzle_stride() {
     CHECK((fb[112U * PspGe::kScreenWidth + 110U] & 0x00FFFFFFU) == 0x00FF0000U);
 }
 
+// A runtime with a display list builder: 3D float vertices (color + xyz) by default.
+struct GeHarness {
+    static constexpr uint32_t kList = 0x08901000U;
+    static constexpr uint32_t kVerts = 0x08900000U;
+    static constexpr uint32_t kFb = 0x04000000U;
+
+    PspRuntime rt;
+    std::vector<uint32_t> dl{ge_cmd(0x10, 0x080000U), ge_cmd(0x9C, 0U), ge_cmd(0x9D, 0x040200U),
+                             ge_cmd(0xD2, 3U)};
+    std::vector<uint32_t> fb = std::vector<uint32_t>(PspGe::kScreenWidth * PspGe::kScreenHeight);
+
+    void cmd(uint8_t op, uint32_t arg) { dl.push_back(ge_cmd(op, arg)); }
+
+    // Axis-aligned rectangle as two triangles, in model or (through mode) screen space.
+    void rect(float x0, float y0, float x1, float y1, uint32_t abgr, uint32_t through) {
+        const uint32_t vtype = (7U << 2U) | (3U << 7U) | (through << 23U);
+        const uint32_t base = kVerts + used_vertices_ * 16U;
+        const float xs[6] = {x0, x1, x1, x0, x1, x0};
+        const float ys[6] = {y0, y0, y1, y0, y1, y1};
+        for (uint32_t i = 0; i < 6U; ++i) {
+            rt.bus().write32(base + i * 16U, abgr);
+            write_f32(rt.bus(), base + i * 16U + 4U, xs[i]);
+            write_f32(rt.bus(), base + i * 16U + 8U, ys[i]);
+            write_f32(rt.bus(), base + i * 16U + 12U, 0.0f);
+        }
+        used_vertices_ += 6U;
+        cmd(0x12, vtype);
+        cmd(0x01, base & 0xFFFFFFU);
+        cmd(0x04, (3U << 16U) | 6U);
+    }
+
+    int run() {
+        std::vector<uint32_t> list = dl;
+        list.push_back(ge_cmd(0x0F, 0U));
+        list.push_back(ge_cmd(0x0C, 0U));
+        for (size_t i = 0; i < list.size(); ++i)
+            rt.bus().write32(kList + static_cast<uint32_t>(i) * 4U, list[i]);
+        rt.ge().set_display_framebuf(kFb, 512U, 3U);
+        const int id = rt.ge().enqueue_list(rt.bus(), kList, 0U, -1);
+        rt.ge().present_frame(rt.bus(), fb.data());
+        return id;
+    }
+
+    uint32_t rgb(uint32_t x, uint32_t y) const {
+        return fb[y * PspGe::kScreenWidth + x] & 0x00FFFFFFU;
+    }
+
+private:
+    uint32_t used_vertices_ = 0;
+};
+
+// GE float registers keep the top 24 bits of an IEEE 754 single.
+uint32_t ge_f24(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    return u >> 8U;
+}
+
+void test_ge_viewport_and_offset_registers() {
+    GeHarness h;
+    // Identity matrices: model space is NDC. A half-size viewport centred at
+    // screen (120, 68) covers x 0..240 and y 0..136.
+    h.cmd(0x42, ge_f24(120.0f));
+    h.cmd(0x43, ge_f24(-68.0f));
+    h.cmd(0x45, ge_f24(2048.0f));
+    h.cmd(0x46, ge_f24(2048.0f));
+    h.cmd(0x4C, (2048U - 120U) * 16U);
+    h.cmd(0x4D, (2048U - 68U) * 16U);
+    h.rect(-1.0f, -1.0f, 1.0f, 1.0f, 0xFF0000FFU, 0U);
+    h.run();
+    CHECK(h.rgb(2, 2) == 0x0000FFU);
+    CHECK(h.rgb(237, 133) == 0x0000FFU);
+    CHECK(h.rgb(243, 68) == 0U);
+    CHECK(h.rgb(120, 139) == 0U);
+}
+
+void test_ge_scissor_registers() {
+    GeHarness h;
+    h.cmd(0xD4, 100U | (50U << 10U));
+    h.cmd(0xD5, 199U | (99U << 10U));
+    h.rect(0.0f, 0.0f, 480.0f, 272.0f, 0xFF00FF00U, 1U);
+    h.run();
+    CHECK(h.rgb(100, 50) == 0x00FF00U);
+    CHECK(h.rgb(199, 99) == 0x00FF00U);
+    CHECK(h.rgb(99, 50) == 0U);
+    CHECK(h.rgb(200, 99) == 0U);
+    CHECK(h.rgb(150, 100) == 0U);
+}
+
+void test_ge_blend_function_and_fixed_colors() {
+    GeHarness h;
+    h.rect(0.0f, 0.0f, 480.0f, 272.0f, 0xFF404040U, 1U);
+    h.cmd(0x21, 1U);
+    // FIX + FIX with white constants: additive even though source alpha is 0.
+    h.cmd(0xDF, 10U | (10U << 4U));
+    h.cmd(0xE0, 0xFFFFFFU);
+    h.cmd(0xE1, 0xFFFFFFU);
+    h.rect(0.0f, 0.0f, 100.0f, 100.0f, 0x00000020U, 1U);
+    // dst - src
+    h.cmd(0xDF, 10U | (10U << 4U) | (2U << 8U));
+    h.rect(200.0f, 0.0f, 300.0f, 100.0f, 0xFF000010U, 1U);
+    h.run();
+    CHECK(h.rgb(50, 50) == 0x404060U);
+    CHECK(h.rgb(250, 50) == 0x404030U);
+    CHECK(h.rgb(150, 50) == 0x404040U);
+}
+
+void test_ge_clut_index_and_texture_cache() {
+    GeHarness h;
+    PspBus& bus = h.rt.bus();
+    const uint32_t clut = 0x08910000U;
+    const uint32_t tex = 0x08911000U;
+    for (uint32_t i = 0; i < 32U; ++i)
+        bus.write32(clut + i * 4U, 0xFF000000U | i);
+    for (uint32_t i = 0; i < 64U; ++i)
+        bus.write8(tex + i, 0x34U);  // T8 index 0x34
+
+    // index = ((0x34 >> 2) & 0x7) | (1 << 4) = 0x15
+    h.cmd(0xC5, 3U | (2U << 2U) | (7U << 8U) | (1U << 16U));
+    h.cmd(0xB1, 0x080000U);
+    h.cmd(0xB0, clut & 0xFFFFFFU);
+    h.cmd(0xC4, 4U);  // 32 RGBA8888 entries
+    h.cmd(0x1E, 1U);
+    h.cmd(0xC3, 5U);
+    h.cmd(0xA8, 0x080008U);
+    h.cmd(0xA0, tex & 0xFFFFFFU);
+    h.cmd(0xB8, (3U << 8U) | 3U);  // 8x8
+    h.cmd(0xC9, 1U);               // decal
+    h.rect(0.0f, 0.0f, 100.0f, 100.0f, 0xFFFFFFFFU, 1U);
+    h.rect(200.0f, 0.0f, 300.0f, 100.0f, 0xFFFFFFFFU, 1U);
+    h.cmd(0xC4, 4U);  // reloading the same palette keeps the cache valid
+    h.rect(0.0f, 100.0f, 100.0f, 200.0f, 0xFFFFFFFFU, 1U);
+    h.run();
+    CHECK(h.rgb(50, 50) == 0x000015U);
+    CHECK(h.rgb(250, 50) == 0x000015U);
+    CHECK(h.rgb(50, 150) == 0x000015U);
+    CHECK(h.rt.ge().textures_decoded() == 1U);
+
+    // A new kick decodes again: the CPU may have rewritten the texels.
+    for (uint32_t i = 0; i < 64U; ++i)
+        bus.write8(tex + i, 0x38U);  // index becomes 0x16
+    h.run();
+    CHECK(h.rgb(50, 50) == 0x000016U);
+    CHECK(h.rt.ge().textures_decoded() == 2U);
+}
+
+void test_ge_rejects_unknown_list_ids() {
+    GeHarness h;
+    const int id = h.run();
+    PspGe& ge = h.rt.ge();
+    const int invalid = static_cast<int>(0x80000100U);
+    CHECK(ge.list_sync(id) == 0);
+    CHECK(ge.list_sync(-1) == invalid);
+    CHECK(ge.list_sync(id + 1) == invalid);
+    CHECK(ge.update_stall_addr(h.rt.bus(), -1, 0U) == invalid);
+    CHECK(ge.update_stall_addr(h.rt.bus(), 0, 0U) == invalid);
+    CHECK(ge.update_stall_addr(h.rt.bus(), id, 0U) == 0);
+}
+
 }  // namespace
 
 int main() {
     test_ge_3d_triangle_and_present();
+    test_ge_viewport_and_offset_registers();
+    test_ge_scissor_registers();
+    test_ge_blend_function_and_fixed_colors();
+    test_ge_clut_index_and_texture_cache();
+    test_ge_rejects_unknown_list_ids();
     test_ge_depth_only_clear_reversed_z_sprite_and_swizzle_stride();
     if (g_failures == 0) {
         std::printf("psp_ge_unit_tests: ALL PASSED\n");

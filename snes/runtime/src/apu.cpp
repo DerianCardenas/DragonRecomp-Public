@@ -29,6 +29,12 @@ inline int16_t clamp16(int32_t val) noexcept {
     return static_cast<int16_t>(val);
 }
 
+// Samples between envelope steps for each 5-bit rate (0 = never):
+// https://snes.nesdev.org/wiki/DSP_envelopes
+constexpr std::array<uint16_t, 32> kEnvelopePeriod = {
+    0U,  2048U, 1536U, 1280U, 1024U, 768U, 640U, 512U, 384U, 320U, 256U, 192U, 160U, 128U, 96U, 80U,
+    64U, 48U,   40U,   32U,   24U,   20U,  16U,  12U,  10U,  8U,   6U,   5U,   4U,   3U,   2U,  1U};
+
 }  // namespace
 
 Apu::Apu() noexcept {
@@ -81,6 +87,8 @@ void Apu::reset() noexcept {
 
     spc_cycles_executed_ = 0ULL;
     last_cpu_master_cycles_ = 0ULL;
+    overshoot_cycles_ = 0ULL;
+    dsp_counter_ = 0U;
 
     resample_phase_ = 0U;
     current_dsp_l_ = 0;
@@ -91,7 +99,8 @@ uint8_t Apu::spc_read(uint16_t addr) noexcept {
     if (addr >= 0xFFC0U && ipl_rom_enabled_) {
         return kSpcIplRom[addr - 0xFFC0U];
     }
-    if (addr == 0x00F0U || addr == 0x00F1U) {
+    // Write-only registers read back as $00: https://snes.nesdev.org/wiki/S-SMP
+    if (addr == 0x00F0U || addr == 0x00F1U || (addr >= 0x00FAU && addr <= 0x00FCU)) {
         return 0U;
     }
     if (addr == 0x00F2U) {
@@ -125,9 +134,15 @@ void Apu::spc_write(uint16_t addr, uint8_t val) noexcept {
     aram_[addr] = val;
 
     if (addr == 0x00F1U) {
-        timers_[0].enabled = (val & 0x01U) != 0U;
-        timers_[1].enabled = (val & 0x02U) != 0U;
-        timers_[2].enabled = (val & 0x04U) != 0U;
+        // A 0 -> 1 enable resets the counters: https://snes.nesdev.org/wiki/S-SMP
+        for (size_t i = 0; i < timers_.size(); ++i) {
+            const bool enable = (val & (1U << i)) != 0U;
+            if (enable && !timers_[i].enabled) {
+                timers_[i].stage1 = 0U;
+                timers_[i].counter = 0U;
+            }
+            timers_[i].enabled = enable;
+        }
         if ((val & 0x10U) != 0U) {
             cpu_to_spc_[0] = 0U;
             cpu_to_spc_[1] = 0U;
@@ -144,7 +159,10 @@ void Apu::spc_write(uint16_t addr, uint8_t val) noexcept {
         return;
     }
     if (addr == 0x00F3U) {
-        write_dsp_register(static_cast<uint8_t>(dsp_addr_ & 0x7FU), val);
+        // $80-$FF are a read-only mirror: https://problemkaputt.de/fullsnes.htm
+        if ((dsp_addr_ & 0x80U) == 0U) {
+            write_dsp_register(dsp_addr_, val);
+        }
         return;
     }
     if (addr >= 0x00F4U && addr <= 0x00F7U) {
@@ -201,9 +219,10 @@ void Apu::catchup(uint64_t cpu_master_cycles) noexcept {
     const uint64_t delta_master = cpu_master_cycles - last_cpu_master_cycles_;
     last_cpu_master_cycles_ = cpu_master_cycles;
 
-    // 1 SPC cycle ~= 20.9739 CPU master cycles.
-    // Using integer rational: (delta_master * 1024) / 21477
-    const uint64_t spc_cycles = (delta_master * 1024ULL) / 21477ULL;
+    // 1 SPC cycle ~= 20.9739 CPU master cycles (1024 / 21477). Convert absolute times
+    // so short slices do not lose their fraction.
+    const uint64_t spc_cycles = (cpu_master_cycles * 1024ULL) / 21477ULL -
+                                ((cpu_master_cycles - delta_master) * 1024ULL) / 21477ULL;
     if (spc_cycles > 0ULL) {
         step_cycles(spc_cycles);
     }
@@ -217,9 +236,9 @@ void Apu::step_timers(uint8_t cycles) noexcept {
         t.divider = static_cast<uint16_t>(t.divider + cycles);
         while (t.divider >= t.divider_max) {
             t.divider = static_cast<uint16_t>(t.divider - t.divider_max);
+            // 8-bit up-counter compared for equality, so a target of 0 means 256.
             t.stage1++;
-            const uint16_t target_eff = (t.target == 0U) ? 256U : t.target;
-            if (t.stage1 >= target_eff) {
+            if (t.stage1 == t.target) {
                 t.stage1 = 0U;
                 t.counter = static_cast<uint8_t>((t.counter + 1U) & 0x0FU);
             }
@@ -273,6 +292,10 @@ void Apu::write_dsp_register(uint8_t reg, uint8_t val) noexcept {
         case 0x4CU:
             key_on(val);
             break;
+        case 0x7CU:
+            // Any write clears every end flag: https://problemkaputt.de/fullsnes.htm
+            endx_ = 0U;
+            break;
         case 0x5CU:
             for (size_t i = 0; i < kVoiceCount; ++i) {
                 if ((val & (1U << i)) != 0U) {
@@ -313,6 +336,8 @@ void Apu::key_on(uint8_t voice_mask) noexcept {
         v.active = true;
         v.env_state = DspVoice::EnvState::Attack;
         v.env_level = 0;
+        v.envx = 0U;
+        v.outx = 0;
         v.sample_pos = 0U;
         v.frac_pos = 0U;
         v.prev1 = 0;
@@ -372,71 +397,126 @@ void Apu::decode_next_brr_block(DspVoice& v) noexcept {
             }
 
             v.prev2 = v.prev1;
-            v.prev1 = clamp16(sample);
+            // Clamp to 16 bits, then wrap to 15: https://problemkaputt.de/fullsnes.htm
+            const int32_t clamped = clamp16(sample);
+            v.prev1 = static_cast<int16_t>(((clamped & 0x7FFF) ^ 0x4000) - 0x4000);
             v.decoded_samples[b * 2U + n] = v.prev1;
         }
     }
 
     if (end_flag) {
+        // ENDX is set for looping samples too: https://problemkaputt.de/fullsnes.htm
+        endx_ |= static_cast<uint8_t>(1U << (&v - voices_.data()));
         if (loop_flag) {
             v.brr_block_addr = v.loop_addr;
         } else {
             v.active = false;
-            endx_ |= static_cast<uint8_t>(1U << (&v - voices_.data()));
+            v.env_level = 0;
+            v.envx = 0U;
+            v.outx = 0;
         }
     } else {
         v.brr_block_addr = static_cast<uint16_t>(v.brr_block_addr + 9U);
     }
 }
 
+// ADSR / GAIN envelope: https://snes.nesdev.org/wiki/DSP_envelopes and
+// https://problemkaputt.de/fullsnes.htm
+void Apu::step_envelope(DspVoice& v) noexcept {
+    const auto due = [this](uint8_t rate) noexcept {
+        const uint16_t period = kEnvelopePeriod[rate & 0x1FU];
+        return period != 0U && (dsp_counter_ % period) == 0U;
+    };
+    const auto exponential = [](int32_t level) noexcept {
+        return level - (((level - 1) >> 8) + 1);
+    };
+
+    if (v.env_state == DspVoice::EnvState::Release) {
+        v.env_level -= 8;
+        if (v.env_level <= 0) {
+            v.env_level = 0;
+            v.active = false;
+        }
+        return;
+    }
+
+    if ((v.adsr1 & 0x80U) != 0U) {
+        switch (v.env_state) {
+            case DspVoice::EnvState::Attack: {
+                const uint8_t rate = static_cast<uint8_t>((v.adsr1 & 0x0FU) * 2U + 1U);
+                if (due(rate)) {
+                    v.env_level += (rate == 31U) ? 1024 : 32;
+                    if (v.env_level >= 0x7E0) {
+                        v.env_state = DspVoice::EnvState::Decay;
+                    }
+                }
+                break;
+            }
+            case DspVoice::EnvState::Decay:
+                if (due(static_cast<uint8_t>(((v.adsr1 >> 4U) & 0x07U) * 2U + 16U))) {
+                    v.env_level = exponential(v.env_level);
+                    if (v.env_level <= ((v.adsr2 >> 5U) + 1) * 0x100) {
+                        v.env_state = DspVoice::EnvState::Sustain;
+                    }
+                }
+                break;
+            default:
+                if (due(v.adsr2 & 0x1FU)) {
+                    v.env_level = exponential(v.env_level);
+                }
+                break;
+        }
+    } else if ((v.gain & 0x80U) == 0U) {
+        v.env_level = (v.gain & 0x7FU) * 16;
+    } else if (due(v.gain & 0x1FU)) {
+        switch ((v.gain >> 5U) & 0x03U) {
+            case 0U:
+                v.env_level -= 32;
+                break;
+            case 1U:
+                v.env_level = exponential(v.env_level);
+                break;
+            case 2U:
+                v.env_level += 32;
+                break;
+            default:
+                v.env_level += (v.env_level < 0x600) ? 32 : 8;
+                break;
+        }
+    }
+    v.env_level = std::clamp<int32_t>(v.env_level, 0, 0x7FF);
+}
+
 void Apu::step_dsp_32k() noexcept {
     int32_t mix_l = 0;
     int32_t mix_r = 0;
+    const uint8_t koff = dsp_regs_[0x5CU];
 
-    for (auto& v : voices_) {
+    for (size_t i = 0; i < kVoiceCount; ++i) {
+        DspVoice& v = voices_[i];
         if (!v.active) {
             continue;
         }
 
-        // Envelope update (simplified ADSR model)
-        switch (v.env_state) {
-            case DspVoice::EnvState::Attack:
-                v.env_level += 64;
-                if (v.env_level >= 0x7FF) {
-                    v.env_level = 0x7FF;
-                    v.env_state = DspVoice::EnvState::Decay;
-                }
-                break;
-            case DspVoice::EnvState::Decay:
-                v.env_level -= 16;
-                if (v.env_level <= 0x400) {
-                    v.env_level = 0x400;
-                    v.env_state = DspVoice::EnvState::Sustain;
-                }
-                break;
-            case DspVoice::EnvState::Sustain:
-                // Keep steady sustain
-                break;
-            case DspVoice::EnvState::Release:
-                v.env_level -= 32;
-                if (v.env_level <= 0) {
-                    v.env_level = 0;
-                    v.active = false;
-                }
-                break;
+        // KOFF is a level: a held bit keeps the voice released.
+        if ((koff & (1U << i)) != 0U) {
+            v.env_state = DspVoice::EnvState::Release;
         }
+        step_envelope(v);
         v.envx = static_cast<uint8_t>((v.env_level >> 4) & 0x7FU);
 
-        // Fetch sample
+        // Voice output = sample * envelope >> 11, then VOL >> 6 into the 16-bit mix;
+        // OUTX is its top 8 of 15 bits: https://problemkaputt.de/fullsnes.htm
         const int16_t raw_sample = v.decoded_samples[v.sample_pos & 0x0FU];
-        const int32_t env_sample = (static_cast<int32_t>(raw_sample) * (v.env_level >> 4)) >> 7;
-        v.outx = static_cast<int8_t>(env_sample >> 8);
+        const int32_t env_sample = (static_cast<int32_t>(raw_sample) * v.env_level) >> 11;
+        v.outx = static_cast<int8_t>(env_sample >> 7);
 
-        mix_l += (env_sample * static_cast<int32_t>(v.vol_l)) >> 7;
-        mix_r += (env_sample * static_cast<int32_t>(v.vol_r)) >> 7;
+        mix_l = clamp16(mix_l + ((env_sample * static_cast<int32_t>(v.vol_l)) >> 6));
+        mix_r = clamp16(mix_r + ((env_sample * static_cast<int32_t>(v.vol_r)) >> 6));
 
-        // Advance sample pointer by pitch (0x1000 = 1.0 sample / 32 kHz step)
-        v.frac_pos += (v.pitch == 0U) ? 0x1000U : v.pitch;
+        // Advance by pitch ($1000 = one sample per 32 kHz step, 0 = stopped):
+        // https://snes.nesdev.org/wiki/S-DSP_registers
+        v.frac_pos += v.pitch;
         while (v.frac_pos >= 0x1000U) {
             v.frac_pos -= 0x1000U;
             v.sample_pos++;
@@ -449,6 +529,7 @@ void Apu::step_dsp_32k() noexcept {
         }
     }
 
+    ++dsp_counter_;
     current_dsp_l_ = clamp16((mix_l * static_cast<int32_t>(mvol_l_)) >> 7);
     current_dsp_r_ = clamp16((mix_r * static_cast<int32_t>(mvol_r_)) >> 7);
 }
@@ -770,8 +851,9 @@ void Apu::step_spc_instruction() noexcept {
             spc_push(static_cast<uint8_t>(pc_ >> 8U));
             spc_push(static_cast<uint8_t>(pc_ & 0xFFU));
             spc_push(psw_);
-            psw_ |= 0x04U;
-            psw_ &= ~0x20U;
+            // B set, I cleared: https://problemkaputt.de/fullsnes.htm
+            psw_ |= 0x10U;
+            psw_ &= ~0x04U;
             pc_ = spc_read16(0xFFDEU);
             cycles = 8U;
             break;
@@ -987,9 +1069,9 @@ void Apu::step_spc_instruction() noexcept {
             const auto rel = static_cast<int8_t>(spc_read(pc_++));
             if (a_ != spc_read(dp_addr(d))) {
                 pc_ = static_cast<uint16_t>(static_cast<int32_t>(pc_) + rel);
-                cycles = 5U;
+                cycles = 7U;
             } else {
-                cycles = 3U;
+                cycles = 5U;
             }
             break;
         }
@@ -1367,9 +1449,9 @@ void Apu::step_spc_instruction() noexcept {
             spc_write(a_eff, val);
             if (val != 0U) {
                 pc_ = static_cast<uint16_t>(static_cast<int32_t>(pc_) + rel);
-                cycles = 6U;
+                cycles = 7U;
             } else {
-                cycles = 4U;
+                cycles = 5U;
             }
             break;
         }
@@ -1669,6 +1751,13 @@ void Apu::step_spc_instruction() noexcept {
                 a_ = 0xFFU;
                 y_ = static_cast<uint8_t>(dividend & 0xFFU);
             } else {
+                // V is bit 8 of the quotient:
+                // https://snes.nesdev.org/wiki/SPC-700_instruction_set
+                if (((dividend / x_) & 0x100U) != 0U) {
+                    psw_ |= 0x40U;
+                } else {
+                    psw_ &= ~0x40U;
+                }
                 a_ = static_cast<uint8_t>(dividend / x_);
                 y_ = static_cast<uint8_t>(dividend % x_);
             }
@@ -1984,7 +2073,7 @@ void Apu::step_spc_instruction() noexcept {
         case 0xD7U: {  // MOV [dp]+Y, A
             const uint8_t d = spc_read(pc_++);
             spc_write(dp_ind_y(d), a_);
-            cycles = 6U;
+            cycles = 7U;
             break;
         }
         case 0xD8U: {  // MOV dp, X
@@ -2027,9 +2116,9 @@ void Apu::step_spc_instruction() noexcept {
             const auto rel = static_cast<int8_t>(spc_read(pc_++));
             if (a_ != spc_read(dp_addr(static_cast<uint8_t>(d + x_)))) {
                 pc_ = static_cast<uint16_t>(static_cast<int32_t>(pc_) + rel);
-                cycles = 6U;
+                cycles = 8U;
             } else {
-                cycles = 4U;
+                cycles = 6U;
             }
             break;
         }
@@ -2217,9 +2306,9 @@ void Apu::step_spc_instruction() noexcept {
             y_--;
             if (y_ != 0U) {
                 pc_ = static_cast<uint16_t>(static_cast<int32_t>(pc_) + rel);
-                cycles = 4U;
+                cycles = 6U;
             } else {
-                cycles = 2U;
+                cycles = 4U;
             }
             break;
         }
@@ -2237,10 +2326,16 @@ void Apu::step_spc_instruction() noexcept {
 }
 
 void Apu::step_cycles(uint64_t cycles) noexcept {
-    const uint64_t target = spc_cycles_executed_ + cycles;
+    // Instructions are atomic, so remember how far the last one overran.
+    if (cycles <= overshoot_cycles_) {
+        overshoot_cycles_ -= cycles;
+        return;
+    }
+    const uint64_t target = spc_cycles_executed_ + cycles - overshoot_cycles_;
     while (spc_cycles_executed_ < target && !halted_) {
         step_spc_instruction();
     }
+    overshoot_cycles_ = spc_cycles_executed_ > target ? spc_cycles_executed_ - target : 0ULL;
 }
 
 void Apu::save_snapshot(Snapshot& snap) const noexcept {
@@ -2289,6 +2384,7 @@ void Apu::load_snapshot(const Snapshot& snap) noexcept {
     endx_ = snap.endx;
     spc_cycles_executed_ = snap.spc_cycles_executed;
     last_cpu_master_cycles_ = snap.last_cpu_master_cycles;
+    overshoot_cycles_ = 0ULL;
 }
 
 }  // namespace dragon::snes

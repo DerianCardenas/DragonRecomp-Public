@@ -35,8 +35,10 @@ struct Snippet {
     std::vector<uint8_t> bytes;
 };
 
+// `allow_fallback` is for the cases where the static M/X prediction is wrong on purpose and
+// the generated guard has to hand over to the interpreter.
 void run_snes_differential_test(const char* test_name, std::initializer_list<Snippet> snippets,
-                                const GameConfig& cfg) {
+                                const GameConfig& cfg, bool allow_fallback = false) {
     // 1. Construct a 64 KiB LoROM image (2 banks: $00 and $01, mapped at $8000-$FFFF each).
     std::vector<uint8_t> rom(0x10000, 0xDBU);  // Fill unused bytes with STP ($DB)
     for (const auto& s : snippets) {
@@ -135,7 +137,9 @@ void run_snes_differential_test(const char* test_name, std::initializer_list<Sni
 
     entry_fn(&recomp_cpu);
 
-    assert(recomp_bus.fallback_count() == 0U);
+    if (!allow_fallback) {
+        assert(recomp_bus.fallback_count() == 0U);
+    }
 
     // 6. Compare all registers, flags, master_cycles, and all 128 KiB of WRAM!
     const uint8_t interp_p = cpu_pack_flags(&interp_cpu, 0U);
@@ -515,6 +519,182 @@ void test_interprocedural_mx_mode_and_php_plp_diff() {
     run_snes_differential_test("interproc_mx_php_plp", {s_main, s_set_16bit, s_php_plp}, cfg);
 }
 
+// PLP restores whatever M/X the guest pushed, which static analysis cannot always know.
+// http://www.6502.org/tutorials/65c816opcodes.html#6.8.3
+void test_plp_of_pushed_value_diff() {
+    GameConfig cfg;
+    cfg.name = "plp_pushed_value";
+
+    Snippet s_main{
+        0x00,
+        0x8000,
+        {
+            0x18,
+            0xFB,  // CLC; XCE (m=1, x=1)
+            0xA9,
+            0x00,
+            0x48,  // LDA #$00; PHA
+            0x28,  // PLP -> m=0, x=0, with no PHP in sight
+            0xA9,
+            0x34,
+            0x12,  // LDA #$1234 (16-bit at run time)
+            0x85,
+            0x60,  // STA $60
+            0xDB,  // STP
+        },
+    };
+
+    run_snes_differential_test("plp_pushed_value", {s_main}, cfg, true);
+}
+
+void test_nested_php_plp_diff() {
+    GameConfig cfg;
+    cfg.name = "nested_php_plp";
+
+    Snippet s_main{
+        0x00,
+        0x8000,
+        {
+            0x18,
+            0xFB,  // CLC; XCE (m=1, x=1)
+            0x08,  // PHP (saves m=1, x=1)
+            0xC2,
+            0x30,  // REP #$30
+            0x08,  // PHP (saves m=0, x=0)
+            0xE2,
+            0x30,  // SEP #$30
+            0x28,  // PLP -> m=0, x=0
+            0x28,  // PLP -> m=1, x=1
+            0xA9,
+            0x34,  // LDA #$34 (8-bit again)
+            0x85,
+            0x60,  // STA $60
+            0xDB,  // STP
+        },
+    };
+
+    // Static analysis can follow this one, so no fallback is expected.
+    run_snes_differential_test("nested_php_plp", {s_main}, cfg);
+}
+
+// XCE with a carry the recompiler cannot know: LSR leaves C=1, so the CPU stays in
+// emulation mode and the following REP #$30 changes nothing.
+// http://www.6502.org/tutorials/65c816opcodes.html#6.10.4
+void test_xce_unknown_carry_diff() {
+    GameConfig cfg;
+    cfg.name = "xce_unknown_carry";
+
+    Snippet s_main{
+        0x00,
+        0x8000,
+        {
+            0xA9,
+            0x01,
+            0x4A,  // LDA #$01; LSR A (C=1)
+            0xFB,  // XCE -> stays in emulation
+            0xC2,
+            0x30,  // REP #$30 (no effect on m/x while e=1)
+            0xA9,
+            0x34,  // LDA #$34 (8-bit)
+            0x85,
+            0x62,  // STA $62
+            0xDB,  // STP
+        },
+    };
+
+    run_snes_differential_test("xce_unknown_carry", {s_main}, cfg, true);
+}
+
+void test_jsr_indexed_indirect_callee_changes_mode_diff() {
+    GameConfig cfg;
+    cfg.name = "jsr_indexed_mode_change";
+    cfg.entry_points.push_back({0x8100U, 0, "callee", false, false});
+
+    Snippet s_main{
+        0x00,
+        0x8000,
+        {
+            0x18,
+            0xFB,  // CLC; XCE (m=1, x=1)
+            0xA2,
+            0x00,  // LDX #$00
+            0xFC,
+            0x00,
+            0x82,  // JSR ($8200,X) -> callee returns with m=0, x=0
+            0xA9,
+            0x34,
+            0x12,  // LDA #$1234 (16-bit at run time)
+            0x85,
+            0x64,  // STA $64
+            0xDB,  // STP
+        },
+    };
+    Snippet s_callee{0x00, 0x8100, {0xC2, 0x30, 0x60}};  // REP #$30; RTS
+    Snippet s_table{0x00, 0x8200, {0x00, 0x81}};
+
+    run_snes_differential_test("jsr_indexed_mode_change", {s_main, s_callee, s_table}, cfg, true);
+}
+
+// With e=1 and DL=$00 the pointer of (dp), (dp),Y and (dp,X) wraps inside the direct page.
+// http://www.6502.org/tutorials/65c816opcodes.html#5.9
+void test_emulation_dp_pointer_wrap_diff() {
+    GameConfig cfg;
+    cfg.name = "emu_dp_pointer_wrap";
+
+    Snippet s_main{
+        0x00,
+        0x8000,
+        {
+            0xA9, 0x00, 0x85, 0xFF,        // pointer low byte at $00FF
+            0xA9, 0x02, 0x85, 0x00,        // wrapped high byte at $0000 -> $0200
+            0xA9, 0x03, 0x8D, 0x00, 0x01,  // unwrapped high byte at $0100 -> $0300
+            0xA9, 0x11, 0x8D, 0x00, 0x02,  // $0200 = $11
+            0xA9, 0x22, 0x8D, 0x00, 0x03,  // $0300 = $22
+            0xB2, 0xFF, 0x85, 0x10,        // LDA ($FF); STA $10
+            0xA0, 0x00,                    // LDY #$00
+            0xB1, 0xFF, 0x85, 0x11,        // LDA ($FF),Y; STA $11
+            0xA2, 0x00,                    // LDX #$00
+            0xA1, 0xFF, 0x85, 0x12,        // LDA ($FF,X); STA $12
+            0xDB,                          // STP
+        },
+    };
+
+    run_snes_differential_test("emu_dp_pointer_wrap", {s_main}, cfg);
+}
+
+// WAI is not a jump: execution resumes at the next instruction, even when that
+// instruction starts another block.
+void test_wai_keeps_its_fallthrough() {
+    GameConfig cfg;
+    cfg.name = "wai_fallthrough";
+
+    std::vector<uint8_t> rom(0x10000, 0xDBU);
+    const uint8_t code[] = {
+        0xCB,        // $8000 WAI
+        0xA5, 0x10,  // $8001 loop: LDA $10
+        0xF0, 0xFC,  // BEQ loop
+        0xDB,        // STP
+    };
+    std::memcpy(rom.data(), code, sizeof(code));
+    std::memcpy(rom.data() + 0x7FC0, "SNES DIFF TEST       ", 21);
+    rom[0x7FD5] = 0x20U;
+    rom[0x7FD7] = 0x06U;
+    rom[0x7FDD] = 0xFFU;
+    rom[0x7FDE] = 0xFFU;
+    rom[0x7FFC] = 0x00U;
+    rom[0x7FFD] = 0x80U;
+
+    const Cartridge cart = parse_snes_rom(rom, {}, "lorom");
+    const auto files = dragon::snesrecomp::emit_c99(analyze_snes_rom(cart, cfg), cfg, {});
+    const std::string& src = files.source_chunks.front();
+
+    const size_t wai = src.find("runtime_wai(cpu);");
+    assert(wai != std::string::npos);
+    const size_t next_label = src.find("\nL_", wai);
+    assert(next_label != std::string::npos);
+    assert(src.substr(wai, next_label - wai).find("goto L_8001") != std::string::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -523,6 +703,20 @@ int main() {
     test_jsl_rtl_and_mx_variants_at_same_address();
     test_addressing_mvn_mul_div_and_dma_diff();
     test_interprocedural_mx_mode_and_php_plp_diff();
+    const char* only = std::getenv("SNES_DIFF_ONLY");
+    const std::pair<const char*, void (*)()> regressions[] = {
+        {"plp", test_plp_of_pushed_value_diff},
+        {"nested_php", test_nested_php_plp_diff},
+        {"xce", test_xce_unknown_carry_diff},
+        {"jsr_x", test_jsr_indexed_indirect_callee_changes_mode_diff},
+        {"dp_wrap", test_emulation_dp_pointer_wrap_diff},
+        {"wai", test_wai_keeps_its_fallthrough},
+    };
+    for (const auto& [name, fn] : regressions) {
+        if (only == nullptr || std::strcmp(only, name) == 0) {
+            fn();
+        }
+    }
     std::printf("snes_recomp_diff_tests: all differential tests passed\n");
     return 0;
 }

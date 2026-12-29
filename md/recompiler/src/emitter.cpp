@@ -1,5 +1,7 @@
 #include "mdrecomp/emitter.h"
 
+#include "md/cycles.h"
+
 #include <cstdio>
 #include <fstream>
 #include <sstream>
@@ -33,9 +35,15 @@ void emit_insn(std::ostream& out, const DecodedInsn& insn, const FunctionCfg& fn
     const uint32_t next_pc = (insn.addr + insn.length) & 0x00FFFFFFU;
     const uint16_t op = insn.op;
 
-    // Poll hardware on loop back-edges or calls
-    auto emit_poll = [&]() {
-        out << "    if (cpu->cycles >= cpu->next_event) { if (md_runtime_poll(cpu)) return; }\n";
+    // Poll hardware on loop back-edges or calls. cpu->pc must hold the address
+    // execution resumes at, because md_runtime_poll() may take an interrupt and
+    // the 68000 stacks cpu->pc as the exception frame's return address; leaving
+    // the stale pc of the last fallback instruction there writes a wrong return
+    // address into guest RAM (688 Attack Sub stacked $006800 for a call that had
+    // already pushed its own return address).
+    auto emit_poll = [&](uint32_t resume_pc) {
+        out << "    if (cpu->cycles >= cpu->next_event) { cpu->pc = 0x" << hex6(resume_pc)
+            << "U; if (md_runtime_poll(cpu)) return; }\n";
     };
 
     // Direct C99 translation of common hot instructions & control flow
@@ -60,13 +68,15 @@ void emit_insn(std::ostream& out, const DecodedInsn& insn, const FunctionCfg& fn
     }
     if (op == 0x4E75U) {  // RTS
         out << "    cpu->pc = md_bus_read32(cpu, cpu->a[7]) & 0x00FFFFFFU; cpu->a[7] += 4U; "
-               "cpu->cycles += 16U; return;\n";
+               "cpu->cycles += "
+            << MD_CYCLES_RTS << "U; return;\n";
         return;
     }
     if (op == 0x4E73U) {  // RTE
         out << "    { uint16_t nsr = md_bus_read16(cpu, cpu->a[7]); cpu->a[7] += 2U; "
                "uint32_t npc = md_bus_read32(cpu, cpu->a[7]) & 0x00FFFFFFU; cpu->a[7] += 4U; "
-               "md_set_sr(cpu, nsr); cpu->pc = npc; cpu->cycles += 20U; return; }\n";
+               "md_set_sr(cpu, nsr); cpu->pc = npc; cpu->cycles += "
+            << MD_CYCLES_RTE << "U; return; }\n";
         return;
     }
     if (op == 0x4E72U) {  // STOP #imm
@@ -75,9 +85,14 @@ void emit_insn(std::ostream& out, const DecodedInsn& insn, const FunctionCfg& fn
         return;
     }
     if (insn.flow == FlowKind::BranchUncond && insn.has_target) {
-        out << "    cpu->cycles += 10U;\n";
+        // BRA is a fixed 10; JMP <ea> is 8 plus the jump EA calculation.
+        const uint32_t uncond_cycles = ((op >> 12U) == 0x6U)
+                                           ? MD_CYCLES_BRA
+                                           : md_jmp_cycles(static_cast<uint8_t>((op >> 3U) & 7U),
+                                                           static_cast<uint8_t>(op & 7U));
+        out << "    cpu->cycles += " << uncond_cycles << "U;\n";
         if (insn.target <= insn.addr) {
-            emit_poll();
+            emit_poll(insn.target);
         }
         if (fn.insns.count(insn.target) && fn.internal_labels.count(insn.target)) {
             out << "    goto L_" << hex6(insn.target) << ";\n";
@@ -90,9 +105,14 @@ void emit_insn(std::ostream& out, const DecodedInsn& insn, const FunctionCfg& fn
         return;
     }
     if (insn.flow == FlowKind::Call && insn.has_target) {
+        // BSR is a fixed 18; JSR <ea> is 16 plus the jump EA calculation.
+        const uint32_t call_cycles = ((op >> 12U) == 0x6U)
+                                         ? MD_CYCLES_BSR
+                                         : md_jsr_cycles(static_cast<uint8_t>((op >> 3U) & 7U),
+                                                         static_cast<uint8_t>(op & 7U));
         out << "    cpu->a[7] -= 4U; md_bus_write32(cpu, cpu->a[7], 0x" << hex6(next_pc)
-            << "U); cpu->cycles += 18U;\n";
-        emit_poll();
+            << "U); cpu->cycles += " << call_cycles << "U;\n";
+        emit_poll(insn.target);
         if (cfg.functions.count(insn.target)) {
             out << "    func_" << hex6(insn.target) << "(cpu);\n";
         } else {
@@ -111,7 +131,8 @@ void emit_insn(std::ostream& out, const DecodedInsn& insn, const FunctionCfg& fn
             out << "    if (md_cc_test(cpu->sr, " << static_cast<int>(cc)
                 << "U)) { cpu->cycles += 10U; ";
             if (insn.target <= insn.addr) {
-                out << "if (cpu->cycles >= cpu->next_event) { if (md_runtime_poll(cpu)) return; } ";
+                out << "if (cpu->cycles >= cpu->next_event) { cpu->pc = 0x" << hex6(insn.target)
+                    << "U; if (md_runtime_poll(cpu)) return; } ";
             }
             if (fn.insns.count(insn.target) && fn.internal_labels.count(insn.target)) {
                 out << "goto L_" << hex6(insn.target) << "; ";
@@ -130,7 +151,8 @@ void emit_insn(std::ostream& out, const DecodedInsn& insn, const FunctionCfg& fn
                 << static_cast<int>(dn)
                 << "] & 0xFFFF0000U) | cnt; if (cnt != 0xFFFFU) { cpu->cycles += 10U; ";
             if (insn.target <= insn.addr) {
-                out << "if (cpu->cycles >= cpu->next_event) { if (md_runtime_poll(cpu)) return; } ";
+                out << "if (cpu->cycles >= cpu->next_event) { cpu->pc = 0x" << hex6(insn.target)
+                    << "U; if (md_runtime_poll(cpu)) return; } ";
             }
             if (fn.insns.count(insn.target) && fn.internal_labels.count(insn.target)) {
                 out << "goto L_" << hex6(insn.target) << "; ";
@@ -144,13 +166,13 @@ void emit_insn(std::ostream& out, const DecodedInsn& insn, const FunctionCfg& fn
     }
     if (insn.flow == FlowKind::JumpIndirect) {
         out << "    cpu->pc = 0x" << hex6(insn.addr) << "U; md_runtime_step(cpu);\n";
-        emit_poll();
+        out << "    if (cpu->cycles >= cpu->next_event) { if (md_runtime_poll(cpu)) return; }\n";
         out << "    md_runtime_dispatch(cpu, cpu->pc, 0x" << hex6(insn.addr) << "U); return;\n";
         return;
     }
     if (insn.flow == FlowKind::CallIndirect) {
         out << "    cpu->pc = 0x" << hex6(insn.addr) << "U; md_runtime_step(cpu);\n";
-        emit_poll();
+        out << "    if (cpu->cycles >= cpu->next_event) { if (md_runtime_poll(cpu)) return; }\n";
         out << "    md_runtime_dispatch(cpu, cpu->pc, 0x" << hex6(insn.addr) << "U);\n";
         out << "    if (cpu->stopped == 2U) return;\n";
         out << "    if (cpu->pc != 0x" << hex6(next_pc)
@@ -158,8 +180,17 @@ void emit_insn(std::ostream& out, const DecodedInsn& insn, const FunctionCfg& fn
         return;
     }
 
-    // All other M68000 instructions delegate cleanly to cycle-accurate md_runtime_step(cpu)
+    // All other M68000 instructions delegate cleanly to cycle-accurate
+    // md_runtime_step(cpu), and poll right after it. The interpreter checks for
+    // interrupts at every instruction boundary; polling only at calls and
+    // backward branches lets the recompiled machine run past the point where a
+    // store to a hardware register made an interrupt pending -- 688 Attack Sub
+    // re-enables the V-int from `MOVE.W #$8174,($00C00004).L` at $00B41A and the
+    // interpreter enters the handler at the very next instruction. md_runtime_step
+    // leaves cpu->pc on the following instruction, which is the resume address the
+    // exception frame needs, so no extra assignment is required here.
     out << "    cpu->pc = 0x" << hex6(insn.addr) << "U; md_runtime_step(cpu);\n";
+    out << "    if (cpu->cycles >= cpu->next_event) { if (md_runtime_poll(cpu)) return; }\n";
 }
 
 }  // namespace

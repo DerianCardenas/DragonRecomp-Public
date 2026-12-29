@@ -29,6 +29,7 @@
 
 #include <set>
 #include "dragon/config.h"
+#include "dragon/fallback.h"
 #include "dragon/file_io.h"
 #include "dragon/process.h"
 #include "studio/packager.h"
@@ -582,9 +583,115 @@ bool has_fast_lld_linker(const std::string& cxx_bin) {
 #endif
 }
 
+bool has_same_bytes(const std::filesystem::path& a, const std::filesystem::path& b) {
+    std::error_code ec;
+    const auto size_a = std::filesystem::file_size(a, ec);
+    if (ec) {
+        return false;
+    }
+    const auto size_b = std::filesystem::file_size(b, ec);
+    if (ec || size_a != size_b) {
+        return false;
+    }
+    std::ifstream fa(a, std::ios::binary);
+    std::ifstream fb(b, std::ios::binary);
+    return fa && fb &&
+           std::equal(std::istreambuf_iterator<char>(fa), std::istreambuf_iterator<char>(),
+                      std::istreambuf_iterator<char>(fb));
+}
+
+bool is_object_file(const std::filesystem::path& p) {
+    return p.extension() == ".o" || p.extension() == ".obj";
+}
+
 }  // namespace
 
-Pipeline::Pipeline() = default;
+size_t Pipeline::sync_generated_sources(const std::filesystem::path& staging,
+                                        const std::filesystem::path& gen_dir) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::create_directories(gen_dir, ec);
+
+    std::set<fs::path> emitted;
+    size_t written = 0;
+    for (const auto& entry : fs::directory_iterator(staging, ec)) {
+        if (!entry.is_regular_file()) {
+            continue;
+        }
+        const fs::path dest = gen_dir / entry.path().filename();
+        emitted.insert(entry.path().filename());
+        if (!has_same_bytes(entry.path(), dest)) {
+            fs::copy_file(entry.path(), dest, fs::copy_options::overwrite_existing);
+            ++written;
+        }
+    }
+
+    std::vector<fs::path> stale;
+    for (const auto& entry : fs::directory_iterator(gen_dir, ec)) {
+        const fs::path& p = entry.path();
+        if (entry.is_regular_file() && (p.extension() == ".c" || p.extension() == ".h") &&
+            emitted.count(p.filename()) == 0U) {
+            stale.push_back(p);
+        }
+    }
+    for (fs::path p : stale) {
+        fs::remove(p, ec);
+        if (p.extension() == ".c") {
+            fs::remove(p.replace_extension(".o"), ec);
+            fs::remove(p.replace_extension(".obj"), ec);
+        }
+    }
+    fs::remove_all(staging, ec);
+    return written;
+}
+
+void Pipeline::discard_objects_if_build_changed(
+    const std::filesystem::path& gen_dir, const std::string& flags,
+    const std::vector<std::filesystem::path>& include_dirs) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+
+    std::string signature = flags + "\n";
+    for (const auto& dir : include_dirs) {
+        std::vector<std::string> headers;
+        for (const auto& entry : fs::recursive_directory_iterator(dir, ec)) {
+            if (entry.is_regular_file(ec) && entry.path().extension() == ".h") {
+                const auto stamp = entry.last_write_time(ec).time_since_epoch().count();
+                headers.push_back(entry.path().string() + " " +
+                                  std::to_string(entry.file_size(ec)) + " " +
+                                  std::to_string(stamp));
+            }
+        }
+        std::sort(headers.begin(), headers.end());
+        for (const auto& h : headers) {
+            signature += h + "\n";
+        }
+    }
+
+    const fs::path stamp_path = gen_dir / "build.stamp";
+    std::string previous;
+    if (std::ifstream in{stamp_path, std::ios::binary}) {
+        previous.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    if (previous == signature) {
+        return;
+    }
+    std::vector<fs::path> objects;
+    for (const auto& entry : fs::directory_iterator(gen_dir, ec)) {
+        if (entry.is_regular_file() && is_object_file(entry.path())) {
+            objects.push_back(entry.path());
+        }
+    }
+    for (const auto& p : objects) {
+        fs::remove(p, ec);
+    }
+    std::ofstream(stamp_path, std::ios::binary | std::ios::trunc) << signature;
+}
+
+Pipeline::Pipeline() {
+    const char* flag = std::getenv("DRAGON_SIGNAL_DIAGNOSIS");
+    signal_diagnosis_ = flag != nullptr && std::strcmp(flag, "1") == 0;
+}
 
 Pipeline::~Pipeline() {
     cancel();
@@ -1062,6 +1169,9 @@ bool Pipeline::compile_c_to_binary(const RomInfo& rom, const std::filesystem::pa
         obj_path.replace_extension(".o");
         obj_files.push_back(obj_path);
     }
+
+    discard_objects_if_build_changed(gen_dir, cc_bin + " " + c_opt_flag + " -std=c99",
+                                     {common_inc, frontend_inc, runtime_inc});
 
     std::atomic<size_t> next_idx{0};
     std::atomic<size_t> completed_count{0};
@@ -1638,9 +1748,10 @@ void Pipeline::run_worker(RomInfo rom) {
         return;
 
     // 2. Disassemble & Emit C99
+    const auto staging_dir = cache_base / "generated.staging";
     std::error_code ec_clean;
-    std::filesystem::remove_all(gen_dir, ec_clean);
-    std::filesystem::create_directories(gen_dir, ec_clean);
+    std::filesystem::remove_all(staging_dir, ec_clean);
+    std::filesystem::create_directories(staging_dir, ec_clean);
 
     stage_ = PipelineStage::Disassembling;
     progress_ = 0.25f;
@@ -1657,8 +1768,8 @@ void Pipeline::run_worker(RomInfo rom) {
     const auto tool_path = find_tool(tool_name);
 
     std::vector<std::string> recomp_argv = {
-        tool_path.string(), toml_path.string(), "--rom", rom.file_path.string(), "--out",
-        gen_dir.string(),
+        tool_path.string(),   toml_path.string(), "--rom", rom.file_path.string(), "--out",
+        staging_dir.string(),
     };
     if (desc == nullptr || desc->single_file_recomp) {
         recomp_argv.push_back("--single-file");
@@ -1703,6 +1814,16 @@ void Pipeline::run_worker(RomInfo rom) {
 
     if (cancel_requested_.load())
         return;
+
+    try {
+        const size_t written = sync_generated_sources(staging_dir, gen_dir);
+        append_log(LogLevel::Info, std::to_string(written) + " archivos generados cambiaron");
+    } catch (const std::filesystem::filesystem_error& e) {
+        stage_ = PipelineStage::Failed;
+        std::lock_guard<std::mutex> lock(mutex_);
+        error_msg_ = std::string("No se pudo actualizar el codigo generado: ") + e.what();
+        return;
+    }
 
     // 3. Native C compilation
     stage_ = PipelineStage::CompilingNative;
@@ -1776,17 +1897,10 @@ void Pipeline::run_worker(RomInfo rom) {
     }
 }
 
-void Pipeline::monitor_game_process(int pid, int stderr_fd, RomPlatform platform) {
+void Pipeline::monitor_game_process(int pid, int stderr_fd) {
     char buf[1024];
     std::string line_accum;
     std::string captured_err;
-    std::regex fb_regex(
-        R"(FALLBACK addr=\$([0-9A-Fa-f]{2}):([0-9A-Fa-f]{4}) mode=([0-9A-Fa-f]{2}) from=\$([0-9A-Fa-f]{6}))");
-    std::regex nes_fb_regex(
-        R"(FALLBACK addr=\$([0-9A-Fa-f]{4}) bank=\$([0-9A-Fa-f]{2}) from=\$([0-9A-Fa-f]{4}))");
-    std::regex gba_fb_regex(
-        R"(FALLBACK addr=\$([0-9A-Fa-f]{8}) mode=([0-9A-Fa-f]{2}) from=\$([0-9A-Fa-f]{8}))");
-
     while (true) {
         ssize_t n = read(stderr_fd, buf, sizeof(buf) - 1);
         if (n <= 0) {
@@ -1798,41 +1912,13 @@ void Pipeline::monitor_game_process(int pid, int stderr_fd, RomPlatform platform
 
         size_t pos;
         while ((pos = line_accum.find('\n')) != std::string::npos) {
-            std::string line = line_accum.substr(0, pos);
+            const std::string line = line_accum.substr(0, pos);
             line_accum.erase(0, pos + 1);
 
-            std::smatch match;
-            if (platform == RomPlatform::SNES && std::regex_search(line, match, fb_regex)) {
-                FallbackEvent ev;
-                ev.bank = static_cast<uint8_t>(std::stoul(match[1].str(), nullptr, 16));
-                ev.addr = static_cast<uint16_t>(std::stoul(match[2].str(), nullptr, 16));
-                ev.mode = static_cast<uint8_t>(std::stoul(match[3].str(), nullptr, 16));
-                ev.from_addr = static_cast<uint32_t>(std::stoul(match[4].str(), nullptr, 16));
-
+            if (const auto ev = parse_fallback_line(line)) {
                 std::lock_guard<std::mutex> lock(mutex_);
-                captured_fallbacks_.push_back(ev);
-                unapplied_fallbacks_.push_back(ev);
-            } else if ((platform == RomPlatform::NES || platform == RomPlatform::GameBoy ||
-                        platform == RomPlatform::GameBoyColor) &&
-                       std::regex_search(line, match, nes_fb_regex)) {
-                FallbackEvent ev;
-                ev.addr = static_cast<uint16_t>(std::stoul(match[1].str(), nullptr, 16));
-                ev.bank = static_cast<uint8_t>(std::stoul(match[2].str(), nullptr, 16));
-                ev.from_addr = static_cast<uint32_t>(std::stoul(match[3].str(), nullptr, 16));
-
-                std::lock_guard<std::mutex> lock(mutex_);
-                captured_fallbacks_.push_back(ev);
-                unapplied_fallbacks_.push_back(ev);
-            } else if (platform == RomPlatform::GameBoyAdvance &&
-                       std::regex_search(line, match, gba_fb_regex)) {
-                FallbackEvent ev;
-                ev.addr = static_cast<uint32_t>(std::stoul(match[1].str(), nullptr, 16));
-                ev.mode = static_cast<uint8_t>(std::stoul(match[2].str(), nullptr, 16));
-                ev.from_addr = static_cast<uint32_t>(std::stoul(match[3].str(), nullptr, 16));
-
-                std::lock_guard<std::mutex> lock(mutex_);
-                captured_fallbacks_.push_back(ev);
-                unapplied_fallbacks_.push_back(ev);
+                captured_fallbacks_.push_back(*ev);
+                unapplied_fallbacks_.push_back(*ev);
             }
         }
     }
@@ -1996,8 +2082,6 @@ bool Pipeline::launch_game(bool fullscreen, bool crt_filter, bool auto_save_stat
     } catch (...) {
     }
 
-    const RomPlatform platform = rom_copy.platform;
-
 #if !defined(_WIN32)
     std::vector<char*> argv_ptrs;
     argv_ptrs.reserve(arg_strings.size() + 1);
@@ -2034,8 +2118,7 @@ bool Pipeline::launch_game(bool fullscreen, bool crt_filter, bool auto_save_stat
     if (game_monitor_thread_.joinable()) {
         game_monitor_thread_.join();
     }
-    game_monitor_thread_ =
-        std::thread(&Pipeline::monitor_game_process, this, pid, pipe_fd[0], platform);
+    game_monitor_thread_ = std::thread(&Pipeline::monitor_game_process, this, pid, pipe_fd[0]);
     return true;
 #else
     SECURITY_ATTRIBUTES sa{};
@@ -2077,12 +2160,168 @@ bool Pipeline::launch_game(bool fullscreen, bool crt_filter, bool auto_save_stat
         game_monitor_thread_.join();
     }
     int fd = _open_osfhandle(reinterpret_cast<intptr_t>(h_read), 0);
-    game_monitor_thread_ = std::thread(&Pipeline::monitor_game_process, this,
-                                       static_cast<int>(pi.dwProcessId), fd, platform);
+    game_monitor_thread_ =
+        std::thread(&Pipeline::monitor_game_process, this, static_cast<int>(pi.dwProcessId), fd);
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
     return true;
 #endif
+}
+
+std::optional<FallbackEvent> Pipeline::parse_fallback_line(std::string_view line) {
+    dragon::FallbackRecord rec;
+    if (!dragon::parse_fallback(line, rec)) {
+        return std::nullopt;
+    }
+    FallbackEvent ev;
+    ev.addr = rec.addr;
+    ev.from_addr = rec.from;
+    ev.bank = rec.bank >= 0 ? static_cast<uint8_t>(rec.bank) : uint8_t{0};
+    ev.mode = rec.mode >= 0 ? static_cast<uint8_t>(rec.mode) : uint8_t{0};
+    return ev;
+}
+
+bool Pipeline::is_learnable_fallback(const RomInfo& rom, const FallbackEvent& ev,
+                                     const std::vector<uint8_t>& rom_bytes) {
+    if (rom.platform == RomPlatform::NES) {
+        // NES entry points must be in ROM address space ($8000-$FFFF)
+        if (ev.addr < 0x8000U) {
+            return false;
+        }
+        // Bank index semantics depend on the mapper's bank size:
+        //   mappers 1/2 report 16 KiB bank indices, mapper 4 reports 8 KiB,
+        //   mappers 0/3 have no PRG banking (only bank 0). See
+        //   Bus::current_prg_bank (nes/runtime/src/bus.cpp).
+        uint32_t bank_kb = 0U;
+        switch (rom.mapper) {
+            case 1:
+            case 2:
+                bank_kb = 16U;
+                break;
+            case 4:
+                bank_kb = 8U;
+                break;
+            default:
+                bank_kb = 0U;
+                break;
+        }
+        uint32_t total_banks;
+        if (bank_kb == 0U) {
+            total_banks = 1U;  // mappers 0/3: only bank 0 is valid
+        } else if (rom.prg_size_kb > 0) {
+            total_banks = std::max<uint32_t>(1U, static_cast<uint32_t>(rom.prg_size_kb / bank_kb));
+        } else {
+            total_banks = 256U;  // unknown PRG size: stay permissive
+        }
+        if (ev.bank >= total_banks) {
+            return false;
+        }
+    } else if (rom.platform == RomPlatform::GameBoy || rom.platform == RomPlatform::GameBoyColor) {
+        // Game Boy entry points must be in ROM address space ($0000-$7FFF)
+        if (ev.addr >= 0x8000U) {
+            return false;
+        }
+    } else if (rom.platform == RomPlatform::MasterSystem || rom.platform == RomPlatform::GameGear) {
+        // SMS/GG entry points must be in ROM address space ($0000-$BFFF)
+        if (ev.addr >= 0xC000U) {
+            return false;
+        }
+    } else if (rom.platform == RomPlatform::PCEngine) {
+        // PCE entry points must be in HuCard physical ROM banks ($00-$7F) and >= $4000
+        if (ev.bank >= 0x80U || ev.addr < 0x4000U) {
+            return false;
+        }
+    } else if (rom.platform == RomPlatform::Genesis) {
+        // Genesis entry points must be even addresses inside cartridge ROM ($000100-$3FFFFF)
+        if ((ev.addr & 1U) != 0U || ev.addr < 0x100U || ev.addr >= 0x400000U) {
+            return false;
+        }
+    } else if (rom.platform == RomPlatform::GameBoyAdvance) {
+        // GBA entry points must be in Game Pak ROM address space ($08000000-$0DFFFFFF)
+        if (ev.addr < 0x08000000U || ev.addr >= 0x0E000000U) {
+            return false;
+        }
+        const uint32_t off = ev.addr - 0x08000000U;
+        if (rom.file_size > 0 && off >= rom.file_size) {
+            return false;
+        }
+        if (!rom_bytes.empty() && off + 3 < rom_bytes.size()) {
+            const bool is_thumb = (ev.mode != 0U);
+            if (is_thumb) {
+                const uint16_t hw = static_cast<uint16_t>(rom_bytes[off]) |
+                                    (static_cast<uint16_t>(rom_bytes[off + 1]) << 8);
+                if ((hw & 0xFF00U) == 0xBD00U || (hw & 0xFF00U) == 0xBC00U ||
+                    (hw & 0xFF80U) == 0x4700U || (hw & 0xFF87U) == 0x4687U) {
+                    return false;
+                }
+            } else {
+                const uint32_t w = static_cast<uint32_t>(rom_bytes[off]) |
+                                   (static_cast<uint32_t>(rom_bytes[off + 1]) << 8) |
+                                   (static_cast<uint32_t>(rom_bytes[off + 2]) << 16) |
+                                   (static_cast<uint32_t>(rom_bytes[off + 3]) << 24);
+                if ((w & 0x0FFF8000U) == 0x08BD8000U || (w & 0x0FFFFFF0U) == 0x012FFF10U) {
+                    return false;
+                }
+            }
+        }
+    } else if (rom.platform == RomPlatform::NintendoDS) {
+        // ARM9 code loads into the 4 MiB main RAM.
+        const uint32_t align = (ev.mode != 0U) ? 1U : 3U;
+        if ((ev.addr & align) != 0U || ev.addr < 0x02000000U || ev.addr >= 0x02400000U) {
+            return false;
+        }
+    } else if (rom.platform == RomPlatform::PSP) {
+        // User-mode code lives in main RAM above the kernel partition.
+        if ((ev.addr & 3U) != 0U || ev.addr < 0x08800000U || ev.addr >= 0x0C000000U) {
+            return false;
+        }
+    } else if (rom.platform == RomPlatform::PS1) {
+        // Executables load into KSEG0 RAM; the first 64 KiB belong to the BIOS.
+        if ((ev.addr & 3U) != 0U || ev.addr < 0x80010000U || ev.addr >= 0x80200000U) {
+            return false;
+        }
+    } else {
+        // SNES entry points: skip low RAM ($0000-$1FFF in bank $00-$3F/$80-$BF) or WRAM
+        // ($7E-$7F)
+        if (ev.bank >= 0x7EU) {
+            return false;
+        }
+        if ((ev.bank < 0x40U || (ev.bank >= 0x80U && ev.bank < 0xC0U)) && ev.addr < 0x2000U) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string Pipeline::format_learned_entry(RomPlatform platform, const FallbackEvent& ev) {
+    // Only addr/bank/thumb/name: the config loader rejects unknown keys, and the
+    // recompilers re-derive the remaining CPU state by tracing from the seed.
+    char buf[160];
+    switch (platform) {
+        case RomPlatform::GameBoyAdvance:
+        case RomPlatform::NintendoDS: {
+            const bool is_thumb = (ev.mode != 0U);
+            std::snprintf(
+                buf, sizeof(buf),
+                "[[entry_points]]\naddr = 0x%08X\nthumb = %s\nname = \"Learned_%08X_%s\"\n\n",
+                ev.addr, is_thumb ? "true" : "false", ev.addr, is_thumb ? "thumb" : "arm");
+            break;
+        }
+        case RomPlatform::Genesis:
+        case RomPlatform::PSP:
+        case RomPlatform::PS1:
+            std::snprintf(buf, sizeof(buf),
+                          "[[entry_points]]\naddr = 0x%08X\nname = \"Learned_%08X\"\n\n", ev.addr,
+                          ev.addr);
+            break;
+        default:
+            std::snprintf(
+                buf, sizeof(buf),
+                "[[entry_points]]\naddr = 0x%04X\nbank = 0x%02X\nname = \"Learned_%02X_%04X\"\n\n",
+                ev.addr, ev.bank, ev.bank, ev.addr);
+            break;
+    }
+    return buf;
 }
 
 bool Pipeline::optimize_and_recompile() {
@@ -2117,7 +2356,8 @@ bool Pipeline::optimize_and_recompile() {
     auto already_present = [&](const FallbackEvent& ev) {
         const bool is_thumb = (ev.mode != 0U);
         for (const auto& [bank, addr, thumb] : existing_eps) {
-            if (current_rom.platform == RomPlatform::GameBoyAdvance) {
+            if (current_rom.platform == RomPlatform::GameBoyAdvance ||
+                current_rom.platform == RomPlatform::NintendoDS) {
                 if (addr == ev.addr && thumb == is_thumb) {
                     return true;
                 }
@@ -2143,99 +2383,8 @@ bool Pipeline::optimize_and_recompile() {
     }
 
     for (const auto& ev : to_apply) {
-        if (current_rom.platform == RomPlatform::NES) {
-            // NES entry points must be in ROM address space ($8000-$FFFF)
-            if (ev.addr < 0x8000U) {
-                continue;
-            }
-            // Bank index semantics depend on the mapper's bank size:
-            //   mappers 1/2 report 16 KiB bank indices, mapper 4 reports 8 KiB,
-            //   mappers 0/3 have no PRG banking (only bank 0). See
-            //   Bus::current_prg_bank (nes/runtime/src/bus.cpp).
-            uint32_t bank_kb = 0U;
-            switch (current_rom.mapper) {
-                case 1:
-                case 2:
-                    bank_kb = 16U;
-                    break;
-                case 4:
-                    bank_kb = 8U;
-                    break;
-                default:
-                    bank_kb = 0U;
-                    break;
-            }
-            uint32_t total_banks;
-            if (bank_kb == 0U) {
-                total_banks = 1U;  // mappers 0/3: only bank 0 is valid
-            } else if (current_rom.prg_size_kb > 0) {
-                total_banks = std::max<uint32_t>(
-                    1U, static_cast<uint32_t>(current_rom.prg_size_kb / bank_kb));
-            } else {
-                total_banks = 256U;  // unknown PRG size: stay permissive
-            }
-            if (ev.bank >= total_banks) {
-                continue;
-            }
-        } else if (current_rom.platform == RomPlatform::GameBoy ||
-                   current_rom.platform == RomPlatform::GameBoyColor) {
-            // Game Boy entry points must be in ROM address space ($0000-$7FFF)
-            if (ev.addr >= 0x8000U) {
-                continue;
-            }
-        } else if (current_rom.platform == RomPlatform::MasterSystem ||
-                   current_rom.platform == RomPlatform::GameGear) {
-            // SMS/GG entry points must be in ROM address space ($0000-$BFFF)
-            if (ev.addr >= 0xC000U) {
-                continue;
-            }
-        } else if (current_rom.platform == RomPlatform::PCEngine) {
-            // PCE entry points must be in HuCard physical ROM banks ($00-$7F) and >= $4000
-            if (ev.bank >= 0x80U || ev.addr < 0x4000U) {
-                continue;
-            }
-        } else if (current_rom.platform == RomPlatform::Genesis) {
-            // Genesis entry points must be even addresses inside cartridge ROM ($000100-$3FFFFF)
-            if ((ev.addr & 1U) != 0U || ev.addr < 0x100U || ev.addr >= 0x400000U) {
-                continue;
-            }
-        } else if (current_rom.platform == RomPlatform::GameBoyAdvance) {
-            // GBA entry points must be in Game Pak ROM address space ($08000000-$0DFFFFFF)
-            if (ev.addr < 0x08000000U || ev.addr >= 0x0E000000U) {
-                continue;
-            }
-            const uint32_t off = ev.addr - 0x08000000U;
-            if (current_rom.file_size > 0 && off >= current_rom.file_size) {
-                continue;
-            }
-            if (!gba_rom_bytes.empty() && off + 3 < gba_rom_bytes.size()) {
-                const bool is_thumb = (ev.mode != 0U);
-                if (is_thumb) {
-                    const uint16_t hw = static_cast<uint16_t>(gba_rom_bytes[off]) |
-                                        (static_cast<uint16_t>(gba_rom_bytes[off + 1]) << 8);
-                    if ((hw & 0xFF00U) == 0xBD00U || (hw & 0xFF00U) == 0xBC00U ||
-                        (hw & 0xFF80U) == 0x4700U || (hw & 0xFF87U) == 0x4687U) {
-                        continue;
-                    }
-                } else {
-                    const uint32_t w = static_cast<uint32_t>(gba_rom_bytes[off]) |
-                                       (static_cast<uint32_t>(gba_rom_bytes[off + 1]) << 8) |
-                                       (static_cast<uint32_t>(gba_rom_bytes[off + 2]) << 16) |
-                                       (static_cast<uint32_t>(gba_rom_bytes[off + 3]) << 24);
-                    if ((w & 0x0FFF8000U) == 0x08BD8000U || (w & 0x0FFFFFF0U) == 0x012FFF10U) {
-                        continue;
-                    }
-                }
-            }
-        } else {
-            // SNES entry points: skip low RAM ($0000-$1FFF in bank $00-$3F/$80-$BF) or WRAM
-            // ($7E-$7F)
-            if (ev.bank >= 0x7EU) {
-                continue;
-            }
-            if ((ev.bank < 0x40U || (ev.bank >= 0x80U && ev.bank < 0xC0U)) && ev.addr < 0x2000U) {
-                continue;
-            }
+        if (!is_learnable_fallback(current_rom, ev, gba_rom_bytes)) {
+            continue;
         }
 
         auto key = std::make_tuple(ev.addr, ev.bank, ev.mode);
@@ -2255,27 +2404,9 @@ bool Pipeline::optimize_and_recompile() {
         return false;
     }
 
-    // Emit only addr/bank/name — the config schema's [[entry_points]] does NOT
-    // accept a 'mode' key (the loader throws on unknown keys, which previously
-    // made every SNES recompile fail and discarded the learned entries). The
-    // recompiler re-derives the M/X width by static tracing from each seed, as
-    // it already does for every hand-written entry point.
     out << "\n# --- Auto-Learned Entry Points from Gameplay ---\n";
     for (const auto& ev : valid_eps) {
-        char buf[160];
-        if (current_rom.platform == RomPlatform::GameBoyAdvance) {
-            const bool is_thumb = (ev.mode != 0U);
-            std::snprintf(
-                buf, sizeof(buf),
-                "[[entry_points]]\naddr = 0x%08X\nthumb = %s\nname = \"Learned_%08X_%s\"\n\n",
-                ev.addr, is_thumb ? "true" : "false", ev.addr, is_thumb ? "thumb" : "arm");
-        } else {
-            std::snprintf(
-                buf, sizeof(buf),
-                "[[entry_points]]\naddr = 0x%04X\nbank = 0x%02X\nname = \"Learned_%02X_%04X\"\n\n",
-                ev.addr, ev.bank, ev.bank, ev.addr);
-        }
-        out << buf;
+        out << format_learned_entry(current_rom.platform, ev);
     }
     out.close();
 
@@ -2291,6 +2422,173 @@ bool Pipeline::optimize_and_recompile() {
 
     // Trigger recompile with cleaned config
     return start_pipeline(current_rom);
+}
+
+bool Pipeline::is_busy() const {
+    const auto s = stage_.load();
+    return s == PipelineStage::Analyzing || s == PipelineStage::Disassembling ||
+           s == PipelineStage::Emitting || s == PipelineStage::CompilingNative;
+}
+
+Pipeline::InterpreterSwitch Pipeline::switch_to_interpreter(
+    const RomInfo& rom, const std::filesystem::path& toml_path) {
+    // Spec 008, task 1.2: the list used to stop at GBA, so SMS/GG, PCE
+    // and Genesis never got the interpreter fallback even though their
+    // recompilers do honour `interpreter_only`. NDS/PSP/PS1 still do
+    // not read the flag, so the registry keeps them out until task 2.4
+    // wires it up — offering a repair that does nothing is worse than
+    // offering none.
+    const auto* repair_desc = find_platform(rom.platform);
+    if (repair_desc == nullptr || !repair_desc->honours_interpreter_only ||
+        !std::filesystem::exists(toml_path)) {
+        return InterpreterSwitch::Failed;
+    }
+    std::string content;
+    if (std::ifstream in(toml_path); in.is_open()) {
+        content.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    }
+    if (content.find("interpreter_only") != std::string::npos) {
+        return InterpreterSwitch::AlreadyOn;
+    }
+    const auto pos = content.find("[game]");
+    const auto eol = pos == std::string::npos ? pos : content.find('\n', pos);
+    if (eol == std::string::npos) {
+        return InterpreterSwitch::Failed;
+    }
+    content.insert(eol + 1, "interpreter_only = true\n");
+    std::ofstream(toml_path) << content;
+
+    std::error_code ec;
+    std::filesystem::remove_all(toml_path.parent_path() / "generated", ec);
+    relaunch_after_compile_ = true;
+    start_pipeline(rom);
+    return InterpreterSwitch::Changed;
+}
+
+bool Pipeline::diagnose_from_signals(DiagnosticSymptom symptom, const RomInfo& rom,
+                                     const std::filesystem::path& cache_base,
+                                     DiagnosticResult& res) {
+    // Only what a headless boot can show.
+    if (symptom != DiagnosticSymptom::GrayScreen && symptom != DiagnosticSymptom::BlueScreen &&
+        symptom != DiagnosticSymptom::FreezeOnBoot && symptom != DiagnosticSymptom::CrashOnLaunch) {
+        return false;
+    }
+    const std::filesystem::path binary = output_binary();
+    std::error_code ec;
+    if (is_busy() || binary.empty() || !std::filesystem::exists(binary, ec) ||
+        !std::filesystem::exists(rom.file_path, ec)) {
+        return false;
+    }
+
+    const GameProbe probe =
+        game_probe_
+            ? game_probe_
+            : GameProbe([](const auto& bin, const auto& file, const auto& dir, bool interpreter) {
+                  return probe_game(bin, file, dir, interpreter);
+              });
+    const auto probe_dir = cache_base / "probe";
+    const RunSignals native = probe(binary, rom.file_path, probe_dir / "recompiled", false);
+    if (classify_run(native) == RunHealth::Ok) {
+        res.success = false;
+        res.summary = "La sonda sin ventana arranca y anima; no se cambio nada.";
+        res.details = "Se ejecutaron " + std::to_string(kProbeLateFrames) + " cuadros con " +
+                      std::to_string(native.fallbacks) + " aviso(s) de fallback.";
+        return true;
+    }
+
+    const RunSignals interpreted = probe(binary, rom.file_path, probe_dir / "interpreter", true);
+    const std::string evidence =
+        std::string("Recompilado: ") + run_health_name(classify_run(native)) +
+        "; interprete: " + run_health_name(classify_run(interpreted)) + ".";
+    res.success = false;
+    res.details = evidence;
+    switch (compare_runs(native, interpreted)) {
+        case SignalVerdict::RecompiledFault:
+            if (switch_to_interpreter(rom, cache_base / "game.toml") ==
+                InterpreterSwitch::Changed) {
+                res.success = is_busy();
+                res.summary = res.success
+                                  ? "El fallo esta en el codigo recompilado: se activo el modo "
+                                    "interprete y se esta recompilando."
+                                  : "No se pudo iniciar la recompilacion (pipeline ocupado).";
+            } else {
+                res.summary =
+                    "El fallo esta en el codigo recompilado, pero esta consola o su "
+                    "configuracion no permiten forzar el interprete.";
+            }
+            break;
+        case SignalVerdict::SharedFault:
+            res.summary =
+                "Falla igual con el interprete: es la emulacion del hardware, no la "
+                "recompilacion. No se cambio nada.";
+            break;
+        case SignalVerdict::Inconclusive:
+        case SignalVerdict::NotReproduced:
+            res.summary = "La sonda no permite localizar el fallo. No se cambio nada.";
+            break;
+    }
+    return true;
+}
+
+void Pipeline::finish_diagnosis(const DiagnosticResult& res, const RomInfo& rom,
+                                const std::filesystem::path& toml_path, bool was_running) {
+    // If no recompilation was started, relaunch the game we stopped so the user
+    // is not left with a closed window.
+    if (!is_busy()) {
+        relaunch_after_compile_ = false;
+        if (was_running) {
+            bool fs = false;
+            bool crt = false;
+            bool autosave = false;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                fs = last_fullscreen_;
+                crt = last_crt_;
+                autosave = last_autosave_;
+            }
+            launch_game(fs, crt, autosave);
+        }
+    }
+
+    // Persist an HONEST record of the attempted action (not a claimed repair).
+    try {
+        const auto user_game_toml = get_user_knowledge_dir() / "games" / (rom.sha1 + ".toml");
+        std::filesystem::create_directories(user_game_toml.parent_path());
+        if (std::filesystem::exists(toml_path)) {
+            std::filesystem::copy_file(toml_path, user_game_toml,
+                                       std::filesystem::copy_options::overwrite_existing);
+        }
+        std::string fb_name = "nes_feedback.toml";
+        if (rom.platform == RomPlatform::SNES) {
+            fb_name = "snes_feedback.toml";
+        } else if (rom.platform == RomPlatform::GameBoy ||
+                   rom.platform == RomPlatform::GameBoyColor) {
+            fb_name = "gb_feedback.toml";
+        } else if (rom.platform == RomPlatform::GameBoyAdvance) {
+            fb_name = "gba_feedback.toml";
+        } else if (rom.platform == RomPlatform::MasterSystem ||
+                   rom.platform == RomPlatform::GameGear) {
+            fb_name = "sms_feedback.toml";
+        } else if (rom.platform == RomPlatform::PCEngine) {
+            fb_name = "pce_feedback.toml";
+        } else if (rom.platform == RomPlatform::Genesis) {
+            fb_name = "genesis_feedback.toml";
+        } else if (rom.platform == RomPlatform::NintendoDS) {
+            fb_name = "nds_feedback.toml";
+        } else if (rom.platform == RomPlatform::PSP) {
+            fb_name = "psp_feedback.toml";
+        } else if (rom.platform == RomPlatform::PS1) {
+            fb_name = "ps1_feedback.toml";
+        }
+        const auto console_toml = get_user_knowledge_dir() / fb_name;
+        std::ofstream fb(console_toml, std::ios::app);
+        if (fb.is_open()) {
+            fb << "\n# Diagnostico para " << rom.clean_name << " (SHA-1: " << rom.sha1 << ")\n"
+               << "accion = \"" << res.summary << "\"\n"
+               << "exito  = " << (res.success ? "true" : "false") << "\n";
+        }
+    } catch (...) {
+    }
 }
 
 DiagnosticResult Pipeline::diagnose_and_repair(DiagnosticSymptom symptom) {
@@ -2327,6 +2625,11 @@ DiagnosticResult Pipeline::diagnose_and_repair(DiagnosticSymptom symptom) {
                                 ? custom_ws
                                 : (find_repo_root() / "build" / "studio_cache" / current_rom.sha1);
     const auto toml_path = cache_base / "game.toml";
+
+    if (signal_diagnosis_ && diagnose_from_signals(symptom, current_rom, cache_base, res)) {
+        finish_diagnosis(res, current_rom, toml_path, was_running);
+        return res;
+    }
 
     switch (symptom) {
         case DiagnosticSymptom::FreezeOnBoot:
@@ -2370,38 +2673,8 @@ DiagnosticResult Pipeline::diagnose_and_repair(DiagnosticSymptom symptom) {
             // interrupt timing a block recompiler cannot reproduce. Fall back to
             // the cycle-accurate interpreter for this title by setting
             // interpreter_only in its config, then recompile from scratch.
-            bool changed = false;
-            bool already = false;
-            // Spec 008, task 1.2: the list used to stop at GBA, so SMS/GG, PCE
-            // and Genesis never got the interpreter fallback even though their
-            // recompilers do honour `interpreter_only`. NDS/PSP/PS1 still do
-            // not read the flag, so the registry keeps them out until task 2.4
-            // wires it up — offering a repair that does nothing is worse than
-            // offering none.
-            const auto* repair_desc = find_platform(current_rom.platform);
-            if (repair_desc != nullptr && repair_desc->honours_interpreter_only &&
-                std::filesystem::exists(toml_path)) {
-                std::string content;
-                if (std::ifstream in(toml_path); in.is_open()) {
-                    content.assign((std::istreambuf_iterator<char>(in)),
-                                   std::istreambuf_iterator<char>());
-                }
-                if (content.find("interpreter_only") != std::string::npos) {
-                    already = true;
-                } else if (auto pos = content.find("[game]"); pos != std::string::npos) {
-                    if (auto eol = content.find('\n', pos); eol != std::string::npos) {
-                        content.insert(eol + 1, "interpreter_only = true\n");
-                        std::ofstream out(toml_path);
-                        out << content;
-                        changed = true;
-                    }
-                }
-            }
-            if (changed) {
-                std::error_code ec;
-                std::filesystem::remove_all(cache_base / "generated", ec);
-                relaunch_after_compile_ = true;
-                start_pipeline(current_rom);
+            const InterpreterSwitch outcome = switch_to_interpreter(current_rom, toml_path);
+            if (outcome == InterpreterSwitch::Changed) {
                 res.success = pipeline_busy();
                 res.summary = res.success
                                   ? "Juego cambiado a modo interprete (preciso a ciclo) y "
@@ -2412,7 +2685,7 @@ DiagnosticResult Pipeline::diagnose_and_repair(DiagnosticSymptom symptom) {
                     "interrupciones (p. ej. trucos de pila en el NMI) que la "
                     "recompilacion no reproduce; el interprete los ejecuta con "
                     "exactitud.";
-            } else if (already) {
+            } else if (outcome == InterpreterSwitch::AlreadyOn) {
                 res.success = false;
                 res.summary =
                     "El juego ya esta en modo interprete; el congelamiento no es por "
@@ -2633,66 +2906,7 @@ DiagnosticResult Pipeline::diagnose_and_repair(DiagnosticSymptom symptom) {
         }
     }
 
-    // If no recompilation was started, relaunch the game we stopped so the user
-    // is not left with a closed window.
-    if (!pipeline_busy()) {
-        relaunch_after_compile_ = false;
-        if (was_running) {
-            bool fs = false;
-            bool crt = false;
-            bool autosave = false;
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                fs = last_fullscreen_;
-                crt = last_crt_;
-                autosave = last_autosave_;
-            }
-            launch_game(fs, crt, autosave);
-        }
-    }
-
-    // Persist an HONEST record of the attempted action (not a claimed repair).
-    try {
-        const auto user_game_toml =
-            get_user_knowledge_dir() / "games" / (current_rom.sha1 + ".toml");
-        std::filesystem::create_directories(user_game_toml.parent_path());
-        if (std::filesystem::exists(toml_path)) {
-            std::filesystem::copy_file(toml_path, user_game_toml,
-                                       std::filesystem::copy_options::overwrite_existing);
-        }
-        std::string fb_name = "nes_feedback.toml";
-        if (current_rom.platform == RomPlatform::SNES) {
-            fb_name = "snes_feedback.toml";
-        } else if (current_rom.platform == RomPlatform::GameBoy ||
-                   current_rom.platform == RomPlatform::GameBoyColor) {
-            fb_name = "gb_feedback.toml";
-        } else if (current_rom.platform == RomPlatform::GameBoyAdvance) {
-            fb_name = "gba_feedback.toml";
-        } else if (current_rom.platform == RomPlatform::MasterSystem ||
-                   current_rom.platform == RomPlatform::GameGear) {
-            fb_name = "sms_feedback.toml";
-        } else if (current_rom.platform == RomPlatform::PCEngine) {
-            fb_name = "pce_feedback.toml";
-        } else if (current_rom.platform == RomPlatform::Genesis) {
-            fb_name = "genesis_feedback.toml";
-        } else if (current_rom.platform == RomPlatform::NintendoDS) {
-            fb_name = "nds_feedback.toml";
-        } else if (current_rom.platform == RomPlatform::PSP) {
-            fb_name = "psp_feedback.toml";
-        } else if (current_rom.platform == RomPlatform::PS1) {
-            fb_name = "ps1_feedback.toml";
-        }
-        const auto console_toml = get_user_knowledge_dir() / fb_name;
-        std::ofstream fb(console_toml, std::ios::app);
-        if (fb.is_open()) {
-            fb << "\n# Diagnostico para " << current_rom.clean_name
-               << " (SHA-1: " << current_rom.sha1 << ")\n"
-               << "accion = \"" << res.summary << "\"\n"
-               << "exito  = " << (res.success ? "true" : "false") << "\n";
-        }
-    } catch (...) {
-    }
-
+    finish_diagnosis(res, current_rom, toml_path, was_running);
     return res;
 }
 

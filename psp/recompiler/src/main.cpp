@@ -3,6 +3,7 @@
 #include <string>
 
 #include "dragon/config.h"
+#include "dragon/report_writer.h"
 #include "psp/loader.h"
 #include "psprecomp/disassembler.h"
 #include "psprecomp/emitter.h"
@@ -59,6 +60,20 @@ int main(int argc, char** argv) {
     const auto cfg = dragon::psprecomp::disassemble_psp(img, config);
     const auto emitted =
         dragon::psprecomp::emit_psp_c99(cfg, config, out_dir, img.sha1_hex, rom_path.string());
+
+    try {
+        dragon::write_report(out_dir, {"psprecomp",
+                                       config.platform,
+                                       config.name,
+                                       img.sha1_hex,
+                                       config.interpreter_only,
+                                       emitted.functions_emitted,
+                                       emitted.instructions_emitted,
+                                       {{"import_stubs", img.imports.size()}}});
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "psprecomp: cannot write report.toml: %s\n", e.what());
+        return 1;
+    }
 
     std::printf("psprecomp: '%s' (%s)\n", img.title.c_str(), rom_path.string().c_str());
     std::printf("  Disc ID:            %s\n", img.disc_id.empty() ? "(none)" : img.disc_id.c_str());

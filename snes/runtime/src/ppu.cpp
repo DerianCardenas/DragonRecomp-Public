@@ -37,6 +37,55 @@ inline uint8_t clamp5(int32_t val) noexcept {
     return static_cast<uint8_t>(val);
 }
 
+// One 4-bit window select field. In each 2-bit pair bit 0 inverts the window and bit 1
+// enables it. https://snes.nesdev.org/wiki/PPU_registers#W12SEL
+bool window_mask(uint8_t wsel, uint8_t wlog, bool in_w1, bool in_w2) noexcept {
+    const bool w1_en = (wsel & 0x02U) != 0U;
+    const bool w2_en = (wsel & 0x08U) != 0U;
+    in_w1 = in_w1 != ((wsel & 0x01U) != 0U);
+    in_w2 = in_w2 != ((wsel & 0x04U) != 0U);
+
+    if (!w1_en || !w2_en) {
+        return (w1_en && in_w1) || (w2_en && in_w2);
+    }
+    switch (wlog) {
+        case 0:  // OR
+            return in_w1 || in_w2;
+        case 1:  // AND
+            return in_w1 && in_w2;
+        case 2:  // XOR
+            return in_w1 != in_w2;
+        default:  // XNOR
+            return in_w1 == in_w2;
+    }
+}
+
+// CGWSEL region field: 0 = nowhere, 1 = outside the colour window, 2 = inside it,
+// 3 = everywhere. https://problemkaputt.de/fullsnes.htm#snesppucolormath
+bool in_cgwsel_region(uint8_t field, bool in_color_window) noexcept {
+    switch (field & 0x03U) {
+        case 1:
+            return !in_color_window;
+        case 2:
+            return in_color_window;
+        case 3:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Mode 7 scroll and centre registers are 13-bit two's complement.
+int32_t sign_extend13(int16_t value) noexcept {
+    const int32_t low = static_cast<int32_t>(static_cast<uint16_t>(value) & 0x1FFFU);
+    return (low & 0x1000) != 0 ? low - 0x2000 : low;
+}
+
+// (scroll - centre) keeps its sign and 10 bits of magnitude.
+int32_t clip_mode7_offset(int32_t value) noexcept {
+    return (value & 0x2000) != 0 ? (value | ~0x3FF) : (value & 0x3FF);
+}
+
 }  // namespace
 
 Ppu::Ppu() noexcept {
@@ -163,9 +212,7 @@ uint8_t Ppu::read_register(uint8_t reg) noexcept {
             return static_cast<uint8_t>((mpy_result_ >> 8) & 0xFF);
         case 0x36U:  // MPYH
             return static_cast<uint8_t>((mpy_result_ >> 16) & 0xFF);
-        case 0x37U:  // SLHV: latch H/V counters
-            latched_h_ = 0U;
-            latched_v_ = 0U;
+        case 0x37U:  // SLHV: the bus latches the counters, it knows the beam position
             return 0U;
         case 0x38U: {  // OAMDATAREAD
             const uint8_t val = oam_[oam_addr_ % 544U];
@@ -271,9 +318,9 @@ void Ppu::write_register(uint8_t reg, uint8_t value) noexcept {
         case 0x0CU:  // BG34NBA
             bg34nba_ = value;
             break;
-        case 0x0DU:  // BG1HOFS / M7HOFS
+        case 0x0DU:  // BG1HOFS / M7HOFS. https://snes.nesdev.org/wiki/PPU_registers#BG1HOFS
             bg_hofs_[0] = static_cast<uint16_t>((static_cast<uint16_t>(value) << 8U) |
-                                                (bg_hofs_latch_ & ~7U) | (bg_ofs_latch_ & 7U));
+                                                (bg_ofs_latch_ & ~7U) | (bg_hofs_latch_ & 7U));
             bg_hofs_latch_ = value;
             bg_ofs_latch_ = value;
             m7_hofs_ = static_cast<int16_t>((static_cast<uint16_t>(value) << 8U) | m7_latch_);
@@ -288,7 +335,7 @@ void Ppu::write_register(uint8_t reg, uint8_t value) noexcept {
             break;
         case 0x0FU:  // BG2HOFS
             bg_hofs_[1] = static_cast<uint16_t>((static_cast<uint16_t>(value) << 8U) |
-                                                (bg_hofs_latch_ & ~7U) | (bg_ofs_latch_ & 7U));
+                                                (bg_ofs_latch_ & ~7U) | (bg_hofs_latch_ & 7U));
             bg_hofs_latch_ = value;
             bg_ofs_latch_ = value;
             break;
@@ -299,7 +346,7 @@ void Ppu::write_register(uint8_t reg, uint8_t value) noexcept {
             break;
         case 0x11U:  // BG3HOFS
             bg_hofs_[2] = static_cast<uint16_t>((static_cast<uint16_t>(value) << 8U) |
-                                                (bg_hofs_latch_ & ~7U) | (bg_ofs_latch_ & 7U));
+                                                (bg_ofs_latch_ & ~7U) | (bg_hofs_latch_ & 7U));
             bg_hofs_latch_ = value;
             bg_ofs_latch_ = value;
             break;
@@ -310,7 +357,7 @@ void Ppu::write_register(uint8_t reg, uint8_t value) noexcept {
             break;
         case 0x13U:  // BG4HOFS
             bg_hofs_[3] = static_cast<uint16_t>((static_cast<uint16_t>(value) << 8U) |
-                                                (bg_hofs_latch_ & ~7U) | (bg_ofs_latch_ & 7U));
+                                                (bg_ofs_latch_ & ~7U) | (bg_hofs_latch_ & 7U));
             bg_hofs_latch_ = value;
             bg_ofs_latch_ = value;
             break;
@@ -493,88 +540,13 @@ bool Ppu::eval_layer_window(uint8_t layer_idx, uint16_t x) const noexcept {
         wlog = wobjlog_ & 0x03U;
     }
 
-    const bool w1_en = (wsel & 0x01U) != 0U;
-    const bool w1_inv = (wsel & 0x02U) != 0U;
-    const bool w2_en = (wsel & 0x04U) != 0U;
-    const bool w2_inv = (wsel & 0x08U) != 0U;
-
-    if (!w1_en && !w2_en) {
-        return false;
-    }
-
-    bool in_w1 = (x >= wh0_ && x <= wh1_);
-    if (w1_inv) {
-        in_w1 = !in_w1;
-    }
-
-    bool in_w2 = (x >= wh2_ && x <= wh3_);
-    if (w2_inv) {
-        in_w2 = !in_w2;
-    }
-
-    if (w1_en && !w2_en) {
-        return in_w1;
-    }
-    if (!w1_en && w2_en) {
-        return in_w2;
-    }
-
-    switch (wlog) {
-        case 0:  // OR
-            return in_w1 || in_w2;
-        case 1:  // AND
-            return in_w1 && in_w2;
-        case 2:  // XOR
-            return in_w1 ^ in_w2;
-        case 3:  // XNOR
-            return !(in_w1 ^ in_w2);
-        default:
-            return false;
-    }
+    return window_mask(wsel, wlog, x >= wh0_ && x <= wh1_, x >= wh2_ && x <= wh3_);
 }
 
 bool Ppu::eval_color_window(uint16_t x) const noexcept {
     const uint8_t wsel = (wobjsel_ >> 4U) & 0x0FU;
     const uint8_t wlog = (wobjlog_ >> 2U) & 0x03U;
-
-    const bool w1_en = (wsel & 0x01U) != 0U;
-    const bool w1_inv = (wsel & 0x02U) != 0U;
-    const bool w2_en = (wsel & 0x04U) != 0U;
-    const bool w2_inv = (wsel & 0x08U) != 0U;
-
-    if (!w1_en && !w2_en) {
-        return false;
-    }
-
-    bool in_w1 = (x >= wh0_ && x <= wh1_);
-    if (w1_inv) {
-        in_w1 = !in_w1;
-    }
-
-    bool in_w2 = (x >= wh2_ && x <= wh3_);
-    if (w2_inv) {
-        in_w2 = !in_w2;
-    }
-
-    if (w1_en && !w2_en) {
-        return in_w1;
-    }
-    if (!w1_en && w2_en) {
-        return in_w2;
-    }
-
-    switch (wlog) {
-        case 0:
-            return in_w1 || in_w2;
-        case 1:
-            return in_w1 && in_w2;
-        case 2:
-            return in_w1 ^ in_w2;
-        case 3:
-            return !(in_w1 ^ in_w2);
-        default:
-            return false;
-    }
+    return window_mask(wsel, wlog, x >= wh0_ && x <= wh1_, x >= wh2_ && x <= wh3_);
 }
 
 void Ppu::evaluate_sprites_on_scanline(uint16_t y,
@@ -693,10 +665,13 @@ void Ppu::render_bg_scanline(uint8_t bg_idx, uint8_t bpp, uint16_t y,
     const bool tile_16x16 = (bgmode_ & (0x10U << bg_idx)) != 0U;
     const uint16_t tile_size = tile_16x16 ? 16U : 8U;
     const uint16_t words_per_tile = static_cast<uint16_t>(bpp * 4U);
+    // Framebuffer row 0 is scanline 1 (scanline 0 is never shown), while sprites already
+    // appear one line below their Y. https://snes.nesdev.org/wiki/PPU_registers#BG1VOFS
+    const uint16_t screen_line = static_cast<uint16_t>(y + 1U);
 
     for (uint16_t x = 0; x < kScreenWidth; ++x) {
         const uint16_t fine_x = static_cast<uint16_t>((x + bg_hofs_[bg_idx]) & 0x03FFU);
-        const uint16_t fine_y = static_cast<uint16_t>((y + bg_vofs_[bg_idx]) & 0x03FFU);
+        const uint16_t fine_y = static_cast<uint16_t>((screen_line + bg_vofs_[bg_idx]) & 0x03FFU);
 
         const uint16_t tile_x = fine_x / tile_size;
         const uint16_t tile_y = fine_y / tile_size;
@@ -805,20 +780,24 @@ void Ppu::render_bg_scanline(uint8_t bg_idx, uint8_t bpp, uint16_t y,
 
 void Ppu::render_mode7_scanline(uint16_t y,
                                 std::array<LayerPixel, kScreenWidth>& out_bg1) const noexcept {
-    const int32_t y_screen =
-        (m7sel_ & 0x02U) ? (255 - static_cast<int32_t>(y)) : static_cast<int32_t>(y);
-    const int32_t y_diff = y_screen + m7_vofs_ - m7y_;
+    const int32_t line = static_cast<int32_t>(y) + 1;
+    const int32_t y_screen = (m7sel_ & 0x02U) ? (255 - line) : line;
+    // https://problemkaputt.de/fullsnes.htm#snesppurotationscaling
+    const int32_t center_x = sign_extend13(m7x_);
+    const int32_t center_y = sign_extend13(m7y_);
+    const int32_t origin_x = clip_mode7_offset(sign_extend13(m7_hofs_) - center_x);
+    const int32_t y_diff = y_screen + clip_mode7_offset(sign_extend13(m7_vofs_) - center_y);
     const uint8_t repeat_mode = (m7sel_ >> 6U) & 0x03U;
 
     for (uint16_t x = 0; x < kScreenWidth; ++x) {
         const int32_t x_screen =
             (m7sel_ & 0x01U) ? (255 - static_cast<int32_t>(x)) : static_cast<int32_t>(x);
-        const int32_t x_diff = x_screen + m7_hofs_ - m7x_;
+        const int32_t x_diff = x_screen + origin_x;
 
         const int32_t x_map = ((static_cast<int32_t>(m7a_) * x_diff) >> 8) +
-                              ((static_cast<int32_t>(m7b_) * y_diff) >> 8) + m7x_;
+                              ((static_cast<int32_t>(m7b_) * y_diff) >> 8) + center_x;
         const int32_t y_map = ((static_cast<int32_t>(m7c_) * x_diff) >> 8) +
-                              ((static_cast<int32_t>(m7d_) * y_diff) >> 8) + m7y_;
+                              ((static_cast<int32_t>(m7d_) * y_diff) >> 8) + center_y;
 
         const bool out_of_bounds = (x_map < 0 || x_map >= 1024 || y_map < 0 || y_map >= 1024);
 
@@ -985,8 +964,34 @@ void Ppu::render_scanline(uint16_t y) noexcept {
                 if (obj_on && objs[x].priority == 0U) {
                     return make_px(objs[x].color, 4U, objs[x].palette);
                 }
+            } else if (mode >= 2U) {
+                // Modes 2-6: S3 1H S2 2H S1 1L S0 2L. https://snes.nesdev.org/wiki/Backgrounds
+                if (obj_on && objs[x].priority == 3U) {
+                    return make_px(objs[x].color, 4U, objs[x].palette);
+                }
+                if (bg1_on && bgs[0][x].priority == 1U) {
+                    return make_px(bgs[0][x].color, 0U);
+                }
+                if (obj_on && objs[x].priority == 2U) {
+                    return make_px(objs[x].color, 4U, objs[x].palette);
+                }
+                if (bg2_on && bgs[1][x].priority == 1U) {
+                    return make_px(bgs[1][x].color, 1U);
+                }
+                if (obj_on && objs[x].priority == 1U) {
+                    return make_px(objs[x].color, 4U, objs[x].palette);
+                }
+                if (bg1_on) {
+                    return make_px(bgs[0][x].color, 0U);
+                }
+                if (obj_on) {
+                    return make_px(objs[x].color, 4U, objs[x].palette);
+                }
+                if (bg2_on) {
+                    return make_px(bgs[1][x].color, 1U);
+                }
             } else {
-                // Generic order for modes 0, 2..6
+                // Mode 0
                 if (obj_on && objs[x].priority == 3U) {
                     return make_px(objs[x].color, 4U, objs[x].palette);
                 }
@@ -1043,39 +1048,37 @@ void Ppu::render_scanline(uint16_t y) noexcept {
             color_math_enable = (cgadsub_ & 0x20U) != 0U;  // Backdrop
         }
 
-        // Color window clipping check ($2130 CGWSEL bits 6-7)
-        const uint8_t math_clip = (cgwsel_ >> 6U) & 0x03U;
+        // CGWSEL bits 7-6 force the main screen black, bits 5-4 prevent colour math.
         const bool in_color_window = eval_color_window(x);
-        if (math_clip == 1U && !in_color_window) {
-            color_math_enable = false;
-        } else if (math_clip == 2U && in_color_window) {
-            color_math_enable = false;
-        } else if (math_clip == 3U) {
+        const bool forced_black = in_cgwsel_region(cgwsel_ >> 6U, in_color_window);
+        if (in_cgwsel_region(cgwsel_ >> 4U, in_color_window)) {
             color_math_enable = false;
         }
 
-        uint8_t out_r = main_px.r;
-        uint8_t out_g = main_px.g;
-        uint8_t out_b = main_px.b;
+        uint8_t out_r = forced_black ? 0U : main_px.r;
+        uint8_t out_g = forced_black ? 0U : main_px.g;
+        uint8_t out_b = forced_black ? 0U : main_px.b;
 
         if (color_math_enable) {
             uint8_t sec_r = fixed_r_;
             uint8_t sec_g = fixed_g_;
             uint8_t sec_b = fixed_b_;
 
-            // If sub screen is enabled for color math and has a non-backdrop pixel
-            if (ts_ != 0U && sub_px.layer != 5U) {
+            // CGWSEL bit 1 selects the sub screen; its backdrop is the fixed colour.
+            const bool use_sub = (cgwsel_ & 0x02U) != 0U;
+            const bool sub_transparent = use_sub && sub_px.layer == 5U;
+            if (use_sub && !sub_transparent) {
                 sec_r = sub_px.r;
                 sec_g = sub_px.g;
                 sec_b = sub_px.b;
             }
 
             const bool is_subtract = (cgadsub_ & 0x80U) != 0U;
-            const bool is_half = (cgadsub_ & 0x40U) != 0U;
+            const bool is_half = (cgadsub_ & 0x40U) != 0U && !forced_black && !sub_transparent;
 
-            int32_t mr = static_cast<int32_t>(main_px.r);
-            int32_t mg = static_cast<int32_t>(main_px.g);
-            int32_t mb = static_cast<int32_t>(main_px.b);
+            int32_t mr = static_cast<int32_t>(out_r);
+            int32_t mg = static_cast<int32_t>(out_g);
+            int32_t mb = static_cast<int32_t>(out_b);
 
             const int32_t sr = static_cast<int32_t>(sec_r);
             const int32_t sg = static_cast<int32_t>(sec_g);

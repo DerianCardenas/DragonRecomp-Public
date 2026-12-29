@@ -33,6 +33,10 @@ if(DRAGON_BUILD_TESTS)
   target_link_libraries(gb_ppu_unit_tests PRIVATE gb_runtime dragon_warnings)
   add_test(NAME gb_ppu_unit_tests COMMAND gb_ppu_unit_tests)
 
+  add_executable(gb_timer_unit_tests tests/timer_unit_tests.cpp)
+  target_link_libraries(gb_timer_unit_tests PRIVATE gb_runtime dragon_warnings)
+  add_test(NAME gb_timer_unit_tests COMMAND gb_timer_unit_tests)
+
   add_executable(gb_apu_unit_tests tests/apu_unit_tests.cpp)
   target_link_libraries(gb_apu_unit_tests PRIVATE gb_runtime dragon_warnings)
   add_test(NAME gb_apu_unit_tests COMMAND gb_apu_unit_tests)

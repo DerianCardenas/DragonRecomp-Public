@@ -28,77 +28,143 @@ std::string func_name(uint8_t bank, uint16_t addr) {
 
 std::string r8_read_expr(uint8_t idx) {
     switch (idx & 7U) {
-        case 0: return "cpu->b";
-        case 1: return "cpu->c";
-        case 2: return "cpu->d";
-        case 3: return "cpu->e";
-        case 4: return "cpu->h";
-        case 5: return "cpu->l";
-        case 6: return "sms_bus_read(cpu, sms_hl(cpu))";
-        case 7: return "cpu->a";
-        default: return "0";
+        case 0:
+            return "cpu->b";
+        case 1:
+            return "cpu->c";
+        case 2:
+            return "cpu->d";
+        case 3:
+            return "cpu->e";
+        case 4:
+            return "cpu->h";
+        case 5:
+            return "cpu->l";
+        case 6:
+            return "sms_bus_read(cpu, sms_hl(cpu))";
+        case 7:
+            return "cpu->a";
+        default:
+            return "0";
     }
 }
 
 void emit_r8_write(std::ostringstream& os, uint8_t idx, const std::string& expr) {
     switch (idx & 7U) {
-        case 0: os << "    cpu->b = " << expr << ";\n"; break;
-        case 1: os << "    cpu->c = " << expr << ";\n"; break;
-        case 2: os << "    cpu->d = " << expr << ";\n"; break;
-        case 3: os << "    cpu->e = " << expr << ";\n"; break;
-        case 4: os << "    cpu->h = " << expr << ";\n"; break;
-        case 5: os << "    cpu->l = " << expr << ";\n"; break;
-        case 6: os << "    sms_bus_write(cpu, sms_hl(cpu), " << expr << ");\n"; break;
-        case 7: os << "    cpu->a = " << expr << ";\n"; break;
-        default: break;
+        case 0:
+            os << "    cpu->b = " << expr << ";\n";
+            break;
+        case 1:
+            os << "    cpu->c = " << expr << ";\n";
+            break;
+        case 2:
+            os << "    cpu->d = " << expr << ";\n";
+            break;
+        case 3:
+            os << "    cpu->e = " << expr << ";\n";
+            break;
+        case 4:
+            os << "    cpu->h = " << expr << ";\n";
+            break;
+        case 5:
+            os << "    cpu->l = " << expr << ";\n";
+            break;
+        case 6:
+            os << "    sms_bus_write(cpu, sms_hl(cpu), " << expr << ");\n";
+            break;
+        case 7:
+            os << "    cpu->a = " << expr << ";\n";
+            break;
+        default:
+            break;
     }
 }
 
 std::string rp_read_expr(uint8_t idx) {
     switch (idx & 3U) {
-        case 0: return "sms_bc(cpu)";
-        case 1: return "sms_de(cpu)";
-        case 2: return "sms_hl(cpu)";
-        case 3: return "cpu->sp";
-        default: return "0";
+        case 0:
+            return "sms_bc(cpu)";
+        case 1:
+            return "sms_de(cpu)";
+        case 2:
+            return "sms_hl(cpu)";
+        case 3:
+            return "cpu->sp";
+        default:
+            return "0";
     }
 }
 
 void emit_rp_write(std::ostringstream& os, uint8_t idx, const std::string& expr) {
     switch (idx & 3U) {
-        case 0: os << "    sms_set_bc(cpu, " << expr << ");\n"; break;
-        case 1: os << "    sms_set_de(cpu, " << expr << ");\n"; break;
-        case 2: os << "    sms_set_hl(cpu, " << expr << ");\n"; break;
-        case 3: os << "    cpu->sp = " << expr << ";\n"; break;
-        default: break;
+        case 0:
+            os << "    sms_set_bc(cpu, " << expr << ");\n";
+            break;
+        case 1:
+            os << "    sms_set_de(cpu, " << expr << ");\n";
+            break;
+        case 2:
+            os << "    sms_set_hl(cpu, " << expr << ");\n";
+            break;
+        case 3:
+            os << "    cpu->sp = " << expr << ";\n";
+            break;
+        default:
+            break;
     }
 }
 
 std::string cc_expr(uint8_t cc) {
     switch (cc & 7U) {
-        case 0: return "((cpu->f & SMS_FLAG_Z) == 0U)";
-        case 1: return "((cpu->f & SMS_FLAG_Z) != 0U)";
-        case 2: return "((cpu->f & SMS_FLAG_C) == 0U)";
-        case 3: return "((cpu->f & SMS_FLAG_C) != 0U)";
-        case 4: return "((cpu->f & SMS_FLAG_PV) == 0U)";
-        case 5: return "((cpu->f & SMS_FLAG_PV) != 0U)";
-        case 6: return "((cpu->f & SMS_FLAG_S) == 0U)";
-        case 7: return "((cpu->f & SMS_FLAG_S) != 0U)";
-        default: return "0";
+        case 0:
+            return "((cpu->f & SMS_FLAG_Z) == 0U)";
+        case 1:
+            return "((cpu->f & SMS_FLAG_Z) != 0U)";
+        case 2:
+            return "((cpu->f & SMS_FLAG_C) == 0U)";
+        case 3:
+            return "((cpu->f & SMS_FLAG_C) != 0U)";
+        case 4:
+            return "((cpu->f & SMS_FLAG_PV) == 0U)";
+        case 5:
+            return "((cpu->f & SMS_FLAG_PV) != 0U)";
+        case 6:
+            return "((cpu->f & SMS_FLAG_S) == 0U)";
+        case 7:
+            return "((cpu->f & SMS_FLAG_S) != 0U)";
+        default:
+            return "0";
     }
 }
 
 void emit_alu(std::ostringstream& os, uint8_t op_idx, const std::string& val_expr) {
     switch (op_idx & 7U) {
-        case 0: os << "    sms_add8(cpu, " << val_expr << ", 0U);\n"; break;
-        case 1: os << "    sms_add8(cpu, " << val_expr << ", (cpu->f & SMS_FLAG_C) ? 1U : 0U);\n"; break;
-        case 2: os << "    sms_sub8(cpu, " << val_expr << ", 0U);\n"; break;
-        case 3: os << "    sms_sub8(cpu, " << val_expr << ", (cpu->f & SMS_FLAG_C) ? 1U : 0U);\n"; break;
-        case 4: os << "    sms_and8(cpu, " << val_expr << ");\n"; break;
-        case 5: os << "    sms_xor8(cpu, " << val_expr << ");\n"; break;
-        case 6: os << "    sms_or8(cpu, " << val_expr << ");\n"; break;
-        case 7: os << "    sms_cp8(cpu, " << val_expr << ");\n"; break;
-        default: break;
+        case 0:
+            os << "    sms_add8(cpu, " << val_expr << ", 0U);\n";
+            break;
+        case 1:
+            os << "    sms_add8(cpu, " << val_expr << ", (cpu->f & SMS_FLAG_C) ? 1U : 0U);\n";
+            break;
+        case 2:
+            os << "    sms_sub8(cpu, " << val_expr << ", 0U);\n";
+            break;
+        case 3:
+            os << "    sms_sub8(cpu, " << val_expr << ", (cpu->f & SMS_FLAG_C) ? 1U : 0U);\n";
+            break;
+        case 4:
+            os << "    sms_and8(cpu, " << val_expr << ");\n";
+            break;
+        case 5:
+            os << "    sms_xor8(cpu, " << val_expr << ");\n";
+            break;
+        case 6:
+            os << "    sms_or8(cpu, " << val_expr << ");\n";
+            break;
+        case 7:
+            os << "    sms_cp8(cpu, " << val_expr << ");\n";
+            break;
+        default:
+            break;
     }
 }
 
@@ -131,8 +197,8 @@ void emit_step_fallback(std::ostringstream& os, uint16_t addr) {
     os << "    if (sms_runtime_step(cpu)) return;\n";
 }
 
-void emit_call_sequence(std::ostringstream& os, uint16_t addr, uint16_t next_pc,
-                        uint16_t target, uint32_t cycles) {
+void emit_call_sequence(std::ostringstream& os, uint16_t addr, uint16_t next_pc, uint16_t target,
+                        uint32_t cycles) {
     os << "    {\n"
        << "        uint16_t _sp = cpu->sp;\n"
        << "        sms_push(cpu, 0x" << hex4(next_pc) << "U);\n"
@@ -224,10 +290,11 @@ void emit_instruction(std::ostringstream& os, const FunctionCfg& fn, const Decod
                << "        sms_set_de(cpu, (uint16_t)(_de + (" << d << ")));\n"
                << "        uint16_t _bc = (uint16_t)(sms_bc(cpu) - 1U);\n"
                << "        sms_set_bc(cpu, _bc);\n"
-               << "        cpu->f = (uint8_t)((cpu->f & (SMS_FLAG_S | SMS_FLAG_Z | SMS_FLAG_C)) | (_bc ? SMS_FLAG_PV : 0U));\n"
+               << "        cpu->f = (uint8_t)((cpu->f & (SMS_FLAG_S | SMS_FLAG_Z | SMS_FLAG_C)) | "
+                  "(_bc ? SMS_FLAG_PV : 0U));\n"
                << "        cpu->cycles += (_bc != 0U) ? 21U : 16U;\n"
-               << "        if (cpu->cycles >= cpu->next_event) { cpu->pc = 0x"
-               << hex4(ins.addr) << "U; if (sms_runtime_poll(cpu)) return; }\n"
+               << "        if (cpu->cycles >= cpu->next_event) { cpu->pc = 0x" << hex4(ins.addr)
+               << "U; if (sms_runtime_poll(cpu)) return; }\n"
                << "    } while (sms_bc(cpu) != 0U);\n";
             return;
         }
@@ -297,63 +364,129 @@ void emit_instruction(std::ostringstream& os, const FunctionCfg& fn, const Decod
     }
 
     switch (op) {
-        case 0x00U: os << "    cpu->cycles += 4U;\n"; break;
-        case 0x01U: case 0x11U: case 0x21U: case 0x31U:
+        case 0x00U:
+            os << "    cpu->cycles += 4U;\n";
+            break;
+        case 0x01U:
+        case 0x11U:
+        case 0x21U:
+        case 0x31U:
             emit_rp_write(os, (op >> 4U) & 3U, "0x" + hex4(ins.imm) + "U");
             os << "    cpu->cycles += 10U;\n";
             break;
-        case 0x02U: os << "    sms_bus_write(cpu, sms_bc(cpu), cpu->a); cpu->cycles += 7U;\n"; break;
-        case 0x12U: os << "    sms_bus_write(cpu, sms_de(cpu), cpu->a); cpu->cycles += 7U;\n"; break;
-        case 0x22U: os << "    sms_bus_write16(cpu, 0x" << hex4(ins.imm) << "U, sms_hl(cpu)); cpu->cycles += 16U;\n"; break;
-        case 0x32U: os << "    sms_bus_write(cpu, 0x" << hex4(ins.imm) << "U, cpu->a); cpu->cycles += 13U;\n"; break;
-        case 0x0AU: os << "    cpu->a = sms_bus_read(cpu, sms_bc(cpu)); cpu->cycles += 7U;\n"; break;
-        case 0x1AU: os << "    cpu->a = sms_bus_read(cpu, sms_de(cpu)); cpu->cycles += 7U;\n"; break;
-        case 0x2AU: os << "    sms_set_hl(cpu, sms_bus_read16(cpu, 0x" << hex4(ins.imm) << "U)); cpu->cycles += 16U;\n"; break;
-        case 0x3AU: os << "    cpu->a = sms_bus_read(cpu, 0x" << hex4(ins.imm) << "U); cpu->cycles += 13U;\n"; break;
+        case 0x02U:
+            os << "    sms_bus_write(cpu, sms_bc(cpu), cpu->a); cpu->cycles += 7U;\n";
+            break;
+        case 0x12U:
+            os << "    sms_bus_write(cpu, sms_de(cpu), cpu->a); cpu->cycles += 7U;\n";
+            break;
+        case 0x22U:
+            os << "    sms_bus_write16(cpu, 0x" << hex4(ins.imm)
+               << "U, sms_hl(cpu)); cpu->cycles += 16U;\n";
+            break;
+        case 0x32U:
+            os << "    sms_bus_write(cpu, 0x" << hex4(ins.imm)
+               << "U, cpu->a); cpu->cycles += 13U;\n";
+            break;
+        case 0x0AU:
+            os << "    cpu->a = sms_bus_read(cpu, sms_bc(cpu)); cpu->cycles += 7U;\n";
+            break;
+        case 0x1AU:
+            os << "    cpu->a = sms_bus_read(cpu, sms_de(cpu)); cpu->cycles += 7U;\n";
+            break;
+        case 0x2AU:
+            os << "    sms_set_hl(cpu, sms_bus_read16(cpu, 0x" << hex4(ins.imm)
+               << "U)); cpu->cycles += 16U;\n";
+            break;
+        case 0x3AU:
+            os << "    cpu->a = sms_bus_read(cpu, 0x" << hex4(ins.imm)
+               << "U); cpu->cycles += 13U;\n";
+            break;
 
-        case 0x03U: case 0x13U: case 0x23U: case 0x33U:
-            emit_rp_write(os, (op >> 4U) & 3U, "(uint16_t)(" + rp_read_expr((op >> 4U) & 3U) + " + 1U)");
+        case 0x03U:
+        case 0x13U:
+        case 0x23U:
+        case 0x33U:
+            emit_rp_write(os, (op >> 4U) & 3U,
+                          "(uint16_t)(" + rp_read_expr((op >> 4U) & 3U) + " + 1U)");
             os << "    cpu->cycles += 6U;\n";
             break;
-        case 0x0BU: case 0x1BU: case 0x2BU: case 0x3BU:
-            emit_rp_write(os, (op >> 4U) & 3U, "(uint16_t)(" + rp_read_expr((op >> 4U) & 3U) + " - 1U)");
+        case 0x0BU:
+        case 0x1BU:
+        case 0x2BU:
+        case 0x3BU:
+            emit_rp_write(os, (op >> 4U) & 3U,
+                          "(uint16_t)(" + rp_read_expr((op >> 4U) & 3U) + " - 1U)");
             os << "    cpu->cycles += 6U;\n";
             break;
-        case 0x04U: case 0x0CU: case 0x14U: case 0x1CU:
-        case 0x24U: case 0x2CU: case 0x34U: case 0x3CU: {
+        case 0x04U:
+        case 0x0CU:
+        case 0x14U:
+        case 0x1CU:
+        case 0x24U:
+        case 0x2CU:
+        case 0x34U:
+        case 0x3CU: {
             const uint8_t r = (op >> 3U) & 7U;
             emit_r8_write(os, r, "sms_inc8(cpu, " + r8_read_expr(r) + ")");
             os << "    cpu->cycles += " << static_cast<unsigned>(ins.cycles) << "U;\n";
             break;
         }
-        case 0x05U: case 0x0DU: case 0x15U: case 0x1DU:
-        case 0x25U: case 0x2DU: case 0x35U: case 0x3DU: {
+        case 0x05U:
+        case 0x0DU:
+        case 0x15U:
+        case 0x1DU:
+        case 0x25U:
+        case 0x2DU:
+        case 0x35U:
+        case 0x3DU: {
             const uint8_t r = (op >> 3U) & 7U;
             emit_r8_write(os, r, "sms_dec8(cpu, " + r8_read_expr(r) + ")");
             os << "    cpu->cycles += " << static_cast<unsigned>(ins.cycles) << "U;\n";
             break;
         }
-        case 0x06U: case 0x0EU: case 0x16U: case 0x1EU:
-        case 0x26U: case 0x2EU: case 0x36U: case 0x3EU: {
+        case 0x06U:
+        case 0x0EU:
+        case 0x16U:
+        case 0x1EU:
+        case 0x26U:
+        case 0x2EU:
+        case 0x36U:
+        case 0x3EU: {
             const uint8_t r = (op >> 3U) & 7U;
             emit_r8_write(os, r, "0x" + hex2(static_cast<uint8_t>(ins.imm)) + "U");
             os << "    cpu->cycles += " << static_cast<unsigned>(ins.cycles) << "U;\n";
             break;
         }
-        case 0x09U: case 0x19U: case 0x29U: case 0x39U:
+        case 0x09U:
+        case 0x19U:
+        case 0x29U:
+        case 0x39U:
             os << "    sms_set_hl(cpu, sms_add16(cpu, sms_hl(cpu), "
                << rp_read_expr((op >> 4U) & 3U) << ")); cpu->cycles += 11U;\n";
             break;
 
-        case 0x07U: case 0x0FU: case 0x17U: case 0x1FU:
-        case 0x27U: case 0x2FU: case 0x37U: case 0x3FU:
+        case 0x07U:
+        case 0x0FU:
+        case 0x17U:
+        case 0x1FU:
+        case 0x27U:
+        case 0x2FU:
+        case 0x37U:
+        case 0x3FU:
         case 0xE3U:
             emit_step_fallback(os, ins.addr);
             break;
 
-        case 0x08U: os << "    sms_ex_af(cpu); cpu->cycles += 4U;\n"; break;
-        case 0xD9U: os << "    sms_exx(cpu); cpu->cycles += 4U;\n"; break;
-        case 0xEBU: os << "    sms_ex_de_hl(cpu); cpu->cycles += 4U;\n"; break;
+        case 0x08U:
+            os << "    sms_ex_af(cpu); cpu->cycles += 4U;\n";
+            break;
+        case 0xD9U:
+            os << "    sms_exx(cpu); cpu->cycles += 4U;\n";
+            break;
+        case 0xEBU:
+            os << "    sms_ex_de_hl(cpu); cpu->cycles += 4U;\n";
+            break;
 
         case 0x10U:  // DJNZ d
             os << "    cpu->b = (uint8_t)(cpu->b - 1U);\n";
@@ -365,13 +498,22 @@ void emit_instruction(std::ostringstream& os, const FunctionCfg& fn, const Decod
             os << "    cpu->cycles += 12U;\n";
             emit_branch_target(os, fn, ins.target_addr, ins.addr);
             break;
-        case 0x20U: case 0x28U: case 0x30U: case 0x38U:  // JR cc, d
+        case 0x20U:
+        case 0x28U:
+        case 0x30U:
+        case 0x38U:  // JR cc, d
             os << "    if " << cc_expr((op >> 3U) & 3U) << " {\n        cpu->cycles += 12U;\n";
             emit_branch_target(os, fn, ins.target_addr, ins.addr);
             os << "    }\n    cpu->cycles += 7U;\n";
             break;
-        case 0xC2U: case 0xCAU: case 0xD2U: case 0xDAU:
-        case 0xE2U: case 0xEAU: case 0xF2U: case 0xFAU:  // JP cc, nn
+        case 0xC2U:
+        case 0xCAU:
+        case 0xD2U:
+        case 0xDAU:
+        case 0xE2U:
+        case 0xEAU:
+        case 0xF2U:
+        case 0xFAU:  // JP cc, nn
             os << "    cpu->cycles += 10U;\n";
             os << "    if " << cc_expr((op >> 3U) & 7U) << " {\n";
             emit_branch_target(os, fn, ins.target_addr, ins.addr);
@@ -386,8 +528,14 @@ void emit_instruction(std::ostringstream& os, const FunctionCfg& fn, const Decod
             emit_tail_dispatch(os, "sms_hl(cpu)", ins.addr);
             break;
 
-        case 0xC0U: case 0xC8U: case 0xD0U: case 0xD8U:
-        case 0xE0U: case 0xE8U: case 0xF0U: case 0xF8U:  // RET cc
+        case 0xC0U:
+        case 0xC8U:
+        case 0xD0U:
+        case 0xD8U:
+        case 0xE0U:
+        case 0xE8U:
+        case 0xF0U:
+        case 0xF8U:  // RET cc
             os << "    if " << cc_expr((op >> 3U) & 7U)
                << " { cpu->pc = sms_pop(cpu); cpu->cycles += 11U; return; }\n";
             os << "    cpu->cycles += 5U;\n";
@@ -396,8 +544,14 @@ void emit_instruction(std::ostringstream& os, const FunctionCfg& fn, const Decod
             os << "    cpu->pc = sms_pop(cpu); cpu->cycles += 10U; return;\n";
             break;
 
-        case 0xC4U: case 0xCCU: case 0xD4U: case 0xDCU:
-        case 0xE4U: case 0xECU: case 0xF4U: case 0xFCU:  // CALL cc, nn
+        case 0xC4U:
+        case 0xCCU:
+        case 0xD4U:
+        case 0xDCU:
+        case 0xE4U:
+        case 0xECU:
+        case 0xF4U:
+        case 0xFCU:  // CALL cc, nn
             os << "    if " << cc_expr((op >> 3U) & 7U) << " {\n";
             emit_call_sequence(os, ins.addr, next_pc, ins.target_addr, 17U);
             os << "    } else { cpu->cycles += 10U; }\n";
@@ -406,28 +560,50 @@ void emit_instruction(std::ostringstream& os, const FunctionCfg& fn, const Decod
             emit_call_sequence(os, ins.addr, next_pc, ins.target_addr, 17U);
             break;
 
-        case 0xC7U: case 0xCFU: case 0xD7U: case 0xDFU:
-        case 0xE7U: case 0xEFU: case 0xF7U: case 0xFFU:  // RST p
+        case 0xC7U:
+        case 0xCFU:
+        case 0xD7U:
+        case 0xDFU:
+        case 0xE7U:
+        case 0xEFU:
+        case 0xF7U:
+        case 0xFFU:  // RST p
             emit_call_sequence(os, ins.addr, next_pc, ins.target_addr, 11U);
             break;
 
-        case 0xC1U: case 0xD1U: case 0xE1U: case 0xF1U: {
+        case 0xC1U:
+        case 0xD1U:
+        case 0xE1U:
+        case 0xF1U: {
             const uint8_t p = (op >> 4U) & 3U;
-            if (p == 3U) os << "    sms_set_af(cpu, sms_pop(cpu));\n";
-            else emit_rp_write(os, p, "sms_pop(cpu)");
+            if (p == 3U)
+                os << "    sms_set_af(cpu, sms_pop(cpu));\n";
+            else
+                emit_rp_write(os, p, "sms_pop(cpu)");
             os << "    cpu->cycles += 10U;\n";
             break;
         }
-        case 0xC5U: case 0xD5U: case 0xE5U: case 0xF5U: {
+        case 0xC5U:
+        case 0xD5U:
+        case 0xE5U:
+        case 0xF5U: {
             const uint8_t p = (op >> 4U) & 3U;
             os << "    sms_push(cpu, " << (p == 3U ? "sms_af(cpu)" : rp_read_expr(p))
                << "); cpu->cycles += 11U;\n";
             break;
         }
-        case 0xF9U: os << "    cpu->sp = sms_hl(cpu); cpu->cycles += 6U;\n"; break;
+        case 0xF9U:
+            os << "    cpu->sp = sms_hl(cpu); cpu->cycles += 6U;\n";
+            break;
 
-        case 0xC6U: case 0xCEU: case 0xD6U: case 0xDEU:
-        case 0xE6U: case 0xEEU: case 0xF6U: case 0xFEU:
+        case 0xC6U:
+        case 0xCEU:
+        case 0xD6U:
+        case 0xDEU:
+        case 0xE6U:
+        case 0xEEU:
+        case 0xF6U:
+        case 0xFEU:
             emit_alu(os, (op >> 3U) & 7U, "0x" + hex2(static_cast<uint8_t>(ins.imm)) + "U");
             os << "    cpu->cycles += 7U;\n";
             break;
@@ -445,7 +621,11 @@ void emit_instruction(std::ostringstream& os, const FunctionCfg& fn, const Decod
             os << "    cpu->iff1 = 0U; cpu->iff2 = 0U; cpu->ei_delay = 0U; cpu->cycles += 4U;\n";
             break;
         case 0xFBU:
-            os << "    cpu->iff1 = 1U; cpu->iff2 = 1U; cpu->ei_delay = 0U; cpu->cycles += 4U;\n";
+            // EI only takes effect after the next instruction (Zilog UM0080
+            // §"EI"). The emitter arms the delay and the loop in
+            // `emit_function` runs that next instruction through the
+            // interpreter, which commits IFF1/IFF2 at the right moment.
+            os << "    cpu->ei_delay = 1U; cpu->cycles += 4U;\n";
             break;
 
         default:
@@ -461,9 +641,9 @@ void emit_function(std::ostringstream& os, const FunctionCfg& fn) {
     std::set<uint16_t> resume_targets;
     bool has_tail_dispatch = false;
 
-    const bool need_entry_jump =
-        !fn.instructions.empty() && fn.instructions.begin()->first != fn.entry_addr &&
-        fn.instructions.count(fn.entry_addr) > 0U;
+    const bool need_entry_jump = !fn.instructions.empty() &&
+                                 fn.instructions.begin()->first != fn.entry_addr &&
+                                 fn.instructions.count(fn.entry_addr) > 0U;
     if (need_entry_jump) {
         used_labels.insert(fn.entry_addr);
     }
@@ -525,12 +705,46 @@ void emit_function(std::ostringstream& os, const FunctionCfg& fn) {
     if (need_entry_jump) {
         os << "    goto L_" << hex4(fn.entry_addr) << ";\n";
     }
+    bool prev_was_ei = false;
+    uint16_t prev_end = 0U;
     for (auto it = fn.instructions.begin(); it != fn.instructions.end(); ++it) {
         const uint16_t addr = it->first;
         const DecodedInstr& ins = it->second;
         if (used_labels.count(addr) > 0U) {
             os << "L_" << hex4(addr) << ":\n";
+            prev_was_ei = false;  // reachable from elsewhere: no EI guaranteed
         }
+        if (prev_was_ei && addr == prev_end) {
+            // The instruction right after EI: run it through the interpreter so
+            // IFF1/IFF2 come up exactly when the hardware raises them, then poll
+            // at once, because a pending interrupt is due here and not at the
+            // next block boundary. If control left the function (EI; RET is the
+            // usual tail of an interrupt handler), hand the new PC back to the
+            // dispatcher.
+            const uint16_t resume_pc = static_cast<uint16_t>(addr + ins.length);
+            os << "    cpu->pc = 0x" << hex4(addr) << "U;\n"
+               << "    if (sms_runtime_step(cpu)) return;\n"
+               << "    if (sms_runtime_poll(cpu)) return;\n"
+               << "    if (cpu->pc != 0x" << hex4(resume_pc) << "U) return;\n";
+            prev_was_ei = false;
+            prev_end = resume_pc;
+            if (ins.is_terminator) {
+                os << "    return;\n";
+            } else {
+                const auto next_it = std::next(it);
+                if (next_it == fn.instructions.end() || next_it->first != resume_pc) {
+                    if (fn.instructions.count(resume_pc) > 0U) {
+                        os << "    goto L_" << hex4(resume_pc) << ";\n";
+                    } else {
+                        emit_tail_dispatch(os, "0x" + hex4(resume_pc) + "U", addr);
+                    }
+                }
+            }
+            continue;
+        }
+        prev_was_ei = (ins.prefix == Prefix::None && ins.opcode == 0xFBU);
+        prev_end = static_cast<uint16_t>(addr + ins.length);
+
         emit_instruction(os, fn, ins);
         // Keep _fn_sp aligned if this function explicitly reloads SP (e.g. reset LD SP, nn).
         if (has_tail_dispatch) {

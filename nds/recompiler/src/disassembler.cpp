@@ -63,7 +63,7 @@ ProgramCFG disassemble_nds(const dragon::nds::Cartridge& cart, const GameConfig&
 
     // Seed TOML entry points
     for (const auto& ep : config.entry_points) {
-        enqueue_func(ep.addr, (ep.addr & 1U) != 0U);
+        enqueue_func(ep.addr, ep.has_thumb ? ep.thumb : (ep.addr & 1U) != 0U);
     }
 
     // Light prologue scan for ARM9 functions (STMFD SP!, {..., LR} = 0xE92D4xxx)

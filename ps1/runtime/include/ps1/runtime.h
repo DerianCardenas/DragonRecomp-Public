@@ -3,9 +3,9 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
+#include "dragon/dispatch_table.h"
 #include "ps1/bios_hle.h"
 #include "ps1/bus.h"
 #include "ps1/cpu_state.h"
@@ -64,7 +64,7 @@ private:
     Ps1BiosHle bios_;
     LoadedPs1Image image_;
 
-    std::unordered_map<uint32_t, Ps1RecompFn> recomp_map_;
+    dragon::DispatchTable<uint32_t, Ps1RecompFn> recomp_map_;
     bool recomp_mode_ = false;
     uint64_t frames_executed_ = 0;
     uint64_t recomp_calls_ = 0;

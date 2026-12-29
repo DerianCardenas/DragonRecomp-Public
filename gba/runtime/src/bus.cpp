@@ -86,7 +86,7 @@ void Bus::reset() {
     acknowledged_irqs_ = 0U;
     last_sync_cycles_ = 0ULL;
     last_bios_read_ = 0xE129F000U;
-    logged_fallbacks_.clear();
+    fallback_log_.reset();
 }
 
 void Bus::load_cartridge(const Cartridge& cart) {
@@ -1209,10 +1209,8 @@ void Bus::log_fallback(uint32_t addr, uint8_t thumb, uint32_t from_pc) {
     if (rom_off >= rom_.size()) {
         return;
     }
-    if (logged_fallbacks_.insert({norm_addr, thumb}).second) {
-        std::fprintf(stderr, "FALLBACK addr=$%08X mode=%02X from=$%08X\n", norm_addr, thumb,
-                     from_pc);
-        std::fflush(stderr);
+    if (fallback_log_.insert(norm_addr, -1, thumb)) {
+        dragon::print_fallback({norm_addr, from_pc, -1, thumb});
     }
 }
 

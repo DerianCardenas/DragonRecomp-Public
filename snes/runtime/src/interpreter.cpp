@@ -32,20 +32,6 @@ uint16_t dp_addr(const CpuState& cpu, uint8_t dp, uint16_t index = 0U,
     return static_cast<uint16_t>(cpu.d + dp + index);
 }
 
-uint16_t read_dp_ptr16(CpuState& cpu, uint8_t dp, uint16_t index = 0U,
-                       bool indexed = false) noexcept {
-    if (cpu.e && (cpu.d & 0x00FFU) == 0U) {
-        const uint8_t off = static_cast<uint8_t>(dp + (indexed ? (index & 0xFFU) : 0U));
-        const uint16_t hi_base = static_cast<uint16_t>(cpu.d & 0xFF00U);
-        const uint8_t lo = bus_read(&cpu, static_cast<uint16_t>(hi_base | off));
-        const uint8_t hi =
-            bus_read(&cpu, static_cast<uint16_t>(hi_base | static_cast<uint8_t>(off + 1U)));
-        return static_cast<uint16_t>((static_cast<uint16_t>(hi) << 8U) | lo);
-    }
-    const uint16_t ptr = static_cast<uint16_t>(cpu.d + dp + (indexed ? index : 0U));
-    return bus_read16_bank0(&cpu, ptr);
-}
-
 }  // namespace
 
 void cpu_init(CpuState& cpu, Bus* bus) noexcept {
@@ -206,17 +192,17 @@ uint32_t cpu_step(CpuState& cpu) noexcept {
             break;
         case AddrMode::DPInd:
             if (info.mnemonic != Mnemonic::PEI) {
-                eff_addr = snes_addr24(cpu.db, read_dp_ptr16(cpu, op1));
+                eff_addr = snes_addr24(cpu.db, cpu_read_dp_ptr16(&cpu, op1, 0U));
             }
             break;
         case AddrMode::DPIndLong:
             eff_addr = bus_read24_bank0(&cpu, static_cast<uint16_t>(cpu.d + op1));
             break;
         case AddrMode::DPXInd:
-            eff_addr = snes_addr24(cpu.db, read_dp_ptr16(cpu, op1, cpu.x, true));
+            eff_addr = snes_addr24(cpu.db, cpu_read_dp_ptr16(&cpu, op1, cpu.x));
             break;
         case AddrMode::DPIndY: {
-            const uint16_t base16 = read_dp_ptr16(cpu, op1);
+            const uint16_t base16 = cpu_read_dp_ptr16(&cpu, op1, 0U);
             const uint32_t base24 = snes_addr24(cpu.db, base16);
             eff_addr = (base24 + cpu.y) & 0xFFFFFFU;
             page_crossed =

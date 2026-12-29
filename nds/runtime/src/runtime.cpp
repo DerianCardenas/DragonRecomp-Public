@@ -144,6 +144,7 @@ void nds_runtime_dispatch(NdsCpuState* cpu, uint32_t target, uint32_t from_pc) {
             fn(cpu);
             return;
         }
+        bus->record_fallback(cpu->r[15], from_pc, cpu->thumb != 0U);
     }
 
     // Identify calls so dynamic code can be interpreted through its return.
@@ -177,8 +178,7 @@ void nds_runtime_dispatch(NdsCpuState* cpu, uint32_t target, uint32_t from_pc) {
         if (bus->recomp_mode()) {
             if (NdsRecompFunc fn = bus->lookup_recomp_function(cpu->r[15], cpu->thumb != 0U)) {
                 fn(cpu);
-                if (is_call && cpu->r[15] == caller_lr_pc &&
-                    (cpu->thumb != 0U) == caller_lr_thumb)
+                if (is_call && cpu->r[15] == caller_lr_pc && (cpu->thumb != 0U) == caller_lr_thumb)
                     return;
                 if (!is_call)
                     return;
@@ -191,36 +191,63 @@ void nds_runtime_dispatch(NdsCpuState* cpu, uint32_t target, uint32_t from_pc) {
 
 namespace dragon::nds {
 
-void run_frame(NdsCpuState& arm9, NdsCpuState& arm7, Bus& bus) noexcept {
-    const uint64_t start_frame = bus.frame_count();
-    while (bus.frame_count() == start_frame && arm9.halted != 2U) {
-        if (arm9.halted == 1U) {
-            arm9.cycles += Bus::kArm9CyclesPerLine;
-            bus.sync_arm9_cycles(arm9.cycles, arm9);
-            if (bus.arm9_irq_pending() && !arm9.i_disable) {
-                cpu_dispatch_irq(arm9, bus);
-            }
-            continue;
-        }
+namespace {
 
-        if (bus.recomp_mode()) {
-            if (NdsRecompFunc fn = bus.lookup_recomp_function(arm9.r[15], arm9.thumb != 0U)) {
-                fn(&arm9);
-                bus.sync_arm9_cycles(arm9.cycles, arm9);
-                continue;
-            }
-        }
-
+// One iteration of the ARM9 run loop, shared by run_frame (stops at a frame
+// boundary) and run_until_cycle (stops at an absolute cycle count) so the two
+// stopping criteria can never execute a different step per iteration.
+void run_frame_step(NdsCpuState& arm9, Bus& bus) noexcept {
+    if (arm9.halted == 1U) {
+        arm9.cycles += Bus::kArm9CyclesPerLine;
+        bus.sync_arm9_cycles(arm9.cycles, arm9);
         if (bus.arm9_irq_pending() && !arm9.i_disable) {
             cpu_dispatch_irq(arm9, bus);
         }
+        return;
+    }
 
-        // Run a burst of ARM9 instructions then sync ARM7 + scanline
-        constexpr int kBurst = 64;
-        for (int i = 0; i < kBurst && arm9.halted == 0U; ++i) {
-            cpu_step(arm9, bus);
+    if (bus.recomp_mode()) {
+        if (NdsRecompFunc fn = bus.lookup_recomp_function(arm9.r[15], arm9.thumb != 0U)) {
+            fn(&arm9);
+            bus.sync_arm9_cycles(arm9.cycles, arm9);
+            return;
         }
-        bus.sync_arm9_cycles(arm9.cycles, arm9);
+    }
+
+    if (bus.arm9_irq_pending() && !arm9.i_disable) {
+        cpu_dispatch_irq(arm9, bus);
+    }
+
+    // Run a burst of ARM9 instructions then sync ARM7 + scanline
+    constexpr int kBurst = 64;
+    for (int i = 0; i < kBurst && arm9.halted == 0U; ++i) {
+        cpu_step(arm9, bus);
+    }
+    bus.sync_arm9_cycles(arm9.cycles, arm9);
+}
+
+}  // namespace
+
+void run_frame(NdsCpuState& arm9, NdsCpuState& arm7, Bus& bus) noexcept {
+    const uint64_t start_frame = bus.frame_count();
+    while (bus.frame_count() == start_frame && arm9.halted != 2U) {
+        run_frame_step(arm9, bus);
+    }
+    (void)arm7;
+}
+
+void run_until_cycle(NdsCpuState& arm9, NdsCpuState& arm7, Bus& bus,
+                     uint64_t target_cycle) noexcept {
+    // Used by --verify to align the interpreter to the exact cycle the
+    // recompiled machine stopped at, instead of letting each machine stop at
+    // its own, independently-timed frame boundary (bus.frame_count()). Two
+    // machines executing identical code can still reach "frame N complete" a
+    // few cycles apart; comparing them at that point can make an in-flight
+    // per-frame counter/RNG (sampled mid-update) look like a divergence when
+    // it is really just the same value sequence read one iteration earlier or
+    // later (specs/003, Pokemon Mystery Dungeon: Blue Rescue Team +0xDF704).
+    while (arm9.cycles < target_cycle && arm9.halted != 2U) {
+        run_frame_step(arm9, bus);
     }
     (void)arm7;
 }

@@ -25,4 +25,12 @@ uint32_t step_instruction(MdCpuState& cpu, Bus& bus) noexcept;
 // Run until VDP completes one frame (or `max_cycles` exceeded).
 uint32_t run_frame_interpreter(MdCpuState& cpu, Bus& bus, uint32_t max_cycles = 200000U) noexcept;
 
+// Run until cpu.cycles reaches `target_cycles`, without taking an interrupt past
+// it. --verify stops the recompiled machine at a poll a little past the frame
+// boundary and then brings the interpreter to that very cycle; letting the
+// interpreter service one more interrupt there would put it inside a handler
+// the recompiled machine has not entered, and the two stacks would differ for
+// no good reason.
+void run_interpreter_to_cycle(MdCpuState& cpu, Bus& bus, uint64_t target_cycles) noexcept;
+
 }  // namespace dragon::md

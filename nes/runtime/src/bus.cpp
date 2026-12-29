@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "dragon/fallback.h"
 #include "dragon/file_io.h"
 #include "dragon/save_state.h"
 #include "nes/interpreter.h"
@@ -1094,9 +1095,7 @@ void runtime_dispatch(CpuState* cpu, uint16_t target, uint16_t from_pc) {
         }
 
         if (bus->should_log_fallback(cpu->pc)) {
-            std::fprintf(stderr, "FALLBACK addr=$%04X bank=$%02X from=$%04X\n", cpu->pc, pc_bank,
-                         from_pc);
-            std::fflush(stderr);
+            dragon::print_fallback({cpu->pc, from_pc, pc_bank, -1});
         }
 
         const uint8_t op = bus->peek(cpu->pc);

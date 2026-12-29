@@ -442,6 +442,7 @@ void StudioApp::launch_portable_game(const GameEntry& entry) {
     const std::filesystem::path bin = GameLibrary::resolve_host_executable(entry);
     std::error_code ec;
     if (bin.empty() || !std::filesystem::exists(bin, ec)) {
+        library_.refresh_status(entry.sha1);  // the cached "ready" dot was stale
 #if defined(_WIN32)
         if (!entry.executable_linux.empty() && entry.executable_windows.empty()) {
             library_notice_ = "El paquete de \"" + entry.title +

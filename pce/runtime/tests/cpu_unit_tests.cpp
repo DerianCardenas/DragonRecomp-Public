@@ -1,10 +1,14 @@
 #include <cassert>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <vector>
 
 #include "pce/bus.h"
+#include "pce/frontend.h"
 #include "pce/interpreter.h"
 
 using namespace dragon::pce;
@@ -239,7 +243,59 @@ void test_save_state_roundtrip() {
 
 }  // namespace
 
+namespace {
+
+// Fails the test binary; unlike assert() it also fires in release builds.
+void verify_require(bool ok, const char* what) {
+    if (!ok) {
+        std::fprintf(stderr, "verify test failed: %s\n", what);
+        std::abort();
+    }
+}
+
+std::filesystem::path write_verify_rom(const char* name, const std::vector<uint8_t>& rom) {
+    const auto path = std::filesystem::temp_directory_path() / name;
+    std::ofstream out(path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(rom.data()), static_cast<std::streamsize>(rom.size()));
+    verify_require(out.good(), "write ROM");
+    return path;
+}
+
+uint8_t g_verify_corruption = 0;
+
+// Plays the part of the recompiled code; a non-zero corruption makes it diverge.
+void verify_stand_in(PceCpuState* cpu) {
+    auto* bus = static_cast<Bus*>(cpu->bus);
+    while (!bus->stop_requested()) {
+        run_frame_interpreter(*cpu, *bus);
+    }
+    bus->wram()[0x100] ^= g_verify_corruption;
+}
+
+void test_verify_mode() {
+    std::vector<uint8_t> rom(8192, 0x00);
+    rom[0] = 0x80;  // BRA -2
+    rom[1] = 0xFE;
+    rom[0x1FFF] = 0xE0;  // reset vector $E000
+    RunnerOptions opts;
+    opts.rom_path = write_verify_rom("dragon_pce_verify.pce", rom);
+    opts.mode = RunMode::Verify;
+    opts.headless_frames = 3;
+    verify_require(run_pce_app(opts) == 1, "no recompiled code");
+
+    static const PceRecompFuncEntry table[] = {{0xE000, 0, verify_stand_in}};
+    opts.dispatch_table = table;
+    opts.dispatch_count = 1;
+    verify_require(run_pce_app(opts) == 0, "identical runs");
+    g_verify_corruption = 1;
+    verify_require(run_pce_app(opts) == 1, "diverging RAM");
+    std::filesystem::remove(opts.rom_path);
+}
+
+}  // namespace
+
 int main() {
+    test_verify_mode();
     test_huc6280_extensions_and_t_flag();
     test_timer_and_tiq_interrupt();
     test_cartridge_mappers_and_tg16_bitswap();

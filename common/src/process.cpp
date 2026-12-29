@@ -11,7 +11,9 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+// windows.h debe ir primero: shellapi.h usa EXTERN_C, que define winnt.h.
 #include <windows.h>
+
 #include <shellapi.h>
 #else
 #include <fcntl.h>

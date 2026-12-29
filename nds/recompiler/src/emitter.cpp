@@ -626,7 +626,12 @@ void emit_function_body(std::ostringstream& os, const Function& fn, const Progra
 EmitResult emit_nds_c99(const ProgramCFG& cfg, const GameConfig& config,
                         const std::filesystem::path& out_dir, const std::string& rom_sha1,
                         const std::string& default_rom_path) {
-    (void)config;
+    // [game].interpreter_only emits an empty dispatch table, so the binary runs
+    // every instruction on the interpreter.
+    static const decltype(cfg.functions) kNoFunctions;
+    const auto& functions = config.interpreter_only ? kNoFunctions : cfg.functions;
+    // [output].split_every: functions per translation unit.
+    const size_t funcs_per_file = std::max<size_t>(1U, config.split_every);
     std::filesystem::create_directories(out_dir);
 
     EmitResult res{};
@@ -636,28 +641,27 @@ EmitResult emit_nds_c99(const ProgramCFG& cfg, const GameConfig& config,
         std::ofstream hdr(out_dir / "recomp_funcs.h");
         hdr << "#pragma once\n"
             << "#include \"nds/cpu_state.h\"\n\n";
-        for (const auto& [key, fn] : cfg.functions) {
+        for (const auto& [key, fn] : functions) {
             hdr << "void " << fn.c_symbol() << "(NdsCpuState* cpu);\n";
         }
         ++res.files_written;
     }
 
     // 2. Partitioned recomp_funcs_<N>.c
-    constexpr size_t kFuncsPerFile = 256U;
     std::vector<const Function*> all_fns;
-    all_fns.reserve(cfg.functions.size());
-    for (const auto& [key, fn] : cfg.functions) {
+    all_fns.reserve(functions.size());
+    for (const auto& [key, fn] : functions) {
         all_fns.push_back(&fn);
     }
 
-    const size_t chunks = (all_fns.size() + kFuncsPerFile - 1U) / kFuncsPerFile;
+    const size_t chunks = (all_fns.size() + funcs_per_file - 1U) / funcs_per_file;
     const size_t num_files = (chunks == 0U) ? 1U : chunks;
 
     for (size_t chunk = 0; chunk < num_files; ++chunk) {
         std::ostringstream os;
         os << "#include \"recomp_funcs.h\"\n\n";
-        const size_t begin = chunk * kFuncsPerFile;
-        const size_t end = std::min(begin + kFuncsPerFile, all_fns.size());
+        const size_t begin = chunk * funcs_per_file;
+        const size_t end = std::min(begin + funcs_per_file, all_fns.size());
         for (size_t i = begin; i < end; ++i) {
             emit_function_body(os, *all_fns[i], cfg);
             ++res.functions_emitted;

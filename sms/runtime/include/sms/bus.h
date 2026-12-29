@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 
+#include "dragon/fallback.h"
 #include "sms/cartridge.h"
 #include "sms/cpu_state.h"
 #include "sms/psg.h"
@@ -20,8 +21,8 @@ struct InputState {
     bool down = false;
     bool left = false;
     bool right = false;
-    bool button1 = false;  // Fire 1 / A
-    bool button2 = false;  // Fire 2 / B
+    bool button1 = false;         // Fire 1 / A
+    bool button2 = false;         // Fire 2 / B
     bool pause_or_start = false;  // SMS: triggers NMI; GG: Port $00 bit 7
 
     // Player 2 (SMS)
@@ -48,6 +49,13 @@ public:
     void io_write(uint8_t port, uint8_t value) noexcept;
 
     // Advance VDP & PSG to catch up with `cpu.cycles`
+    // Advance the VDP and the PSG to cpu.cycles and fire the frame callback.
+    // It does NOT touch cpu.next_event: that is the interrupt-poll deadline and
+    // it belongs to the poll path. Resetting it here meant any I/O access --
+    // and recompiled code reaches the VDP ports constantly -- pushed the
+    // deadline a whole scanline further out, so the recompiled machine could
+    // run for a long time without ever checking for an interrupt the VDP had
+    // already asserted. See sms_advance_event().
     void sync_hardware(SmsCpuState& cpu) noexcept;
 
     // Update input state; on SMS, rising edge of Pause asserts NMI
@@ -77,6 +85,16 @@ public:
     const Psg& psg() const noexcept { return psg_; }
     uint8_t* wram() noexcept { return wram_.data(); }
 
+    // Deepest address the stack pointer has reached, sampled at every guest
+    // write (a PUSH writes through the bus with SP already lowered).
+    // --verify uses it to tell dead stack scratch from game data.
+    void note_stack(uint16_t sp) noexcept {
+        if (sp < stack_floor_) {
+            stack_floor_ = sp;
+        }
+    }
+    uint16_t stack_floor() const noexcept { return stack_floor_; }
+
     void set_frame_stop(bool stop) noexcept { stop_requested_ = stop; }
     bool stop_requested() const noexcept { return stop_requested_; }
 
@@ -91,6 +109,7 @@ private:
     Vdp vdp_;
     Psg psg_;
     std::array<uint8_t, kWramSize> wram_{};
+    uint16_t stack_floor_ = 0xFFFFU;
 
     InputState input_{};
     bool prev_pause_ = false;
@@ -104,6 +123,7 @@ private:
     size_t dispatch_count_ = 0;
     bool log_fallbacks_ = true;
     uint64_t fallback_count_ = 0;
+    dragon::FallbackLog fallback_log_;
     bool stop_requested_ = false;
     FrameCallback frame_callback_ = nullptr;
     void* frame_callback_user_ = nullptr;

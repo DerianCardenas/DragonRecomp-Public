@@ -9,6 +9,7 @@
 #include <string>
 
 #include "dragon/config.h"
+#include "dragon/fallback.h"
 #include "dragon/process.h"
 #include "studio/cover_manager.h"
 #include "studio/library.h"
@@ -248,18 +249,16 @@ void test_platform_controls_every_console() {
 void test_platform_interpreter_only_support() {
     std::cout << "[Test] honours_interpreter_only matches the recompilers...\n";
     // Studio's auto-repair writes `interpreter_only` only where the flag has an
-    // effect. NDS/PSP/PS1 do not read it yet (Spec 008, task 2.4).
+    // effect; since Spec 008 task 2.4 that is every console.
     for (const auto& d : platform_registry()) {
-        const bool expected = d.platform != RomPlatform::NintendoDS &&
-                              d.platform != RomPlatform::PSP && d.platform != RomPlatform::PS1;
-        assert(d.honours_interpreter_only == expected);
+        assert(d.honours_interpreter_only);
     }
     // SMS/GG, PCE and Genesis were excluded before even though they honour it.
     assert(find_platform(RomPlatform::MasterSystem)->honours_interpreter_only);
     assert(find_platform(RomPlatform::GameGear)->honours_interpreter_only);
     assert(find_platform(RomPlatform::PCEngine)->honours_interpreter_only);
     assert(find_platform(RomPlatform::Genesis)->honours_interpreter_only);
-    std::cout << "  OK (7 platforms eligible for the interpreter fallback)\n";
+    std::cout << "  OK (all 12 platforms eligible for the interpreter fallback)\n";
 }
 
 void test_portable_binary_rejects_roms() {
@@ -746,6 +745,57 @@ void test_pipeline_toml_generation() {
     }
 
     std::filesystem::remove_all(temp_dir);
+}
+
+// Only changed sources are rewritten, so the other objects stay up to date.
+void test_incremental_generated_sources() {
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "dragon_studio_incremental";
+    fs::remove_all(root);
+    const auto gen = root / "generated";
+    const auto staging = root / "generated.staging";
+    const auto write = [](const fs::path& p, const std::string& text) {
+        std::ofstream(p, std::ios::binary | std::ios::trunc) << text;
+    };
+    const auto emit = [&](const std::vector<std::pair<std::string, std::string>>& files) {
+        fs::create_directories(staging);
+        for (const auto& [name, text] : files) {
+            write(staging / name, text);
+        }
+    };
+
+    emit({{"a.c", "int a;"}, {"b.c", "int b;"}, {"gone.c", "int g;"}, {"r.h", "//"}});
+    assert(Pipeline::sync_generated_sources(staging, gen) == 4);
+    assert(!fs::exists(staging));
+    for (const char* obj : {"a.o", "b.o", "gone.o"}) {
+        write(gen / obj, "obj");
+    }
+    const auto old_time = fs::last_write_time(gen / "a.c") - std::chrono::hours(1);
+    fs::last_write_time(gen / "a.c", old_time);
+
+    emit({{"a.c", "int a;"}, {"b.c", "int b2;"}, {"r.h", "//"}});
+    assert(Pipeline::sync_generated_sources(staging, gen) == 1);
+    assert(fs::last_write_time(gen / "a.c") == old_time);  // untouched
+    assert(fs::file_size(gen / "b.c") == 7);
+    assert(!fs::exists(gen / "gone.c") && !fs::exists(gen / "gone.o"));
+    assert(fs::exists(gen / "a.o") && fs::exists(gen / "b.o"));
+
+    // Objects survive only while the compiler command and runtime headers do.
+    const auto inc = root / "include";
+    fs::create_directories(inc);
+    write(inc / "cpu.h", "struct Cpu {};");
+    Pipeline::discard_objects_if_build_changed(gen, "cc -O1", {inc});
+    assert(!fs::exists(gen / "a.o"));  // no record of how it was built
+    write(gen / "a.o", "obj");
+    Pipeline::discard_objects_if_build_changed(gen, "cc -O1", {inc});
+    assert(fs::exists(gen / "a.o"));
+    Pipeline::discard_objects_if_build_changed(gen, "cc -O2", {inc});
+    assert(!fs::exists(gen / "a.o"));
+    write(gen / "a.o", "obj");
+    write(inc / "cpu.h", "struct Cpu { int x; };");
+    Pipeline::discard_objects_if_build_changed(gen, "cc -O2", {inc});
+    assert(!fs::exists(gen / "a.o"));
+    fs::remove_all(root);
 }
 
 void test_pipeline_compile_nes() {
@@ -1951,6 +2001,70 @@ void test_detect_rom_bounded_probe() {
     std::cout << "  detect_rom bounded probe test passed!\n";
 }
 
+// Spec 008, task 2.1: every runtime prints the same record and Studio turns it
+// into a config entry its recompiler accepts.
+void test_fallback_parsing_and_learning() {
+    std::cout << "[Test] FALLBACK parsing and learned entries...\n";
+    struct Case {
+        RomPlatform platform;
+        dragon::FallbackRecord record;
+        bool learnable;
+    };
+    const Case cases[] = {
+        {RomPlatform::NES, {0x8123U, 0xC000U, 0, -1}, true},
+        {RomPlatform::NES, {0x0300U, 0xC000U, 0, -1}, false},  // RAM
+        {RomPlatform::SNES, {0x9000U, 0x01A1B2U, 0x01, 0x30}, true},
+        {RomPlatform::SNES, {0x2000U, 0x00A1B2U, 0x7E, 0x30}, false},  // WRAM
+        {RomPlatform::GameBoy, {0x4120U, 0x0150U, 1, -1}, true},
+        {RomPlatform::GameBoyAdvance, {0x08000200U, 0x08000100U, -1, 1}, true},
+        {RomPlatform::MasterSystem, {0x4000U, 0x0100U, 1, -1}, true},
+        {RomPlatform::GameGear, {0xC100U, 0x0100U, 0xFF, -1}, false},  // RAM
+        {RomPlatform::PCEngine, {0xE000U, 0xE100U, 0, -1}, true},
+        {RomPlatform::Genesis, {0x00000400U, 0x00000200U, -1, -1}, true},
+        {RomPlatform::NintendoDS, {0x02001000U, 0x02000800U, -1, 1}, true},
+        {RomPlatform::NintendoDS, {0x01FF8000U, 0x02000800U, -1, 0}, false},  // ITCM
+        {RomPlatform::PSP, {0x08804000U, 0x08804100U, -1, -1}, true},
+        {RomPlatform::PSP, {0x08804002U, 0x08804100U, -1, -1}, false},  // unaligned
+        {RomPlatform::PS1, {0x80010000U, 0x80010F00U, -1, -1}, true},
+        {RomPlatform::PS1, {0x800000A0U, 0x80010F00U, -1, -1}, false},  // BIOS RAM
+    };
+
+    for (const Case& c : cases) {
+        char line[dragon::kFallbackLineMax];
+        dragon::format_fallback(line, sizeof(line), c.record);
+        const auto ev = Pipeline::parse_fallback_line(line);
+        assert(ev.has_value());
+        assert(ev->addr == c.record.addr && ev->from_addr == c.record.from);
+        assert(ev->bank == (c.record.bank < 0 ? 0 : c.record.bank));
+        assert(ev->mode == (c.record.mode < 0 ? 0 : c.record.mode));
+
+        RomInfo rom;
+        rom.platform = c.platform;
+        if (Pipeline::is_learnable_fallback(rom, *ev) != c.learnable) {
+            std::cerr << "platform " << static_cast<int>(c.platform) << " addr " << ev->addr
+                      << "\n";
+            assert(false);
+        }
+        if (!c.learnable) {
+            continue;
+        }
+
+        const std::string toml =
+            std::string(
+                "[game]\nname = \"t\"\nplatform = \"nes\"\nrom = \"t.bin\"\nsha1 = \"0\"\n\n") +
+            Pipeline::format_learned_entry(c.platform, *ev);
+        const auto cfg = dragon::parse_game_config_str(toml);
+        assert(cfg.entry_points.size() == 1U);
+        assert(cfg.entry_points[0].addr == ev->addr);
+        if (c.platform == RomPlatform::GameBoyAdvance || c.platform == RomPlatform::NintendoDS) {
+            assert(cfg.entry_points[0].has_thumb);
+            assert(cfg.entry_points[0].thumb == (ev->mode != 0U));
+        }
+    }
+    assert(!Pipeline::parse_fallback_line("[INFO] nothing to learn").has_value());
+    std::cout << "  OK\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1980,6 +2094,7 @@ int main(int argc, char** argv) {
     test_platform_registry_matches_library_and_rominfo();
     test_platform_controls_every_console();
     test_platform_interpreter_only_support();
+    test_fallback_parsing_and_learning();
     test_portable_binary_rejects_roms();
     test_detect_rom_nes();
     test_detect_rom_snes();
@@ -2000,6 +2115,7 @@ int main(int argc, char** argv) {
     test_pipeline_compile_settings();
     test_studio_settings();
     test_studio_window_settings();
+    test_incremental_generated_sources();
     test_pipeline_compile_nes();
     test_pipeline_compile_snes();
     test_pipeline_compile_gb();

@@ -88,6 +88,15 @@ public:
     uint8_t x() const noexcept { return x_; }
     uint8_t y() const noexcept { return y_; }
 
+    // Single-instruction stepping for tests: returns the SPC cycles it took.
+    void set_pc(uint16_t pc) noexcept { pc_ = pc; }
+    uint32_t step_instruction() noexcept {
+        const uint64_t before = spc_cycles_executed_;
+        step_spc_instruction();
+        return static_cast<uint32_t>(spc_cycles_executed_ - before);
+    }
+    uint64_t spc_cycles_executed() const noexcept { return spc_cycles_executed_; }
+
     const std::array<DspVoice, kVoiceCount>& voices() const noexcept { return voices_; }
     std::array<DspVoice, kVoiceCount>& voices() noexcept { return voices_; }
 
@@ -146,6 +155,7 @@ private:
     void step_spc_instruction() noexcept;
     void step_timers(uint8_t cycles) noexcept;
     void decode_next_brr_block(DspVoice& v) noexcept;
+    void step_envelope(DspVoice& v) noexcept;
     void step_dsp_32k() noexcept;
 
     std::array<uint8_t, kAramSize> aram_{};
@@ -177,6 +187,10 @@ private:
     // Synchronization with main CPU
     uint64_t spc_cycles_executed_ = 0ULL;
     uint64_t last_cpu_master_cycles_ = 0ULL;
+    // Cycles the last instruction ran past what was asked for (at most one instruction).
+    uint64_t overshoot_cycles_ = 0ULL;
+    // Counts 32 kHz DSP samples to pace the envelope rates.
+    uint32_t dsp_counter_ = 0U;
 
     // Resampler accumulator for 32 kHz -> 48 kHz
     uint32_t resample_phase_ = 0U;

@@ -22,6 +22,7 @@ add_library(studio_lib STATIC
   src/platform_registry.cpp
   src/rom_detector.cpp
   src/pipeline.cpp
+  src/signal_diagnosis.cpp
   src/packager.cpp
   src/library.cpp
   src/library_view.cpp
@@ -89,6 +90,10 @@ if(DRAGON_BUILD_TESTS)
   target_link_libraries(studio_unit_tests PRIVATE studio_lib dragon_warnings)
   add_test(NAME studio_unit_tests COMMAND studio_unit_tests
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+  add_executable(studio_signal_diagnosis_tests tests/signal_diagnosis_tests.cpp)
+  target_link_libraries(studio_signal_diagnosis_tests PRIVATE studio_lib dragon_warnings)
+  add_test(NAME studio_signal_diagnosis_tests COMMAND studio_signal_diagnosis_tests)
 
   add_executable(studio_library_tests tests/library_tests.cpp)
   target_link_libraries(studio_library_tests PRIVATE studio_lib dragon_warnings)

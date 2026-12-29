@@ -2,8 +2,11 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
+
+#include "dragon/disc_file.h"
 
 namespace dragon::psp {
 
@@ -65,6 +68,15 @@ struct LoadedPspImage {
     uint8_t cso_index_shift = 0;
     uint64_t disc_total_bytes = 0;
     std::vector<uint32_t> cso_index;
+
+    // Open handle and decompressed CSO blocks; copies of an image share them.
+    struct DiscCache {
+        dragon::DiscFiles files;
+        dragon::BlockCache blocks;
+        std::vector<uint8_t> compressed;
+        uint64_t source_size = 0;
+    };
+    mutable std::shared_ptr<DiscCache> disc_cache;
 
     // Read bytes from an ISO/CSO disc at byte offset (for disc0:/ HLE file I/O)
     bool read_disc_bytes(uint64_t offset, uint8_t* dst, size_t len) const;

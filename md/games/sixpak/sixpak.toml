@@ -1,0 +1,20 @@
+# 6-Pak (Sega Genesis, USA)
+# Schema: docs/SPEC.md §5.
+#
+# Verified 2026-12-26: `--verify` matches the interpreter for 300 and for 900
+# frames with Start pressed at frame 200 (4 fallbacks at 300, 5 at 900, so pass
+# `--max-fallbacks 8`).
+#
+# The work RAM divergence that used to show up by frame 900 is gone: it was the
+# emitter and the interpreter disagreeing on JMP/JSR cycle costs and a poll
+# deadline that slid instead of keeping its grid. See md/games/attacksub.
+
+[game]
+name     = "6-Pak"
+platform = "genesis"
+rom      = "../../../roms/md/sixpak.md"
+sha1     = "aa276048f010e94020f0c139dcf5829fb9ea6b21"
+
+[output]
+dir         = "generated"
+split_every = 200

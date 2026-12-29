@@ -1,0 +1,20 @@
+# Alex Kidd in Shinobi World (Sega Master System, UE)
+# Schema: docs/SPEC.md §5.
+#
+# Verified 2026-12-26: `--verify` matches the interpreter for 1800 frames with
+# Start/button 1 pressed at frame 200 (5087 interpreter fallbacks, so pass
+# `--max-fallbacks 6000`; 4 dead stack bytes skipped at $DFBE-$DFEB).
+#
+# It used to diverge at $DFCC from frame 8 on: the emitter committed EI
+# immediately, while the Z80 only raises IFF1/IFF2 after the instruction that
+# follows it.
+
+[game]
+name     = "Alex Kidd in Shinobi World"
+platform = "sms"
+rom      = "../../../roms/sms/akshinobi.sms"
+sha1     = "e7c7c24e208afb986ab389883f98a1b5a8249fea"
+
+[output]
+dir         = "generated"
+split_every = 200

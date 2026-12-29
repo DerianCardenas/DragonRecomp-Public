@@ -3,6 +3,8 @@ add_library(dragon_common STATIC
   src/log.cpp
   src/sha1.cpp
   src/file_io.cpp
+  src/fallback.cpp
+  src/report_writer.cpp
   src/config.cpp
   src/rom_locator.cpp
   src/input.cpp
@@ -29,6 +31,8 @@ endif()
 if(DRAGON_BUILD_TESTS)
   add_executable(dragon_common_tests tests/common_tests.cpp)
   target_link_libraries(dragon_common_tests PRIVATE dragon_common dragon_warnings)
+  target_include_directories(dragon_common_tests SYSTEM PRIVATE
+    ${CMAKE_SOURCE_DIR}/third_party/tomlplusplus)
   add_test(NAME dragon_common_tests COMMAND dragon_common_tests
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 endif()

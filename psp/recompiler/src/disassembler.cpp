@@ -27,6 +27,43 @@ bool is_valid_code_addr(const dragon::psp::LoadedPspImage& img, uint32_t addr) n
     return read_word(img, addr, dummy);
 }
 
+// NIDs of the imports `PspHle` can block or preempt in; the names are those of
+// its table in psp/runtime/src/hle.cpp.
+bool can_switch_threads(uint32_t nid) {
+    switch (nid) {
+        case 0x9ACE131EU:  // sceKernelSleepThread
+        case 0x82826F70U:  // sceKernelSleepThreadCB
+        case 0xCEADEB47U:  // sceKernelDelayThread
+        case 0x68DA9E36U:  // sceKernelDelayThreadCB
+        case 0x4E3A1105U:  // sceKernelWaitSema
+        case 0x6D212BACU:  // sceKernelWaitSemaCB
+        case 0x402FCF22U:  // sceKernelWaitEventFlag
+        case 0x328C546AU:  // sceKernelWaitEventFlagCB
+        case 0xF475845DU:  // sceKernelStartThread
+        case 0xD59EAD2FU:  // sceKernelWakeupThread
+        case 0x912354A7U:  // sceKernelRotateThreadReadyQueue
+        case 0x3F53E640U:  // sceKernelSignalSema
+        case 0x1FB15A32U:  // sceKernelSetEventFlag
+        case 0x71BC9871U:  // sceKernelChangeThreadPriority
+        case 0x36CDFADEU:  // sceDisplayWaitVblank
+        case 0x8EB9EC49U:  // sceDisplayWaitVblankCB
+        case 0x984C27E7U:  // sceDisplayWaitVblankStart
+        case 0x46F186C3U:  // sceDisplayWaitVblankStartCB
+        case 0x136CAF51U:  // sceAudioOutputBlocking
+        case 0x13F592BCU:  // sceAudioOutputPannedBlocking
+        case 0x2D53F36EU:  // sceAudioOutput2OutputBlocking
+        case 0xE0727056U:  // sceAudioSRCOutputBlocking
+        case 0xE23EEC33U:  // sceIoWaitAsync
+        case 0x35DBD746U:  // sceIoWaitAsyncCB
+        case 0x8EF08FCEU:  // sceUmdWaitDriveStat
+        case 0x56202973U:  // sceUmdWaitDriveStatWithTimer
+        case 0x4A9E5E29U:  // sceUmdWaitDriveStatCB
+            return true;
+        default:
+            return false;
+    }
+}
+
 }  // namespace
 
 PspCfg disassemble_psp(const dragon::psp::LoadedPspImage& img, const dragon::GameConfig& config) {
@@ -35,6 +72,8 @@ PspCfg disassemble_psp(const dragon::psp::LoadedPspImage& img, const dragon::Gam
     for (const auto& imp : img.imports) {
         if (imp.stub_addr != 0U)
             cfg.stub_addresses.insert(imp.stub_addr);
+        if (imp.stub_addr != 0U && can_switch_threads(imp.nid))
+            cfg.blocking_stubs.insert(imp.stub_addr);
     }
 
     std::queue<uint32_t> func_queue;

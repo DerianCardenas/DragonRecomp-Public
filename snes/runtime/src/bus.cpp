@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "dragon/fallback.h"
 #include "dragon/file_io.h"
 #include "dragon/save_state.h"
 #include "snes/interpreter.h"
@@ -139,6 +140,15 @@ uint8_t Bus::read_b_bus(uint8_t reg) noexcept {
         return val;
     }
     if (reg < 0x40U) {
+        if (reg == 0x37U && cpu_ != nullptr) {
+            // SLHV latches the beam position: four master clocks per dot, 1364 per line.
+            // https://snes.nesdev.org/wiki/PPU_registers#SLHV
+            const uint64_t line_start = next_scanline_cycle_ - 1364ULL;
+            const uint64_t into_line =
+                cpu_->master_cycles > line_start ? cpu_->master_cycles - line_start : 0ULL;
+            ppu_.latch_hv_counter(static_cast<uint16_t>((into_line / 4ULL) % 341ULL),
+                                  current_scanline_);
+        }
         return ppu_.read_register(reg);
     }
     if (reg >= 0x40U && reg < 0x80U) {
@@ -1313,9 +1323,7 @@ void runtime_dispatch(CpuState* cpu, uint8_t bank, uint16_t target, uint32_t fro
     }
 
     if (bus->should_log_fallback(target)) {
-        std::fprintf(stderr, "FALLBACK addr=$%02X:%04X mode=%02X from=$%06X\n", bank, target,
-                     mflags, from_addr & 0xFFFFFFU);
-        std::fflush(stderr);
+        dragon::print_fallback({target, from_addr & 0xFFFFFFU, bank, mflags});
     }
 
     uint16_t entry_s = cpu->s;

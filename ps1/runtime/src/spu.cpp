@@ -15,7 +15,8 @@ constexpr int32_t kFilterNeg[5] = {0, 0, -52, -55, -60};
 
 }  // namespace
 
-Ps1Spu::Ps1Spu() : ram_(kSpuRamSize, 0U), ring_(kRingCapacitySamples, 0) {
+Ps1Spu::Ps1Spu()
+    : ram_(kSpuRamSize, 0U), cd_ring_(kCdFrames * 2U, 0), ring_(kRingCapacitySamples, 0) {
     reset();
 }
 
@@ -26,6 +27,10 @@ void Ps1Spu::reset() {
         v = Voice{};
     main_vol_l_ = 0x3FFF;
     main_vol_r_ = 0x3FFF;
+    cd_vol_l_ = 0x3FFF;
+    cd_vol_r_ = 0x3FFF;
+    cd_read_ = 0;
+    cd_count_ = 0;
     spucnt_ = 0;
     spustat_ = 0;
     transfer_addr_reg_ = 0;
@@ -165,6 +170,10 @@ uint16_t Ps1Spu::read16(uint32_t addr) noexcept {
             return transfer_ctrl_;
         case 0x1AE:
             return static_cast<uint16_t>(spucnt_ & 0x3FU);  // SPUSTAT
+        case 0x1B0:
+            return static_cast<uint16_t>(cd_vol_l_);
+        case 0x1B2:
+            return static_cast<uint16_t>(cd_vol_r_);
         default:
             return 0U;
     }
@@ -212,6 +221,12 @@ void Ps1Spu::write16(uint32_t addr, uint16_t val) noexcept {
             break;
         case 0x182:
             main_vol_r_ = static_cast<int16_t>(val << 1U);
+            break;
+        case 0x1B0:
+            cd_vol_l_ = static_cast<int16_t>(val);
+            break;
+        case 0x1B2:
+            cd_vol_r_ = static_cast<int16_t>(val);
             break;
         case 0x188:
             key_on_reg_ = (key_on_reg_ & 0xFFFF0000U) | val;
@@ -286,6 +301,17 @@ void Ps1Spu::step_samples(size_t stereo_frames) {
                     ++v.sample_idx;
                 }
             }
+        }
+        // CD input is consumed at the output rate whether or not it is audible.
+        if (cd_count_ > 0U) {
+            if ((spucnt_ & 0x0001U) != 0U) {
+                mix_l += (cd_ring_[cd_read_ * 2U] * cd_vol_l_) >> 15;
+                mix_r += (cd_ring_[cd_read_ * 2U + 1U] * cd_vol_r_) >> 15;
+            }
+            cd_read_ = (cd_read_ + 1U) % kCdFrames;
+            --cd_count_;
+        }
+        if (enabled || (spucnt_ & 0x0001U) != 0U) {
             mix_l = (mix_l * main_vol_l_) >> 15;
             mix_r = (mix_r * main_vol_r_) >> 15;
         }
@@ -300,6 +326,20 @@ void Ps1Spu::step_samples(size_t stereo_frames) {
         ring_[write_pos_] = out_r;
         write_pos_ = (write_pos_ + 1U) % kRingCapacitySamples;
         count_ += 2U;
+    }
+}
+
+void Ps1Spu::push_cd_audio(const int16_t* stereo, size_t frames) noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (size_t i = 0; i < frames; ++i) {
+        if (cd_count_ == kCdFrames) {
+            cd_read_ = (cd_read_ + 1U) % kCdFrames;
+            --cd_count_;
+        }
+        const size_t at = (cd_read_ + cd_count_) % kCdFrames;
+        cd_ring_[at * 2U] = stereo[i * 2U];
+        cd_ring_[at * 2U + 1U] = stereo[i * 2U + 1U];
+        ++cd_count_;
     }
 }
 

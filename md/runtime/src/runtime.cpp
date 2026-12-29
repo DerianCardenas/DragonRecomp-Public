@@ -1,5 +1,7 @@
 #include "md/runtime.h"
 
+#include "md/cycles.h"
+
 namespace dragon::md {
 
 const char* runtime_version() noexcept {
@@ -7,6 +9,26 @@ const char* runtime_version() noexcept {
 }
 
 }  // namespace dragon::md
+
+namespace {
+
+// Takes a pending VDP interrupt and runs its handler, bounded by
+// Bus::kMaxIrqDepth. Returns true when a handler ran.
+bool service_interrupt(MdCpuState* cpu, dragon::md::Bus& bus) {
+    int& depth = bus.irq_depth();
+    if (depth >= dragon::md::Bus::kMaxIrqDepth) {
+        return false;
+    }
+    if (dragon::md::cpu_check_interrupts(*cpu, bus) == 0U) {
+        return false;
+    }
+    ++depth;
+    md_runtime_dispatch(cpu, cpu->pc, cpu->pc);
+    --depth;
+    return true;
+}
+
+}  // namespace
 
 extern "C" {
 
@@ -44,6 +66,7 @@ void md_bus_write8(MdCpuState* cpu, uint32_t addr, uint8_t value) {
     auto* bus = static_cast<dragon::md::Bus*>(cpu->bus);
     if (!bus)
         return;
+    bus->note_stack(cpu->a[7]);
     if ((addr & 0x00FF0000U) == 0x00C00000U || (addr & 0x00FF0000U) == 0x00A10000U) {
         bus->sync_hardware(cpu->cycles);
     }
@@ -54,6 +77,7 @@ void md_bus_write16(MdCpuState* cpu, uint32_t addr, uint16_t value) {
     auto* bus = static_cast<dragon::md::Bus*>(cpu->bus);
     if (!bus)
         return;
+    bus->note_stack(cpu->a[7]);
     if ((addr & 0x00FF0000U) == 0x00C00000U || (addr & 0x00FF0000U) == 0x00A10000U) {
         bus->sync_hardware(cpu->cycles);
     }
@@ -64,6 +88,7 @@ void md_bus_write32(MdCpuState* cpu, uint32_t addr, uint32_t value) {
     auto* bus = static_cast<dragon::md::Bus*>(cpu->bus);
     if (!bus)
         return;
+    bus->note_stack(cpu->a[7]);
     if ((addr & 0x00FF0000U) == 0x00C00000U || (addr & 0x00FF0000U) == 0x00A10000U) {
         bus->sync_hardware(cpu->cycles);
     }
@@ -86,7 +111,8 @@ int md_runtime_poll(MdCpuState* cpu) {
 
     bus->sync_hardware(cpu->cycles);
 
-    cpu->next_event = cpu->cycles + dragon::md::Vdp::kCyclesPerScanline;
+    cpu->next_event =
+        md_advance_event(cpu->next_event, cpu->cycles, dragon::md::Vdp::kCyclesPerScanline);
 
     if (bus->vdp().consume_frame_complete()) {
         bus->on_frame_complete(cpu);
@@ -95,10 +121,7 @@ int md_runtime_poll(MdCpuState* cpu) {
         }
     }
 
-    const uint32_t irq_cyc = dragon::md::cpu_check_interrupts(*cpu, *bus);
-    if (irq_cyc > 0U) {
-        md_runtime_dispatch(cpu, cpu->pc, cpu->pc);
-    }
+    service_interrupt(cpu, *bus);
 
     return (cpu->stopped == 2U) ? 1 : 0;
 }
@@ -118,13 +141,12 @@ int md_runtime_stop(MdCpuState* cpu, uint16_t new_sr) {
                 return 1;
             }
         }
-        const uint32_t irq_cyc = dragon::md::cpu_check_interrupts(*cpu, *bus);
-        if (irq_cyc > 0U) {
-            md_runtime_dispatch(cpu, cpu->pc, cpu->pc);
+        if (service_interrupt(cpu, *bus)) {
             break;
         }
     }
-    cpu->next_event = cpu->cycles + dragon::md::Vdp::kCyclesPerScanline;
+    cpu->next_event =
+        md_advance_event(cpu->next_event, cpu->cycles, dragon::md::Vdp::kCyclesPerScanline);
     return (cpu->stopped == 2U) ? 1 : 0;
 }
 
@@ -137,7 +159,7 @@ int md_runtime_dispatch(MdCpuState* cpu, uint32_t target, uint32_t from_pc) {
     const uint32_t entry_sp = cpu->a[7];
 
     if (!bus->lookup_function(cpu->pc)) {
-        bus->log_fallback(cpu->pc, from_pc);
+        bus->record_fallback(cpu->pc, from_pc);
     }
 
     while (cpu->stopped != 2U) {

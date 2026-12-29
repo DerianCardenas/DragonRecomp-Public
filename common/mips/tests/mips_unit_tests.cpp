@@ -105,12 +105,103 @@ void test_fpu_and_r4300i() {
     CHECK(decode_mips(enc_i(0x3F, 0, 0, 0), 0, MipsProfile::Allegrex).op == MipsOp::Vflush);
 }
 
+// Spec 008, task 2.3: the PS1 profile must reject everything its R3000A cannot
+// execute, however the other profiles decode the same word.
+void test_r3000a_profile_isolation() {
+    constexpr uint32_t pc = 0x80010000U;
+    struct Word {
+        const char* name;
+        uint32_t raw;
+    };
+    const Word foreign[] = {
+        // Allegrex integer extensions
+        {"movz", enc_r(0x00, 4, 5, 2, 0, 0x0A)},
+        {"movn", enc_r(0x00, 4, 5, 2, 0, 0x0B)},
+        {"sync", enc_r(0x00, 0, 0, 0, 0, 0x0F)},
+        {"clz", enc_r(0x00, 4, 0, 2, 0, 0x16)},
+        {"clo", enc_r(0x00, 4, 0, 2, 0, 0x17)},
+        {"madd", enc_r(0x00, 4, 5, 0, 0, 0x1C)},
+        {"maddu", enc_r(0x00, 4, 5, 0, 0, 0x1D)},
+        {"max", enc_r(0x00, 4, 5, 2, 0, 0x2C)},
+        {"min", enc_r(0x00, 4, 5, 2, 0, 0x2D)},
+        {"msub", enc_r(0x00, 4, 5, 0, 0, 0x2E)},
+        {"msubu", enc_r(0x00, 4, 5, 0, 0, 0x2F)},
+        {"halt", enc_r(0x1C, 0, 0, 0, 0, 0x00) | 1U << 21U},
+        {"ext", enc_r(0x1F, 4, 2, 7, 4, 0x00)},
+        // MIPS II branch-likely
+        {"bltzl", enc_i(0x01, 4, 0x02, 4)},
+        {"bgezl", enc_i(0x01, 4, 0x03, 4)},
+        {"bltzall", enc_i(0x01, 4, 0x12, 4)},
+        {"bgezall", enc_i(0x01, 4, 0x13, 4)},
+        {"beql", enc_i(0x14, 4, 5, 4)},
+        {"bnel", enc_i(0x15, 4, 5, 4)},
+        {"blezl", enc_i(0x16, 4, 0, 4)},
+        {"bgtzl", enc_i(0x17, 4, 0, 4)},
+        // VFPU
+        {"vfpu0", enc_i(0x18, 4, 5, 6)},
+        {"vfpu1", enc_i(0x19, 4, 5, 6)},
+        {"vfpu3", enc_i(0x1B, 4, 5, 6)},
+        {"cache", enc_i(0x2F, 4, 5, 6)},
+        {"ll", enc_i(0x30, 4, 5, 6)},
+        {"lwc1", enc_i(0x31, 4, 5, 6)},
+        {"lv.s", enc_i(0x32 + 2, 4, 5, 6)},
+        {"lv.q", enc_i(0x36, 4, 5, 6)},
+        {"sc", enc_i(0x38, 4, 5, 6)},
+        {"swc1", enc_i(0x39, 4, 5, 6)},
+        {"sv.q", enc_i(0x3E, 4, 5, 6)},
+        {"vflush", enc_i(0x3F, 4, 5, 6)},
+        // PS1 has no COP1, and eret is MIPS III.
+        {"mfc1", enc_r(0x11, 0x00, 2, 4, 0, 0x00)},
+        {"add.s", enc_r(0x11, 0x10, 2, 4, 6, 0x00)},
+        {"bc1t", enc_i(0x11, 0x08, 0x01, 4)},
+        {"eret", enc_r(0x10, 0x10, 0, 0, 0, 0x18)},
+    };
+    for (const Word& w : foreign) {
+        const auto d = decode_mips(w.raw, pc, MipsProfile::R3000A);
+        if (d.op != MipsOp::Unknown || d.is_branch || d.is_jump || d.is_call || d.has_delay_slot ||
+            d.is_branch_likely) {
+            std::fprintf(stderr, "FAIL: %s leaks into R3000A as %s\n", w.name, mips_op_name(d.op));
+            ++g_failures;
+        }
+    }
+
+    // Exhaustive sweep of the opcode space: nothing outside MIPS I survives.
+    for (uint32_t opcode = 0; opcode < 64U; ++opcode) {
+        for (uint32_t low = 0; low < 64U; ++low) {
+            for (uint32_t rs = 0; rs < 32U; ++rs) {
+                const uint32_t raw = (opcode << 26U) | (rs << 21U) | (1U << 16U) | low;
+                const auto d = decode_mips(raw, pc, MipsProfile::R3000A);
+                CHECK(!d.is_branch_likely);
+                const char* name = mips_op_name(d.op);
+                CHECK(name != nullptr && name[0] != 'v');
+            }
+        }
+    }
+
+    // And the MIPS I / GTE set is still there.
+    CHECK(decode_mips(enc_r(0x00, 4, 5, 2, 0, 0x21), pc, MipsProfile::R3000A).op == MipsOp::Addu);
+    CHECK(decode_mips(enc_r(0x00, 4, 5, 0, 0, 0x1A), pc, MipsProfile::R3000A).op == MipsOp::Div);
+    CHECK(decode_mips(enc_i(0x22, 4, 2, 3), pc, MipsProfile::R3000A).op == MipsOp::Lwl);
+    CHECK(decode_mips(enc_i(0x32, 4, 2, 0), pc, MipsProfile::R3000A).op == MipsOp::Lwc2);
+    CHECK(decode_mips(enc_i(0x3A, 4, 2, 0), pc, MipsProfile::R3000A).op == MipsOp::Swc2);
+    CHECK(decode_mips(enc_r(0x12, 0x10, 0, 0, 0, 0x01), pc, MipsProfile::R3000A).op ==
+          MipsOp::Cop2);
+    CHECK(decode_mips(enc_r(0x10, 0x10, 0, 0, 0, 0x10), pc, MipsProfile::R3000A).op == MipsOp::Rfe);
+    const auto bgezal = decode_mips(enc_i(0x01, 4, 0x11, 4), pc, MipsProfile::R3000A);
+    CHECK(bgezal.op == MipsOp::Bgezal && bgezal.is_call && bgezal.has_delay_slot);
+
+    // The same words keep their meaning on the other profiles.
+    CHECK(decode_mips(enc_r(0x00, 4, 5, 2, 0, 0x2C), pc).op == MipsOp::Max);
+    CHECK(decode_mips(enc_i(0x14, 4, 5, 4), pc).op == MipsOp::Beql);
+}
+
 }  // namespace
 
 int main() {
     test_basic_mips32();
     test_allegrex_extensions();
     test_fpu_and_r4300i();
+    test_r3000a_profile_isolation();
     if (g_failures == 0) {
         std::printf("dragon_mips_tests: ALL PASSED\n");
         return 0;

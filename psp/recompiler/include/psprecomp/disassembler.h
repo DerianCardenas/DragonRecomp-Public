@@ -22,6 +22,8 @@ struct PspFunction {
 struct PspCfg {
     std::map<uint32_t, PspFunction> functions;
     std::set<uint32_t> stub_addresses;
+    // Stubs of imports that can suspend or switch the calling thread.
+    std::set<uint32_t> blocking_stubs;
     size_t total_instructions = 0;
 };
 

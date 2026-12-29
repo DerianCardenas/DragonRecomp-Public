@@ -6,6 +6,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "dragon/state_io.h"
@@ -246,6 +247,7 @@ private:
     uint32_t msgdialog_status_ = 0U;
     std::string cwd_ = "ms0:/";
     std::filesystem::path save_dir_;
+    std::unordered_set<uint32_t> logged_unimplemented_;  // NIDs already reported
 };
 
 }  // namespace dragon::psp

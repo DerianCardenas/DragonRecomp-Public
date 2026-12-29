@@ -17,9 +17,13 @@ struct RunnerOptions {
     std::filesystem::path dump_ppm_path;
     int headless_frames = 0;
     int scale = 3;  // Default 960x720 (4:3)
+    int state_slot = 0;
     bool fullscreen = false;
+    bool aspect_ratio = true;
     bool crt_filter = false;
     bool recomp_mode = false;
+    bool verify = false;         // lock-step recompiled vs interpreter
+    uint64_t max_fallbacks = 0;  // tolerated by verify
     bool mute = false;
 };
 

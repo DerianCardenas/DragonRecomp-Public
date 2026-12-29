@@ -5,9 +5,11 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
+#include "dragon/dispatch_table.h"
+#include "dragon/fallback.h"
+#include "dragon/verify.h"
 #include "nds/cartridge.h"
 #include "nds/cpu_state.h"
 #include "nds/gx3d.h"
@@ -147,6 +149,23 @@ public:
     void set_recomp_mode(bool enabled) noexcept { recomp_mode_ = enabled; }
     bool recomp_mode() const noexcept { return recomp_mode_; }
 
+    // Records an indirect target with no compiled function: prints the canonical
+    // FALLBACK line the first time and counts distinct targets (dragon/fallback.h).
+    void record_fallback(uint32_t addr, uint32_t from_pc, bool thumb) noexcept;
+    uint32_t fallback_count() const noexcept { return fallback_log_.count(); }
+    // Guest memory compared by --verify.
+    std::vector<dragon::MemoryRegion> memory_regions() const {
+        using dragon::memory_region;
+        return {
+            memory_region("main RAM", main_ram_),   memory_region("shared WRAM", shared_wram_),
+            memory_region("ARM7 WRAM", arm7_wram_), memory_region("palette", palette_ram_),
+            memory_region("VRAM A", vram_a_),       memory_region("VRAM B", vram_b_),
+            memory_region("VRAM C", vram_c_),       memory_region("VRAM D", vram_d_),
+            memory_region("VRAM E", vram_e_),       memory_region("VRAM F", vram_f_),
+            memory_region("VRAM G", vram_g_),       memory_region("VRAM H", vram_h_),
+            memory_region("VRAM I", vram_i_),       memory_region("framebuffer", framebuffer())};
+    }
+
     using FrameCallback = void (*)(NdsCpuState* arm9, Bus* bus, void* user_data);
     void set_frame_callback(FrameCallback cb, void* user_data) noexcept {
         frame_cb_ = cb;
@@ -276,10 +295,11 @@ private:
 
     // Recompiler & callbacks
     NdsCpuState* arm7_ptr_ = nullptr;
-    std::unordered_map<uint64_t, NdsRecompFunc> recomp_table_;
+    dragon::DispatchTable<uint64_t, NdsRecompFunc> recomp_table_;
     std::array<uint8_t, 1024>
         ram_page_dirty_{};  // 4 KB pages of 4 MB Main RAM (SMC / BLZ / overlays)
     bool recomp_mode_ = false;
+    dragon::FallbackLog fallback_log_;
     bool trace_ipc_ = false;
     FrameCallback frame_cb_ = nullptr;
     void* frame_cb_user_ = nullptr;

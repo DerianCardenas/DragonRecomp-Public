@@ -1,0 +1,16 @@
+# Kirby's Dream Land (Game Boy, USA)
+# Schema: docs/SPEC.md §5.
+#
+# Verified 2026-12-26: `--verify` matches the interpreter for 900 frames with
+# Start pressed at frame 200 (16 interpreter fallbacks, 25 dead stack bytes
+# skipped at $FFC8-$FFFD).
+
+[game]
+name     = "Kirby's Dream Land"
+platform = "gb"
+rom      = "../../../roms/gb/kirby_dreamland.gb"
+sha1     = "6c995b483a351e2f6db678d82ee70f79ecc50b24"
+
+[output]
+dir         = "generated"
+split_every = 200

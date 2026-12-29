@@ -366,7 +366,7 @@ uint32_t cpu_check_interrupts(CpuState& cpu) noexcept {
             cpu_push(&cpu, cpu.pc);
             cpu.pc = static_cast<uint16_t>(0x0040U + (bit * 8U));
             cpu.cycles += 20;
-            bus->step_timers(20);
+            bus->sync_timers(cpu.cycles);
             bus->sync_ppu(cpu.cycles);
             bus->sync_apu(cpu.cycles);
             return 20;
@@ -396,7 +396,7 @@ uint32_t cpu_step(CpuState& cpu) noexcept {
 
     if (cpu.halted) {
         cpu.cycles += 4;
-        bus->step_timers(4);
+        bus->sync_timers(cpu.cycles);
         bus->sync_ppu(cpu.cycles);
         bus->sync_apu(cpu.cycles);
         return 4;
@@ -1333,7 +1333,7 @@ uint32_t cpu_step(CpuState& cpu) noexcept {
     }
 
     cpu.cycles += cycles;
-    bus->step_timers(cycles);
+    bus->sync_timers(cpu.cycles);
     bus->sync_ppu(cpu.cycles);
     bus->sync_apu(cpu.cycles);
     return cycles;

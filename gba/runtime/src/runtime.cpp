@@ -48,6 +48,7 @@ void gba_bus_write8(CpuState* cpu, uint32_t addr, uint8_t value) {
     if (!bus) {
         return;
     }
+    bus->note_stack(cpu->r[13]);
     if ((addr >> 24U) == 0x04U) {
         bus->sync_hardware(cpu->cycles);
     }
@@ -59,6 +60,7 @@ void gba_bus_write16(CpuState* cpu, uint32_t addr, uint16_t value) {
     if (!bus) {
         return;
     }
+    bus->note_stack(cpu->r[13]);
     if ((addr >> 24U) == 0x04U) {
         bus->sync_hardware(cpu->cycles);
     }
@@ -70,6 +72,7 @@ void gba_bus_write32(CpuState* cpu, uint32_t addr, uint32_t value) {
     if (!bus) {
         return;
     }
+    bus->note_stack(cpu->r[13]);
     if ((addr >> 24U) == 0x04U) {
         bus->sync_hardware(cpu->cycles);
     }
@@ -126,7 +129,7 @@ void gba_dispatch_irq(CpuState* cpu) {
     // re-enable interrupts, so a well-behaved game nests at most a couple of
     // levels; cap the depth so a misbehaving (or mistranslated) handler that
     // leaves its own IRQ line asserted cannot recurse without bound.
-    static int irq_depth = 0;
+    int& irq_depth = bus->irq_depth();
     if (irq_depth >= 8) {
         return;
     }

@@ -1,4 +1,6 @@
 #include "nds/frontend.h"
+#include "dragon/host_options.h"
+#include "dragon/verify.h"
 
 #include <algorithm>
 #include <array>
@@ -18,7 +20,7 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 
-#include "dragon/frontend/host_input.h"
+#include "dragon/frontend/sdl_host.h"
 #endif
 
 namespace dragon::nds {
@@ -90,6 +92,8 @@ void print_usage(const char* prog) {
         "  --state-slot <N>       Select initial save state slot (0-9, default: 1)\n"
         "  --load-state <path>    Load save state on launch\n"
         "  --save-state <path>    Save state file path on clean exit\n"
+        "  --verify               Run recompiled and interpreter, compare memory\n"
+        "  --max-fallbacks <N>    Interpreter fallbacks --verify tolerates (default 0)\n"
         "  --headlessframes <N>   Run N frames without SDL window\n"
         "  --press-start <frame>  Press Start at frame <frame>\n"
         "  --dump-ppm <file.ppm>  Write final dual-screen framebuffer to binary PPM\n"
@@ -106,18 +110,8 @@ struct FrameCtx {
     NdsCpuState* arm7 = nullptr;
     uint64_t frames = 0;
     bool quit = false;
-    int slot = 1;
-    bool crt = false;
-    bool fullscreen = false;
-    bool aspect = true;
 #if defined(DRAGON_HAVE_SDL3)
-    SDL_Window* window = nullptr;
-    dragon::frontend::HostInput input;
-    SDL_Renderer* renderer = nullptr;
-    SDL_Texture* texture = nullptr;
-    SDL_AudioStream* audio_stream = nullptr;
-    SDL_FRect dst_rect{0.0f, 0.0f, 512.0f, 768.0f};
-    uint64_t next_frame_ns = 0ULL;
+    dragon::SdlHost host;
 #endif
 };
 
@@ -146,148 +140,49 @@ void on_frame(NdsCpuState* arm9, Bus* bus, void* user) {
     }
 
 #if defined(DRAGON_HAVE_SDL3)
-    if (ctx->audio_stream) {
-        std::array<int16_t, 4096> audio_buf{};
-        const size_t got = bus->drain_audio_samples(audio_buf.data(), audio_buf.size() / 2U);
-        if (got > 0U && SDL_GetAudioStreamQueued(ctx->audio_stream) <
-                            static_cast<int>(Spu::kSampleRate * 2U * sizeof(int16_t) / 4U)) {
-            SDL_PutAudioStreamData(ctx->audio_stream, audio_buf.data(),
-                                   static_cast<int>(got * 2U * sizeof(int16_t)));
-        }
+    if (!ctx->host.is_open()) {
+        return;
     }
+    std::array<int16_t, 4096> audio_buf{};
+    const size_t got = bus->drain_audio_samples(audio_buf.data(), audio_buf.size() / 2U);
+    ctx->host.queue_audio(audio_buf.data(), got * 2U);
 
-    if (ctx->window && ctx->renderer) {
-        SDL_Event ev;
-        ctx->input.ensure("nds", ctx->opts->rom_path, ctx->opts->headless);
-        while (SDL_PollEvent(&ev)) {
-            // The overlay gets every event first: while it is open, or while it is
-            // waiting for a key to assign, the game must not also see that input.
-            if (ctx->input.handle_event(ev)) {
-                continue;
-            }
-            if (ev.type == SDL_EVENT_QUIT) {
-                ctx->quit = true;
-                arm9->halted = 2U;
-                return;
-            } else if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat) {
-                if (ev.key.scancode == SDL_SCANCODE_ESCAPE) {
-                    ctx->quit = true;
-                    arm9->halted = 2U;
-                    return;
-                } else if (ev.key.scancode == SDL_SCANCODE_F5 && ctx->arm7) {
-                    const auto target = dragon::resolve_state_path(
-                        ctx->opts->rom_path, ctx->opts->save_state_path, ctx->opts->load_state_path,
-                        ctx->slot, ctx->opts->state_slot, true);
-                    if (bus->save_state(*arm9, *ctx->arm7, target)) {
-                        ctx->input.notify("Estado guardado (ranura " + std::to_string(ctx->slot) +
-                                          ")");
-                    } else {
-                        ctx->input.notify("No se pudo guardar el estado");
-                    }
-                } else if (ev.key.scancode == SDL_SCANCODE_F7 && ctx->arm7) {
-                    const auto target = dragon::resolve_state_path(
-                        ctx->opts->rom_path, ctx->opts->save_state_path, ctx->opts->load_state_path,
-                        ctx->slot, ctx->opts->state_slot, false);
-                    if (bus->load_state(*arm9, *ctx->arm7, target)) {
-                        ctx->input.notify("Estado cargado (ranura " + std::to_string(ctx->slot) +
-                                          ")");
-                    } else {
-                        ctx->input.notify("No hay estado en la ranura " +
-                                          std::to_string(ctx->slot));
-                    }
-                } else if (ev.key.scancode == SDL_SCANCODE_F8) {
-                    ctx->aspect = !ctx->aspect;
-                } else if (ev.key.scancode == SDL_SCANCODE_F9) {
-                    ctx->crt = !ctx->crt;
-                } else if (ev.key.scancode == SDL_SCANCODE_F11 ||
-                           (ev.key.scancode == SDL_SCANCODE_RETURN &&
-                            (SDL_GetModState() & SDL_KMOD_ALT))) {
-                    ctx->fullscreen = !ctx->fullscreen;
-                    SDL_SetWindowFullscreen(ctx->window, ctx->fullscreen);
-                } else if (ev.key.scancode >= SDL_SCANCODE_1 && ev.key.scancode <= SDL_SCANCODE_9) {
-                    ctx->slot = static_cast<int>(ev.key.scancode - SDL_SCANCODE_1 + 1);
-                } else if (ev.key.scancode == SDL_SCANCODE_0) {
-                    ctx->slot = 0;
-                }
-            }
-        }
+    const bool running = ctx->host.pump(
+        [&](const std::filesystem::path& p) {
+            return ctx->arm7 != nullptr && bus->save_state(*arm9, *ctx->arm7, p);
+        },
+        [&](const std::filesystem::path& p) {
+            return ctx->arm7 != nullptr && bus->load_state(*arm9, *ctx->arm7, p);
+        });
+    if (!running) {
+        ctx->quit = true;
+        arm9->halted = 2U;
+        return;
+    }
+    bus->set_buttons(static_cast<uint16_t>(scripted | ctx->host.input().poll()));
 
-        uint16_t btns = scripted;
-        btns |= static_cast<uint16_t>(ctx->input.poll());
-
-        bus->set_buttons(btns);
-
-        // Mouse -> Bottom Touchscreen (Y in 192..383 of combined 256x384 framebuffer)
-        float mx = 0.0f, my = 0.0f;
-        const SDL_MouseButtonFlags mb = SDL_GetMouseState(&mx, &my);
-        if ((mb & SDL_BUTTON_LMASK) && ctx->dst_rect.w > 0.0f && ctx->dst_rect.h > 0.0f) {
-            const float nx = (mx - ctx->dst_rect.x) / ctx->dst_rect.w;
-            const float ny = (my - ctx->dst_rect.y) / ctx->dst_rect.h;
-            if (nx >= 0.0f && nx <= 1.0f && ny >= 0.5f && ny <= 1.0f) {
-                const uint8_t tx = static_cast<uint8_t>(std::clamp(nx * 255.0f, 0.0f, 255.0f));
-                const uint8_t ty =
-                    static_cast<uint8_t>(std::clamp((ny - 0.5f) * 2.0f * 191.0f, 0.0f, 191.0f));
-                bus->set_touch(true, tx, ty);
-            } else {
-                bus->set_touch(false, 0U, 0U);
-            }
+    // Mouse -> Bottom Touchscreen (Y in 192..383 of combined 256x384 framebuffer)
+    float mx = 0.0f, my = 0.0f;
+    const SDL_MouseButtonFlags mb = SDL_GetMouseState(&mx, &my);
+    if ((mb & SDL_BUTTON_LMASK) && ctx->host.destination().w > 0.0f &&
+        ctx->host.destination().h > 0.0f) {
+        const float nx = (mx - ctx->host.destination().x) / ctx->host.destination().w;
+        const float ny = (my - ctx->host.destination().y) / ctx->host.destination().h;
+        if (nx >= 0.0f && nx <= 1.0f && ny >= 0.5f && ny <= 1.0f) {
+            const uint8_t tx = static_cast<uint8_t>(std::clamp(nx * 255.0f, 0.0f, 255.0f));
+            const uint8_t ty =
+                static_cast<uint8_t>(std::clamp((ny - 0.5f) * 2.0f * 191.0f, 0.0f, 191.0f));
+            bus->set_touch(true, tx, ty);
         } else {
             bus->set_touch(false, 0U, 0U);
         }
-
-        if (ctx->texture) {
-            SDL_UpdateTexture(ctx->texture, nullptr, bus->framebuffer().data(),
-                              static_cast<int>(Bus::kScreenWidth * sizeof(uint32_t)));
-        }
-
-        SDL_SetRenderDrawColor(ctx->renderer, 0, 0, 0, 255);
-        SDL_RenderClear(ctx->renderer);
-
-        int win_w = 0, win_h = 0;
-        SDL_GetCurrentRenderOutputSize(ctx->renderer, &win_w, &win_h);
-        SDL_FRect dst{0.0f, 0.0f, static_cast<float>(win_w), static_cast<float>(win_h)};
-        if (ctx->aspect && win_w > 0 && win_h > 0) {
-            const float target = static_cast<float>(Bus::kScreenWidth) / Bus::kScreenHeight;
-            const float cur = static_cast<float>(win_w) / static_cast<float>(win_h);
-            if (cur > target) {
-                dst.w = dst.h * target;
-                dst.x = (static_cast<float>(win_w) - dst.w) * 0.5f;
-            } else {
-                dst.h = dst.w / target;
-                dst.y = (static_cast<float>(win_h) - dst.h) * 0.5f;
-            }
-        }
-        ctx->dst_rect = dst;
-        if (ctx->texture) {
-            SDL_RenderTexture(ctx->renderer, ctx->texture, nullptr, &dst);
-        }
-
-        if (ctx->crt) {
-            SDL_SetRenderDrawBlendMode(ctx->renderer, SDL_BLENDMODE_BLEND);
-            SDL_SetRenderDrawColor(ctx->renderer, 0, 0, 0, 75);
-            for (float y = dst.y; y < dst.y + dst.h; y += 3.0f) {
-                SDL_RenderLine(ctx->renderer, dst.x, y, dst.x + dst.w, y);
-            }
-            SDL_SetRenderDrawBlendMode(ctx->renderer, SDL_BLENDMODE_NONE);
-        }
-        ctx->input.render(ctx->renderer);
-        SDL_RenderPresent(ctx->renderer);
-
-        // ~59.83 Hz pacing
-        constexpr uint64_t kFrameNs = 16715000ULL;
-        const uint64_t now = SDL_GetTicksNS();
-        if (ctx->next_frame_ns == 0ULL) {
-            ctx->next_frame_ns = now + kFrameNs;
-        } else {
-            if (now < ctx->next_frame_ns) {
-                SDL_DelayNS(ctx->next_frame_ns - now);
-            }
-            ctx->next_frame_ns += kFrameNs;
-            if (ctx->next_frame_ns + kFrameNs * 4ULL < now) {
-                ctx->next_frame_ns = now + kFrameNs;
-            }
-        }
+    } else {
+        bus->set_touch(false, 0U, 0U);
     }
+
+    ctx->host.present(bus->framebuffer().data(), static_cast<int>(Bus::kScreenWidth),
+                      static_cast<int>(Bus::kScreenHeight));
+    ctx->host.pace();
 #endif
 }
 
@@ -296,9 +191,16 @@ void on_frame(NdsCpuState* arm9, Bus* bus, void* user) {
 bool parse_runner_args(int argc, char** argv, RunnerOptions& opts) {
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
+        if (dragon::parse_display_flag(argc, argv, i, opts)) {
+            continue;
+        }
         if (arg == "-h" || arg == "--help") {
             print_usage(argv[0]);
             return false;
+        } else if (arg == "--verify") {
+            opts.verify = true;
+        } else if (arg == "--max-fallbacks" && i + 1 < argc) {
+            opts.max_fallbacks = std::strtoull(argv[++i], nullptr, 10);
         } else if (arg == "--recomp") {
             opts.recomp_mode = true;
         } else if (arg == "--interp") {
@@ -307,8 +209,6 @@ bool parse_runner_args(int argc, char** argv, RunnerOptions& opts) {
             opts.rom_path = argv[++i];
         } else if (arg == "--save-path" && i + 1 < argc) {
             opts.save_path = argv[++i];
-        } else if (arg == "--state-slot" && i + 1 < argc) {
-            opts.state_slot = std::clamp(std::atoi(argv[++i]), 0, 9);
         } else if (arg == "--load-state" && i + 1 < argc) {
             opts.load_state_path = argv[++i];
         } else if (arg == "--save-state" && i + 1 < argc) {
@@ -320,14 +220,6 @@ bool parse_runner_args(int argc, char** argv, RunnerOptions& opts) {
             opts.press_start_frame = std::strtoull(argv[++i], nullptr, 10);
         } else if (arg == "--dump-ppm" && i + 1 < argc) {
             opts.dump_ppm_path = argv[++i];
-        } else if (arg == "--scale" && i + 1 < argc) {
-            opts.scale = std::max(1, std::atoi(argv[++i]));
-        } else if (arg == "--fullscreen") {
-            opts.fullscreen = true;
-        } else if (arg == "--no-aspect" || arg == "--stretch") {
-            opts.aspect_ratio = false;
-        } else if (arg == "--crt" || arg == "--scanlines") {
-            opts.crt_filter = true;
         } else if (!arg.empty() && arg[0] != '-' && opts.rom_path.empty()) {
             opts.rom_path = arg;
         }
@@ -335,8 +227,73 @@ bool parse_runner_args(int argc, char** argv, RunnerOptions& opts) {
     return !opts.rom_path.empty();
 }
 
+namespace {
+
+int run_verify_mode(const RunnerOptions& requested, const NdsRecompFuncEntry* recomp_table,
+                    size_t recomp_count) {
+    if (recomp_table == nullptr || recomp_count == 0U) {
+        std::fprintf(stderr, "verify error: this binary has no recompiled code\n");
+        return 1;
+    }
+    RunnerOptions opts = requested;
+    opts.headless = true;
+    if (opts.headless_frames == 0U) {
+        opts.headless_frames = dragon::kDefaultVerifyFrames;
+    }
+
+    struct Machine {
+        Bus bus;
+        NdsCpuState arm9{};
+        NdsCpuState arm7{};
+        FrameCtx ctx{};
+    };
+    const auto recomp = std::make_unique<Machine>();
+    const auto interp = std::make_unique<Machine>();
+    for (Machine* m : {recomp.get(), interp.get()}) {
+        std::string err;
+        if (!m->bus.load_rom(opts.rom_path, &err)) {
+            std::fprintf(stderr, "nds_runtime: %s\n", err.c_str());
+            return 1;
+        }
+        if (!opts.save_path.empty()) {
+            m->bus.cartridge().load_save_file(opts.save_path);
+        }
+        m->bus.reset(m->arm9, m->arm7);
+        if (m == recomp.get()) {
+            m->bus.register_recomp_functions(recomp_table, recomp_count);
+        }
+        m->bus.set_recomp_mode(m == recomp.get());
+        if (!opts.load_state_path.empty() &&
+            !m->bus.load_state(m->arm9, m->arm7, opts.load_state_path)) {
+            std::fprintf(stderr, "verify error: cannot load %s\n",
+                         opts.load_state_path.string().c_str());
+            return 1;
+        }
+        m->ctx.opts = &opts;
+        m->ctx.arm7 = &m->arm7;
+        m->bus.set_frame_callback(on_frame, &m->ctx);
+    }
+
+    while (!recomp->ctx.quit && recomp->arm9.halted != 2U) {
+        run_frame(recomp->arm9, recomp->arm7, recomp->bus);
+    }
+    // Catch the interpreter up to the exact cycle the recompiled machine
+    // stopped at, rather than running it to the same frame COUNT via its own
+    // independently-timed frame boundary (see run_until_cycle).
+    run_until_cycle(interp->arm9, interp->arm7, interp->bus, recomp->arm9.cycles);
+    return dragon::report_verify(recomp->bus.memory_regions(), interp->bus.memory_regions(),
+                                 opts.headless_frames, recomp->bus.fallback_count(),
+                                 opts.max_fallbacks);
+}
+
+}  // namespace
+
 int run_nds_app(const RunnerOptions& opts, const NdsRecompFuncEntry* recomp_table,
                 size_t recomp_count) {
+    if (opts.verify) {
+        return run_verify_mode(opts, recomp_table, recomp_count);
+    }
+
     // An NDS Bus is ~1.6 MiB of guest memory (main RAM, VRAM, palettes, OAM).
     // A Windows executable built with MinGW gets a 2 MiB stack by default, which
     // would leave this function's whole call tree -- SDL3, the GX rasterizer and
@@ -369,46 +326,33 @@ int run_nds_app(const RunnerOptions& opts, const NdsRecompFuncEntry* recomp_tabl
     FrameCtx ctx{};
     ctx.opts = &opts;
     ctx.arm7 = &arm7;
-    ctx.slot = opts.state_slot;
-    ctx.crt = opts.crt_filter;
-    ctx.fullscreen = opts.fullscreen;
-    ctx.aspect = opts.aspect_ratio;
 
 #if defined(DRAGON_HAVE_SDL3)
     if (!opts.headless) {
-        if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD)) {
-            std::fprintf(stderr, "nds_runtime: SDL_Init failed: %s\n", SDL_GetError());
+        dragon::frontend::HostConfig host;
+        host.title = !opts.window_title.empty()
+                         ? opts.window_title
+                         : ("DragonRecomp NDS — " + (bus.cartridge().header().title.empty()
+                                                         ? opts.rom_path.stem().string()
+                                                         : bus.cartridge().header().title));
+        host.console_id = "nds";
+        host.window_width = static_cast<int>(Bus::kScreenWidth) * opts.scale;
+        host.window_height = static_cast<int>(Bus::kScreenHeight) * opts.scale;
+        host.fullscreen = opts.fullscreen;
+        host.target_aspect = static_cast<float>(Bus::kScreenWidth) / Bus::kScreenHeight;
+        host.aspect_ratio = opts.aspect_ratio;
+        host.crt_filter = opts.crt_filter;
+        host.crt_line_alpha = 75;
+        host.audio_rate = static_cast<int>(Spu::kSampleRate);
+        host.audio_max_queued_bytes =
+            static_cast<int>(Spu::kSampleRate * 2U * sizeof(int16_t) / 4U);
+        host.frame_ns = 16'715'000ULL;  // ~59.83 Hz
+        host.rom_path = opts.rom_path;
+        host.save_state_path = opts.save_state_path;
+        host.load_state_path = opts.load_state_path;
+        host.state_slot = opts.state_slot;
+        if (!ctx.host.open(host)) {
             return 1;
-        }
-        const std::string title =
-            !opts.window_title.empty()
-                ? opts.window_title
-                : ("DragonRecomp NDS — " + (bus.cartridge().header().title.empty()
-                                                ? opts.rom_path.stem().string()
-                                                : bus.cartridge().header().title));
-        const int w = static_cast<int>(Bus::kScreenWidth) * opts.scale;
-        const int h = static_cast<int>(Bus::kScreenHeight) * opts.scale;
-        ctx.window = SDL_CreateWindow(title.c_str(), w, h, SDL_WINDOW_RESIZABLE);
-        if (ctx.window && opts.fullscreen) {
-            SDL_SetWindowFullscreen(ctx.window, true);
-        }
-        ctx.renderer = ctx.window ? SDL_CreateRenderer(ctx.window, nullptr) : nullptr;
-        if (ctx.renderer) {
-            ctx.texture = SDL_CreateTexture(ctx.renderer, SDL_PIXELFORMAT_ABGR8888,
-                                            SDL_TEXTUREACCESS_STREAMING, Bus::kScreenWidth,
-                                            Bus::kScreenHeight);
-            if (ctx.texture) {
-                SDL_SetTextureScaleMode(ctx.texture, SDL_SCALEMODE_NEAREST);
-            }
-        }
-        SDL_AudioSpec spec{};
-        spec.freq = static_cast<int>(Spu::kSampleRate);
-        spec.format = SDL_AUDIO_S16;
-        spec.channels = 2;
-        ctx.audio_stream =
-            SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
-        if (ctx.audio_stream) {
-            SDL_ResumeAudioStreamDevice(ctx.audio_stream);
         }
     }
 #endif
@@ -430,17 +374,7 @@ int run_nds_app(const RunnerOptions& opts, const NdsRecompFuncEntry* recomp_tabl
     }
 
 #if defined(DRAGON_HAVE_SDL3)
-    if (!opts.headless) {
-        if (ctx.audio_stream)
-            SDL_DestroyAudioStream(ctx.audio_stream);
-        if (ctx.texture)
-            SDL_DestroyTexture(ctx.texture);
-        if (ctx.renderer)
-            SDL_DestroyRenderer(ctx.renderer);
-        if (ctx.window)
-            SDL_DestroyWindow(ctx.window);
-        SDL_Quit();
-    }
+    ctx.host.close();
 #endif
 
     return 0;
